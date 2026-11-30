@@ -38,10 +38,19 @@ export function present(i: I18n) {
     return type && has(key) ? t(key) : undefined;
   };
 
+  /**
+   * What a rate is per. A rate per hour names what the hour is for, as the tariff
+   * defines it: "per hour of parking" (PARKING_TIME) or "per hour of charging time"
+   * (TIME), in words, so a screen reader says "per hour". Every place that shows an
+   * hourly rate (the list card's price and its "+" marker, the charger sub-list, the
+   * charger's page and the confirm screen) gets its words from here.
+   */
   const unit = (p: Pick<LeadPrice, "type" | "unit">) =>
     p.type === "PARKING_TIME"
       ? t("price.per.parking")
-      : t(`price.per.${p.unit}`);
+      : p.type === "TIME"
+        ? t("price.per.time")
+        : t(`price.per.${p.unit}`);
 
   /**
    * A rate's price: a price per unit keeps the tariff's decimals, a fee per session is
@@ -51,6 +60,12 @@ export function present(i: I18n) {
     c.type === "FLAT"
       ? i.money(c.priceE4, currency)
       : i.unitPrice(c.priceE4, currency);
+
+  /** A rate in words: "€0.11 per kWh", "€2.42 per hour of parking". */
+  const rateText = (
+    c: Pick<LeadPrice, "type" | "unit" | "priceE4">,
+    currency: string,
+  ) => t("price.line", { price: priceOf(c, currency), unit: unit(c) });
 
   /**
    * A rate's conditions as one phrase: "Mon–Fri 07:00–21:00, after 2 h". The server
@@ -106,11 +121,10 @@ export function present(i: I18n) {
   };
 
   /**
-   * What else the list's price leaves out: "+ fees", or "+ parking €2.42 per hour" /
-   * "+ charging time €0.66 per hour" when the only other paid dimension is one hourly
-   * fee with no condition on it, named as the tariff defines it and written out so a
-   * screen reader says "per hour". A tariff minimum counts as an extra charge too.
-   * Nothing when there is none.
+   * What else the list's price leaves out: "+ fees", or "+ €2.42 per hour of parking" /
+   * "+ €0.66 per hour of charging time" when the only other paid dimension is one
+   * hourly fee with no condition on it, in the same words as everywhere else (see
+   * `unit`). A tariff minimum counts as an extra charge too. Nothing when there is none.
    */
   const extras = (price: LocationSummary["price"]): string | undefined => {
     const others = price?.others;
@@ -123,10 +137,7 @@ export function present(i: I18n) {
       !only.conditional &&
       (only.type === "TIME" || only.type === "PARKING_TIME")
     )
-      return t(
-        only.type === "PARKING_TIME" ? "price.plusParking" : "price.plusTime",
-        { price: priceOf(only, price.currency) },
-      );
+      return t("price.plusRate", { rate: rateText(only, price.currency) });
     return t("price.plusFees");
   };
 
@@ -196,10 +207,7 @@ export function present(i: I18n) {
     const mixed = included > 0 && included < all.length;
     /** "€0.11 per kWh", saying its own VAT state when the rates differ in it. */
     const rate = (c: DisplayComponent) => {
-      const text = t("price.line", {
-        price: priceOf(c, p.currency),
-        unit: unit(c),
-      });
+      const text = rateText(c, p.currency);
       return mixed
         ? t(c.vatIncluded ? "price.withVat" : "price.withoutVat", {
             price: text,

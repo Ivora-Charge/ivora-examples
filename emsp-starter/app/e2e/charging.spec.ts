@@ -59,7 +59,7 @@ test("the confirm screen shows a fee that starts later in the session", async ({
   await startAt(page, "zz-mck-e71");
   await expect(page.getByTestId("confirm-place")).toHaveText("Harbour Front");
   await expect(page.getByTestId("confirm-price")).toContainText(
-    "After 45 min: plus €7.26 per hour",
+    "After 45 min: plus €7.26 per hour of charging time",
   );
   await expect(page.getByTestId("confirm-price-others")).toHaveCount(0);
 });

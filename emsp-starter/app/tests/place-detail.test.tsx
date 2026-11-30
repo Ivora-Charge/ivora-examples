@@ -349,3 +349,67 @@ describe("the confirm screen", () => {
     params.current = {};
   });
 });
+
+describe("an hourly rate", () => {
+  /** Energy plus an hourly charge of `type`, with no condition on either. */
+  const hourly = (type: "TIME" | "PARKING_TIME") => {
+    for (const id of Object.keys(locations)) {
+      const l = structuredClone(locations[id]);
+      l.evses[0].connectors[0].price = {
+        ...l.evses[0].connectors[0].price!,
+        components: [
+          {
+            type: "ENERGY",
+            unit: "kWh",
+            priceE4: 4235,
+            vatIncluded: true,
+            text: "",
+            conditions: [],
+          },
+          {
+            type,
+            unit: "hour",
+            priceE4: 24200,
+            vatIncluded: true,
+            text: "",
+            conditions: [],
+          },
+        ],
+        now: undefined,
+      };
+      locations[id] = l;
+    }
+  };
+
+  it.each([
+    ["PARKING_TIME", "€2.42 per hour of parking"],
+    ["TIME", "€2.42 per hour of charging time"],
+  ] as const)(
+    "reads %s the same in the sub-list, on the charger's page and on the confirm screen",
+    async (type, words) => {
+      hourly(type);
+      await show(["loc-1", "loc-2", "loc-3"]);
+      const line = `€0.4235 per kWh + ${words}`;
+      expect(all("charger-price").map((e) => e.textContent)).toEqual([
+        line,
+        line,
+        line,
+      ]);
+      expect(byId("detail-price-now")?.textContent).toBe(line);
+
+      params.current = { id: "loc-1", evse: "uid-1", base: "0" };
+      await act(async () =>
+        root.render(
+          <AuthProvider>
+            <ConfirmCharge />
+          </AuthProvider>,
+        ),
+      );
+      await vi.waitFor(() => expect(byId("confirm-price")).toBeTruthy());
+      expect(byId("confirm-price")?.textContent).toContain(line);
+      // Said in words: no "/h" for a screen reader to read as "slash h".
+      expect(page.textContent).not.toMatch(/\/\s*h\b/);
+      params.current = {};
+    },
+  );
+});
