@@ -44,11 +44,22 @@ describe("the order of postal code and city", () => {
     ["NZL", "1010", "Auckland"],
     ["SGP", "238872", "Singapore"],
     ["ZAF", "8001", "Cape Town"],
+    ["IDN", "40198", "Bandung"],
+    ["THA", "10110", "Bangkok"],
   ])("puts the postal code after the city in %s", (country, code, city) => {
     expect(cityLine({ country, postal_code: code, city })).toBe(
       `${city} ${code}`,
     );
   });
+
+  it.each(["BRA", "SAU"])(
+    "keeps the postal code first in %s (not city-first in its UPU format)",
+    (country) => {
+      expect(cityLine({ country, postal_code: "12643", city: "Sample" })).toBe(
+        "12643 Sample",
+      );
+    },
+  );
 
   it.each(["ZZZ", "XKX", ""])(
     "puts the postal code first for the code %j",
@@ -74,4 +85,26 @@ describe("the order of postal code and city", () => {
       );
     },
   );
+
+  it("trims the country code before matching", () => {
+    expect(
+      cityLine({ country: " gbr\t", postal_code: "SW1A 1AA", city: "London" }),
+    ).toBe("London SW1A 1AA");
+    expect(
+      cityLine({ country: " DEU ", postal_code: "10115", city: "Berlin" }),
+    ).toBe("10115 Berlin");
+  });
+
+  it("leaves out an empty or missing city", () => {
+    expect(cityLine({ country: "USA", postal_code: "62701", city: "" })).toBe(
+      "62701",
+    );
+    expect(cityLine({ country: "DEU", postal_code: "10115", city: " " })).toBe(
+      "10115",
+    );
+    expect(cityLine({ country: "GBR", postal_code: "SW1A 1AA" } as never)).toBe(
+      "SW1A 1AA",
+    );
+    expect(cityLine({ country: "GBR", city: "" })).toBe("");
+  });
 });
