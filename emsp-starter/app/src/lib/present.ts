@@ -1,4 +1,5 @@
 import type { I18n, Key } from "../i18n/core";
+import { cityLine } from "./address";
 import {
   hoursRows,
   openState,
@@ -294,18 +295,17 @@ export function present(i: I18n) {
     closedCanCharge: "detail.closedCanCharge",
   };
 
-  /** "Street 1, 1000 AA City, Netherlands", leaving out what the CPO did not send. */
+  /**
+   * "Street 1, 1000 AA City, Netherlands" or "1 High St, London SW1A 1AA, United Kingdom"
+   * (see cityLine), leaving out what the CPO did not send.
+   */
   const address = (
     place: Pick<
       LocationSummary,
       "address" | "postal_code" | "city" | "country"
     >,
   ) =>
-    [
-      place.address,
-      [place.postal_code, place.city].filter(Boolean).join(" "),
-      i.country(place.country),
-    ]
+    [place.address, cityLine(place), i.country(place.country)]
       .filter(Boolean)
       .join(", ");
 
