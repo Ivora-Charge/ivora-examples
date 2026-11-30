@@ -49,6 +49,15 @@ test("offline demo: the map screen is labelled demo, lists the sample chargers a
   await expect(card.getByTestId("place-operator")).toHaveText(
     "Sample Charging Operator",
   );
+  // Address and operator share one line, cut short on a narrow card; the card's name
+  // keeps the whole of both.
+  await expect(card.getByTestId("place-where")).toHaveCSS(
+    "text-overflow",
+    "ellipsis",
+  );
+  await expect(card).toHaveAccessibleName(
+    /1 Station Square, .*Sample City · Sample Charging Operator/,
+  );
   await expect(card.getByTestId("place-extras")).toHaveText("+ fees");
   await expect(
     page.getByTestId("place-Riverside Park").getByTestId("place-extras"),

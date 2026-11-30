@@ -65,7 +65,10 @@ const faults = (page: Page) =>
       if (!text || el.closest(".maplibregl-map")) continue;
       if (parseFloat(getComputedStyle(el).fontSize) < 12)
         found.push(`small text: ${name(el)}`);
-      if (el.clientWidth && el.scrollWidth > el.clientWidth + 1)
+      // A line cut short with an ellipsis on purpose (a card's address and operator)
+      // shows that it is; its whole text stays in the card's name.
+      const ellipsis = getComputedStyle(el).textOverflow === "ellipsis";
+      if (!ellipsis && el.clientWidth && el.scrollWidth > el.clientWidth + 1)
         found.push(`clipped across: ${name(el)}`);
       if (el.clientHeight && el.scrollHeight > el.clientHeight + 1)
         found.push(`clipped down: ${name(el)}`);
@@ -98,11 +101,9 @@ const faults = (page: Page) =>
 
 for (const [width, height] of SIZES)
   for (const [percent, cards] of [
-    // A card carries the street, city and operator as well as name, status and price,
-    // so fewer show than with the name and status alone (2.5 and 1.5 then).
-    [100, 1.4],
-    [115, 1.1],
-    [130, 0.9],
+    [100, 2.5],
+    [115, 1.5],
+    [130, 1.5],
   ])
     test(`${cards} cards or more show at ${width}×${height} and ${percent}% text`, async ({
       page,

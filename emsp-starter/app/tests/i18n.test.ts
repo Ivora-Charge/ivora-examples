@@ -216,19 +216,21 @@ describe("presenting places", () => {
     });
 
     it("shows a single hourly fee that applies now with its price", () => {
-      expect(p.extras(priced([other("TIME", 6600)]))).toBe("+ €0.66/h");
+      expect(p.extras(priced([other("TIME", 6600)]))).toBe("+\u00a0€0.66/h");
       // Per-unit precision, as in the lead.
       expect(p.extras(priced([other("PARKING_TIME", 24200)]))).toBe(
-        "+ €2.42/h",
+        "+\u00a0€2.42/h",
       );
-      expect(p.extras(priced([other("TIME", 6612)]))).toBe("+ €0.6612/h");
+      expect(p.extras(priced([other("TIME", 6612)]))).toBe("+\u00a0€0.6612/h");
     });
 
     it("says fees when the other cost is a session fee, conditional, or several", () => {
-      expect(p.extras(priced([other("FLAT", 6050)]))).toBe("+ fees");
-      expect(p.extras(priced([other("TIME", 72600, true)]))).toBe("+ fees");
+      expect(p.extras(priced([other("FLAT", 6050)]))).toBe("+\u00a0fees");
+      expect(p.extras(priced([other("TIME", 72600, true)]))).toBe(
+        "+\u00a0fees",
+      );
       expect(p.extras(priced([other("TIME", 6600), other("FLAT", 6050)]))).toBe(
-        "+ fees",
+        "+\u00a0fees",
       );
     });
   });
