@@ -37,6 +37,12 @@ for (const [device, viewport] of Object.entries(VIEWPORTS)) {
       await page.getByRole("button", { name: "Add charger" }).click();
       await expect(page.getByTestId("password")).toBeVisible();
       await shot("connect");
+      if (device === "phone") {
+        // The revealed demo password wraps in 4-character groups, never cut off.
+        await page.getByRole("button", { name: "Reveal" }).click();
+        await shot("password");
+        await page.getByRole("button", { name: "Mask" }).click();
+      }
 
       await expect(page.getByText("Charger connected and booted")).toBeVisible({
         timeout: 15_000,

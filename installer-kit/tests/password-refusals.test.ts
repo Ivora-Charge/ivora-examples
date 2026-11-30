@@ -16,7 +16,8 @@ import {
   PASSWORD_PATTERN,
   generatePassword,
 } from "@/lib/credentials";
-import { nextStep } from "@/lib/next-step";
+import { PASSWORD_FALLBACK, nextStep } from "@/lib/next-step";
+import { passwordGroups } from "@/lib/password-groups";
 
 type Reply = { status: number; body: unknown };
 
@@ -188,5 +189,61 @@ describe("next steps for password errors", () => {
     expect(nextStep({ error: "http_401" })).toMatch(/Sign in again/);
     expect(nextStep({ error: "http_503" })).toMatch(/site operator/);
     expect(nextStep({ error: "invalid_input" })).toBe(generic);
+  });
+});
+
+describe("next steps on the password path", () => {
+  const generic = "Check the value you entered, then try again.";
+
+  it("password_unconfirmed has its own next step, on any path", () => {
+    for (const path of ["form", "password"] as const) {
+      const s = nextStep({ error: "password_unconfirmed" }, path);
+      expect(s).not.toBe(generic);
+      expect(s).toMatch(/didn't confirm the new password/);
+      expect(s).toMatch(/Set a new password/);
+      expect(s).toMatch(/on the charger/);
+    }
+  });
+
+  it("an unmapped error never asks to check a value the kit generated", () => {
+    for (const error of ["invalid_input", "http_409", "conflict", "weird"]) {
+      expect(nextStep({ error }, "password")).toBe(PASSWORD_FALLBACK);
+    }
+    expect(PASSWORD_FALLBACK).not.toMatch(/value you entered/);
+  });
+
+  it("keeps the known refusals and the generic rules on the password path", () => {
+    expect(nextStep({ error: "password_not_hex" }, "password")).toBe(
+      nextStep({ error: "password_not_hex" }),
+    );
+    expect(nextStep({ error: "network_error" }, "password")).toMatch(
+      /connection/,
+    );
+    expect(nextStep({ error: "http_401" }, "password")).toMatch(
+      /Sign in again/,
+    );
+    expect(nextStep({ error: "http_503" }, "password")).toMatch(
+      /site operator/,
+    );
+  });
+
+  it("form errors keep the generic fallback", () => {
+    expect(nextStep({ error: "invalid_input" }, "form")).toBe(generic);
+  });
+});
+
+describe("password groups for reading", () => {
+  it("split a 40-character password into ten groups of four", () => {
+    const pw = generatePassword();
+    const groups = passwordGroups(pw);
+    expect(groups).toHaveLength(10);
+    expect(groups.every((g) => g.length === 4)).toBe(true);
+    // Joined back, the groups are the raw value (what Copy writes).
+    expect(groups.join("")).toBe(pw);
+  });
+
+  it("keep a shorter last group and handle an empty value", () => {
+    expect(passwordGroups("abcdefghij")).toEqual(["abcd", "efgh", "ij"]);
+    expect(passwordGroups("")).toEqual([]);
   });
 });
