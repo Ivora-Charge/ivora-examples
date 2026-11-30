@@ -1825,7 +1825,8 @@
           "unit": "kWh",
           "priceE4": 8349,
           "vatIncluded": true
-        }
+        },
+        "minimum": true
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1001 AA",
@@ -2123,7 +2124,8 @@
           "unit": "kWh",
           "priceE4": 8349,
           "vatIncluded": true
-        }
+        },
+        "minimum": true
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1001 AA",

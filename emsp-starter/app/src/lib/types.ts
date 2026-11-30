@@ -163,6 +163,8 @@ export type LocationSummary = {
      * send it.
      */
     others?: (LeadPrice & { conditional: boolean })[];
+    /** The tariff has a minimum charge: a session can cost more than its rates add up to. */
+    minimum?: true;
   } | null;
   last_updated: string;
 };

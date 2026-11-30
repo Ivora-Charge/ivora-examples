@@ -45,7 +45,9 @@ test("offline demo: the map screen is labelled demo, lists the sample chargers a
   );
   // Address (postal code in the country's order), operator and a marker for other fees.
   const card = page.getByTestId("place-Station Square");
-  await expect(card.getByTestId("place-address")).toHaveText(/\S, \S/);
+  await expect(card.getByTestId("place-address")).toHaveText(
+    "1 Station Square, 1000 AA Sample City",
+  );
   await expect(card.getByTestId("place-operator")).toHaveText(
     "Sample Charging Operator",
   );
@@ -64,7 +66,7 @@ test("offline demo: the map screen is labelled demo, lists the sample chargers a
   ).toHaveCount(0);
   await expect(
     page.getByTestId("place-Hospital Car Park").getByTestId("place-extras"),
-  ).toHaveText("+ €2.42/h");
+  ).toHaveText("+ parking €2.42 per hour");
   await expect(page.getByTestId("map-attribution")).toContainText(
     "OpenStreetMap contributors",
   );

@@ -106,19 +106,27 @@ export function present(i: I18n) {
   };
 
   /**
-   * What else the list's price leaves out: "+ fees", or "+ €0.66/h" when the only other
-   * paid dimension is one hourly fee with no condition on it. Nothing when there is none.
+   * What else the list's price leaves out: "+ fees", or "+ parking €2.42 per hour" /
+   * "+ charging time €0.66 per hour" when the only other paid dimension is one hourly
+   * fee with no condition on it, named as the tariff defines it and written out so a
+   * screen reader says "per hour". A tariff minimum counts as an extra charge too.
+   * Nothing when there is none.
    */
   const extras = (price: LocationSummary["price"]): string | undefined => {
     const others = price?.others;
-    if (!price?.currency || !others?.length) return undefined;
+    if (!price?.currency) return undefined;
+    if (!others?.length) return price.minimum ? t("price.plusFees") : undefined;
     const [only] = others;
     if (
       others.length === 1 &&
+      !price.minimum &&
       !only.conditional &&
       (only.type === "TIME" || only.type === "PARKING_TIME")
     )
-      return t("price.plusPerHour", { price: priceOf(only, price.currency) });
+      return t(
+        only.type === "PARKING_TIME" ? "price.plusParking" : "price.plusTime",
+        { price: priceOf(only, price.currency) },
+      );
     return t("price.plusFees");
   };
 
