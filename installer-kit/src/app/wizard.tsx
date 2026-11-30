@@ -37,6 +37,8 @@ type Created = {
   charger: Charger;
   password: string | null;
   passwordError?: ApiError;
+  /** Set by the wizard when the error came from "Set a new password". */
+  passwordErrorOnRotate?: boolean;
   qr: { url: string; password: string | null };
 };
 
@@ -422,7 +424,11 @@ export default function Wizard({
                     // Show a refused or unconfirmed change next to the password,
                     // with the password path's next step.
                     if (!(e instanceof RequestError)) throw e;
-                    setCreated({ ...created, passwordError: e.detail });
+                    setCreated({
+                      ...created,
+                      passwordError: e.detail,
+                      passwordErrorOnRotate: true,
+                    });
                   }
                 })
               }
@@ -914,7 +920,10 @@ function Credentials({
         </dd>
       </dl>
       {created.passwordError && (
-        <ErrorNote e={created.passwordError} path="password" />
+        <ErrorNote
+          e={created.passwordError}
+          path={created.passwordErrorOnRotate ? "password" : "new-charger"}
+        />
       )}
       {created.password && (
         <p className="muted">
