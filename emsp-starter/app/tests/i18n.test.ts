@@ -1088,6 +1088,25 @@ describe("a place's address", () => {
     );
   });
 
+  it("puts the postal code after the city where the country writes it so", () => {
+    expect(
+      present(createI18n("en-GB")).address({
+        address: "1 High Street",
+        postal_code: "SW1A 1AA",
+        city: "London",
+        country: "GBR",
+      }),
+    ).toBe("1 High Street, London SW1A 1AA, United Kingdom");
+    expect(
+      present(createI18n("en-US")).address({
+        address: "1 Main St",
+        postal_code: "62701",
+        city: "Springfield",
+        country: "USA",
+      }),
+    ).toBe("1 Main St, Springfield 62701, United States");
+  });
+
   it("leaves out a postal code the CPO did not send", () => {
     expect(
       present(createI18n("en-GB")).address({
