@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { contrast } from "../brand";
+import { createI18n } from "../src/i18n/core";
 
 /**
  * The phone's map credit covers no marker, and "Price not shared" on a list card is
@@ -234,7 +235,9 @@ for (const scheme of ["light", "dark"] as const)
     await openUnpriced(page, scheme);
     const price = await priceStyle(page, "Station Square");
     const none = await priceStyle(page, "Old Mill Lane");
-    expect(price.text).toBe("€0.71");
+    // Station Square's rate is 0.7139 EUR per kWh (demo data); the card keeps the
+    // tariff's precision, so ask the formatter the card uses.
+    expect(price.text).toBe(createI18n("en-US").unitPrice(7139, "EUR"));
     expect(none.text).toBe("Price not shared");
     expect(none.size).toBeLessThan(price.size);
     expect(none.size).toBeGreaterThanOrEqual(12);
