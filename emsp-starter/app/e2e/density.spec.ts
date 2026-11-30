@@ -65,10 +65,16 @@ const faults = (page: Page) =>
       if (!text || el.closest(".maplibregl-map")) continue;
       if (parseFloat(getComputedStyle(el).fontSize) < 12)
         found.push(`small text: ${name(el)}`);
-      // A line cut short with an ellipsis on purpose (a card's address and operator)
-      // shows that it is; its whole text stays in the card's name.
-      const ellipsis = getComputedStyle(el).textOverflow === "ellipsis";
-      if (!ellipsis && el.clientWidth && el.scrollWidth > el.clientWidth + 1)
+      // Only the card's address and operator line is cut short with an ellipsis on
+      // purpose; its whole text stays in the card's name. Everything else that is
+      // cut short (a place name, a price) still counts: react-native-web sets the
+      // ellipsis on every numberOfLines text, so the style alone proves nothing.
+      const cutOnPurpose = el.dataset.testid === "place-where";
+      if (
+        !cutOnPurpose &&
+        el.clientWidth &&
+        el.scrollWidth > el.clientWidth + 1
+      )
         found.push(`clipped across: ${name(el)}`);
       if (el.clientHeight && el.scrollHeight > el.clientHeight + 1)
         found.push(`clipped down: ${name(el)}`);
