@@ -21,6 +21,7 @@ import { t } from "../../i18n";
 import { searchLocations } from "../../lib/api";
 import { isOfflineDemo } from "../../lib/config";
 import { boundsOf, type LatLng } from "../../lib/geo";
+import { memberIds, placeRoute, selectionKey } from "../../lib/place";
 import { remember } from "../../lib/recent";
 import {
   NO_FILTERS,
@@ -94,6 +95,8 @@ export default function MapScreen() {
       text: query,
       filters,
       near: you ? { ...you, radiusM: SEARCH_RADIUS_M } : undefined,
+      // One card and one pin per place; the members come with it.
+      group: "place",
     };
     setList((l) => (l.state === "ready" ? l : { state: "loading" }));
     searchLocations(s).then(
@@ -153,7 +156,7 @@ export default function MapScreen() {
             zoom: 15,
           });
       } else
-        router.push({ pathname: "/location/[id]", params: { id: place.id } });
+        router.push({ pathname: "/location/[id]", params: placeRoute(place) });
     },
     [wide],
   );
@@ -162,7 +165,7 @@ export default function MapScreen() {
   const results = (
     <PlaceList
       list={list}
-      selectedId={selected?.id}
+      selectedId={selected && selectionKey(selected)}
       onSelect={select}
       onRetry={() => setAttempt((n) => n + 1)}
       onClearFilters={() => {
@@ -256,7 +259,7 @@ export default function MapScreen() {
         <View style={[styles.flex, { backgroundColor: c.mapLand }]}>
           <LocationMap
             items={items}
-            selectedId={selected?.id}
+            selectedId={selected && selectionKey(selected)}
             onSelect={select}
             you={you}
             target={target}
@@ -273,7 +276,7 @@ export default function MapScreen() {
           {selected && (
             <View style={[styles.detailCard, elevation(c, true)]}>
               <ChargerDetail
-                id={selected.id}
+                ids={memberIds(selected)}
                 summary={selected}
                 variant="card"
                 onClose={() => setSelected(undefined)}

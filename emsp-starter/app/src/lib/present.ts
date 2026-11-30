@@ -1,5 +1,6 @@
 import type { I18n, Key } from "../i18n/core";
 import { cityLine } from "./address";
+import { badgeCount } from "./place";
 import {
   hoursRows,
   openState,
@@ -21,7 +22,7 @@ import type {
  * other locales.
  */
 export function present(i: I18n) {
-  const { t } = i;
+  const { t, tn } = i;
 
   const has = (key: string): key is Key => t(key as Key) !== key;
 
@@ -75,6 +76,32 @@ export function present(i: I18n) {
       };
     // An older server without `lead`: its own one-line summary.
     return { amount: price.summary, unit: "" };
+  };
+
+  /**
+   * A place's list price. Members that price differently show the lowest as "from";
+   * members in different currencies have no price of the place, so each charger's own
+   * is on its page, and the card says so rather than combining them.
+   */
+  const placeLead = (
+    place: Pick<LocationSummary, "price" | "members" | "evse_count">,
+  ): { amount: string; unit: string } => {
+    const price = place.price;
+    // No price of the place, with several members that each have one of their own:
+    // they price in different currencies. One member without a price is just that.
+    if (
+      !price &&
+      (place.members?.length ?? 0) > 1 &&
+      place.members?.some((m) => m.evses.some((e) => e.price_summary))
+    )
+      return { amount: t("price.perCharger"), unit: "" };
+    const lead_ = lead(price);
+    if (price?.from && !price.free)
+      return {
+        amount: t("price.from", { price: lead_.amount }),
+        unit: lead_.unit,
+      };
+    return lead_;
   };
 
   /**
@@ -298,11 +325,18 @@ export function present(i: I18n) {
       power: i.kw(place.max_power_kw),
       status: availability(place).text,
     };
+    // A place of several chargers says how many, as its badge shows.
+    const many = badgeCount(place) > 0;
+    const chargers = tn("place.chargers", place.evse_count);
     return {
       closed: closed !== undefined,
       label: closed
-        ? t("map.markerClosed", { ...vars, closed })
-        : t("map.marker", vars),
+        ? many
+          ? t("map.markerChargersClosed", { ...vars, chargers, closed })
+          : t("map.markerClosed", { ...vars, closed })
+        : many
+          ? t("map.markerChargers", { ...vars, chargers })
+          : t("map.marker", vars),
     };
   };
 
@@ -429,6 +463,7 @@ export function present(i: I18n) {
     connector,
     parking,
     lead,
+    placeLead,
     extras,
     detailPrice,
     availability,

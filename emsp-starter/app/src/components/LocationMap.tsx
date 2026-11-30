@@ -15,6 +15,7 @@ import { StyleSheet, View } from "react-native";
 import { t } from "../i18n";
 import { cluster, splitZoom, tapOpensChooser } from "../lib/cluster";
 import { mapStyle } from "../lib/map-style";
+import { selectionKey } from "../lib/place";
 import { useTheme, useWide } from "../theme";
 import { useClusterChooser } from "./ClusterChooser";
 import {
@@ -109,7 +110,7 @@ function NativeMap({
             >
               <PlaceMarker
                 place={g.item}
-                selected={g.item.id === selectedId}
+                selected={selectionKey(g.item) === selectedId}
                 onPress={() => onSelect(g.item)}
               />
             </Marker>

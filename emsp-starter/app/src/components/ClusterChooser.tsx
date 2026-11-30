@@ -10,6 +10,7 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { t, tn } from "../i18n";
+import { selectionKey } from "../lib/place";
 import type { LocationSummary } from "../lib/types";
 import {
   elevation,
@@ -140,7 +141,7 @@ function ClusterChooser({
               <PlaceRow
                 key={place.id}
                 place={place}
-                selected={place.id === selectedId}
+                selected={selectionKey(place) === selectedId}
                 onPress={() => onPick(place)}
               />
             ))}

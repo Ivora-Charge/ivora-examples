@@ -4,6 +4,7 @@ import { StyleSheet, Text, View } from "react-native";
 import { canAddCard } from "../../components/AddCard";
 import { useAuth } from "../../components/AuthProvider";
 import { Choice, ChoiceGroup } from "../../components/Choice";
+import { EvseIdText } from "../../components/ChargerList";
 import { Button } from "../../components/Controls";
 import { StatusGlyph } from "../../components/Icon";
 import { Card, Fact, Notice, Page } from "../../components/Page";
@@ -44,6 +45,9 @@ type Option = {
   connectorId: string;
   label: string;
   detail: string;
+  /** The charger's EVSE ID and what tells it apart (its reference, or our number). */
+  evseId: string;
+  title: string;
   down: boolean;
   kind: ReturnType<typeof evseKind>;
 };
@@ -58,7 +62,12 @@ export default function ConfirmCharge() {
   const { c } = useTheme();
   const { fs } = useScale();
   const auth = useAuth();
-  const { id, evse } = useLocalSearchParams<{ id: string; evse?: string }>();
+  const { id, evse, base } = useLocalSearchParams<{
+    id: string;
+    evse?: string;
+    /** Chargers before this location's own in the place, for numbering. */
+    base?: string;
+  }>();
   const token = auth.token;
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const [picked, setPicked] = useState<string | null>(null);
@@ -94,7 +103,9 @@ export default function ConfirmCharge() {
 
   const options = useMemo<Option[]>(() => {
     if (load.state !== "ready") return [];
-    return load.location.evses.flatMap((e) =>
+    const before = Number(base);
+    const known = Number.isInteger(before) && before >= 0;
+    return load.location.evses.flatMap((e, at) =>
       e.connectors.map((x) => {
         const kind = evseKind(e.status);
         const price = x.price ? p.detailPrice(x.price) : undefined;
@@ -106,8 +117,15 @@ export default function ConfirmCharge() {
             standard: p.connector(x.standard),
             power: i18n.kw(x.max_power_kw),
           }),
+          evseId: e.evse_id ?? e.uid,
+          // The operator's reference, else our number where the list gave it (see
+          // `base`); never a label made to look like the operator's.
+          title: e.physical_reference
+            ? t("charger.reference", { reference: e.physical_reference })
+            : known
+              ? t("charger.ordinal", { n: i18n.number(before + at + 1) })
+              : "",
           detail: [
-            e.evse_id ?? e.uid,
             p.status(kind),
             price &&
               [price.amount, ...price.tiers, price.session]
@@ -121,7 +139,8 @@ export default function ConfirmCharge() {
         };
       }),
     );
-  }, [load]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [load, base]);
 
   // The connector of the scanned EVSE, else the first free one, else the first usable.
   useEffect(() => {
@@ -245,6 +264,9 @@ export default function ConfirmCharge() {
     return x?.price ? p.detailPrice(x.price) : undefined;
   })();
 
+  const siblings = load.location.evses.flatMap((e) =>
+    e.evse_id ? [e.evse_id] : [],
+  );
   return (
     <Page title={t("confirm.title")} testID="confirm-screen">
       <Text
@@ -253,13 +275,54 @@ export default function ConfirmCharge() {
       >
         {load.location.name}
       </Text>
+      {choice ? (
+        // What to compare with the charger in front of the driver.
+        <View style={styles.gap} testID="confirm-charger">
+          <Text
+            style={[
+              type.body,
+              { color: c.muted, fontSize: fs(fontSize.sm + 1) },
+            ]}
+          >
+            {t("confirm.chargerCheck")}
+          </Text>
+          {choice.title ? (
+            <Text
+              style={[
+                type.strong,
+                { color: c.text, fontSize: fs(fontSize.md) },
+              ]}
+              testID="confirm-charger-title"
+            >
+              {choice.title}
+            </Text>
+          ) : null}
+          <EvseIdText
+            id={choice.evseId}
+            siblings={siblings}
+            size={fs(fontSize.md)}
+            color={c.muted}
+            emphasis={c.text}
+          />
+        </View>
+      ) : null}
       <Card title={t("confirm.connector")} icon="plug">
         <ChoiceGroup label={t("confirm.connector")}>
           {options.map((o) => (
             <Choice
               key={o.key}
               label={o.label}
-              detail={o.detail}
+              detail={[o.title, o.detail].filter(Boolean).join(" · ")}
+              spoken={[o.title, o.evseId, o.detail].filter(Boolean).join(" · ")}
+              extra={
+                <EvseIdText
+                  id={o.evseId}
+                  siblings={siblings}
+                  size={fs(fontSize.sm)}
+                  color={c.muted}
+                  emphasis={c.text}
+                />
+              }
               selected={o.key === picked}
               disabled={o.down}
               onPress={() => setPicked(o.key)}

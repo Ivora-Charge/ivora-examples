@@ -19,6 +19,7 @@ import {
 } from "../lib/cluster";
 import { clearOfCredit } from "../lib/credit";
 import { mapStyle } from "../lib/map-style";
+import { selectionKey } from "../lib/place";
 import type { LocationSummary } from "../lib/types";
 import { useTheme, useWide } from "../theme";
 import { useClusterChooser } from "./ClusterChooser";
@@ -197,12 +198,14 @@ function WebMap({
               anchor="bottom"
               // Phones: above the clusters, your position and the credit's tap target.
               style={{
-                zIndex: (g.item.id === selectedId ? 2 : 1) + (wide ? 0 : 1),
+                zIndex:
+                  (selectionKey(g.item) === selectedId ? 2 : 1) +
+                  (wide ? 0 : 1),
               }}
             >
               <PlaceMarker
                 place={g.item}
-                selected={g.item.id === selectedId}
+                selected={selectionKey(g.item) === selectedId}
                 onPress={() => onSelect(g.item)}
               />
             </Marker>

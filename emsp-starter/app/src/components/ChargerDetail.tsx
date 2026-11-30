@@ -30,6 +30,7 @@ import {
 import { useAuth } from "./AuthProvider";
 import { Button, Section } from "./Controls";
 import { canAddCard } from "./AddCard";
+import { ChargerList, rowsOf, type Row } from "./ChargerList";
 import { Icon, StatusGlyph } from "./Icon";
 import { CardBeforeSignIn } from "./PhoneApp";
 
@@ -50,7 +51,7 @@ const statusColor = (kind: StatusKind, c: Palette) =>
 type Load =
   | { state: "loading" }
   | { state: "error"; notFound: boolean }
-  | { state: "ready"; location: LocationDetail };
+  | { state: "ready"; locations: LocationDetail[] };
 
 /**
  * A charger's page: where it is, its price from the tariff, its connectors with EVSE
@@ -62,12 +63,16 @@ type Load =
  * app (see `cardNote`).
  */
 export function ChargerDetail({
-  id,
+  ids,
   summary,
   variant,
   onClose,
 }: {
-  id: string;
+  /**
+   * The location IDs of the place's members (one for a plain location). Never the
+   * place's own ID: it changes when a member joins or leaves a search.
+   */
+  ids: string[];
   /** What the list already knows, shown while the rest loads. */
   summary?: LocationSummary;
   variant: "card" | "page";
@@ -80,7 +85,9 @@ export function ChargerDetail({
   const auth = useAuth();
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const [attempt, setAttempt] = useState(0);
+  // Starred when any member is, as the server counts a place; starring sets all.
   const [favourite, setFav] = useState<boolean | null>(null);
+  const key = ids.join(",");
   // Measured, to know whether pinned buttons leave the details enough room.
   const [frameHeight, setFrameHeight] = useState(0);
   const [headerHeight, setHeaderHeight] = useState(0);
@@ -91,8 +98,8 @@ export function ChargerDetail({
   useEffect(() => {
     let live = true;
     setLoad({ state: "loading" });
-    getLocation(id).then(
-      (location) => live && setLoad({ state: "ready", location }),
+    Promise.all(ids.map((id) => getLocation(id))).then(
+      (locations) => live && setLoad({ state: "ready", locations }),
       (e: unknown) =>
         live &&
         setLoad({
@@ -103,7 +110,8 @@ export function ChargerDetail({
     return () => {
       live = false;
     };
-  }, [id, attempt]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, attempt]);
 
   // Whether this place is one of the driver's favourites (signed in only).
   useEffect(() => {
@@ -111,26 +119,39 @@ export function ChargerDetail({
     if (!token) return;
     let live = true;
     getFavourites(token).then(
-      (list) => live && setFav(list.some((f) => f.locationId === id)),
+      (list) => live && setFav(list.some((f) => ids.includes(f.locationId))),
       () => {},
     );
     return () => {
       live = false;
     };
-  }, [id, token]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, token]);
 
   const toggleFavourite = async () => {
     if (!token || favourite === null) return;
     const next = !favourite;
     setFav(next);
     try {
-      await setFavourite(token, id, next);
+      // One favourite per location, as stored: a place's members all together.
+      await Promise.all(ids.map((id) => setFavourite(token, id, next)));
     } catch {
       setFav(!next);
     }
   };
 
-  const place = load.state === "ready" ? load.location : summary;
+  const first = load.state === "ready" ? load.locations[0] : undefined;
+  // The members may carry different names; the place then goes by the list's name
+  // (the commonest), or its address.
+  const place =
+    load.state === "ready" && first
+      ? {
+          ...first,
+          name: load.locations.every((l) => l.name === first.name)
+            ? first.name
+            : (summary?.name ?? first.address),
+        }
+      : summary;
   const distance =
     summary?.distance_m !== undefined
       ? i18n.distance(summary.distance_m)
@@ -140,6 +161,24 @@ export function ChargerDetail({
   const sectionLevel = variant === "card" ? 3 : 2;
   const text = (list?: { language: string; text: string }[]) =>
     (list?.find((d) => d.language === lang) ?? list?.[0])?.text;
+
+  // A charger's own "Charge here": that member's location and that EVSE, never the
+  // place. `base` is how many chargers come before this location's in the place, so
+  // the confirm screen can number them as the list did.
+  const charge = (r: Row) =>
+    auth.state === "signedIn"
+      ? router.push({
+          pathname: "/charge/[id]",
+          params: {
+            id: r.locationId,
+            evse: r.evse.uid,
+            ...(r.base ? { base: String(r.base) } : {}),
+          },
+        })
+      : router.push("/account");
+  // One location: the confirm screen picks the connector, as before. A place of
+  // several: the driver picks the charger in the list, or scans or types its ID.
+  const single = ids.length === 1;
 
   const header = (
     <View
@@ -237,12 +276,24 @@ export function ChargerDetail({
       </View>
     );
   else {
-    const l = load.location;
+    const locs = load.locations;
+    const l = locs[0];
+    const rows = rowsOf(locs);
+    // One tariff for every charger: the price section says it. Several, or members
+    // in different currencies: each charger's own price is in its row, never a
+    // combined "from".
+    const tariffs = new Set(rows.map((r) => r.tariffKey));
     const priced = l.evses
       .flatMap((e) => e.connectors)
       .find((x) => x.price)?.price;
-    const price = priced ? p.detailPrice(priced) : undefined;
-    const hours = p.hours(l);
+    const sharedPrice = tariffs.size <= 1;
+    const price = priced && sharedPrice ? p.detailPrice(priced) : undefined;
+    // Members that keep different hours are listed one by one.
+    const sameHours = (a: LocationDetail, b: LocationDetail) =>
+      JSON.stringify(a.opening_times) === JSON.stringify(b.opening_times);
+    const hourSets = locs.filter(
+      (m, i) => locs.findIndex((o) => sameHours(o, m)) === i,
+    );
     const directions = text(l.directions);
     body = (
       <View>
@@ -364,111 +415,49 @@ export function ChargerDetail({
           ) : (
             <Text
               style={[type.body, { color: c.muted, fontSize: fs(fontSize.md) }]}
+              testID="detail-price-per-charger"
             >
-              {t("price.unknown")}
+              {sharedPrice ? t("price.unknown") : t("price.perCharger")}
             </Text>
           )}
         </Section>
 
-        <Section level={sectionLevel} title={t("detail.connectors")}>
-          <View role="list">
-            {l.evses.flatMap((e) =>
-              e.connectors.map((x) => {
-                const kind = evseKind(e.status);
-                const col = statusColor(kind, c);
-                const standard = p.connector(x.standard);
-                const power = i18n.kw(x.max_power_kw);
-                return (
-                  <View
-                    key={`${e.uid}/${x.id}`}
-                    role="listitem"
-                    aria-label={t("detail.connectorA11y", {
-                      standard,
-                      power,
-                      status: p.status(kind),
-                      id: e.evse_id ?? e.uid,
-                    })}
-                    style={[styles.connector, { borderBottomColor: c.border }]}
-                    testID="connector"
-                  >
-                    <View style={[styles.plug, { backgroundColor: c.tint }]}>
-                      <Icon name="plug" color={c.primary} size={20} />
-                    </View>
-                    <View style={styles.flex}>
-                      <Text
-                        style={[
-                          type.strong,
-                          { color: c.text, fontSize: fs(fontSize.md) },
-                        ]}
-                      >
-                        {t("detail.connector", { standard, power })}
-                      </Text>
-                      <Text
-                        style={[
-                          type.mono,
-                          { color: c.muted, fontSize: fs(fontSize.xs + 1) },
-                        ]}
-                        selectable
-                      >
-                        {[
-                          e.evse_id ?? e.uid,
-                          e.physical_reference &&
-                            t("detail.reference", {
-                              reference: e.physical_reference,
-                            }),
-                          e.floor_level &&
-                            t("detail.floor", { floor: e.floor_level }),
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </Text>
-                    </View>
-                    <View style={styles.status}>
-                      <StatusGlyph kind={kind} color={col} />
-                      <Text
-                        style={[
-                          type.strong,
-                          { color: col, fontSize: fs(fontSize.sm) },
-                        ]}
-                      >
-                        {p.status(kind)}
-                      </Text>
-                    </View>
-                  </View>
-                );
-              }),
-            )}
-          </View>
+        <Section level={sectionLevel} title={t("detail.chargers")}>
+          <ChargerList
+            locations={locs}
+            level={sectionLevel}
+            signedIn={auth.state === "signedIn"}
+            onScan={() =>
+              router.push(auth.state === "signedIn" ? "/start" : "/account")
+            }
+            onCharge={charge}
+          />
         </Section>
 
-        <Section
-          level={sectionLevel}
-          title={t("detail.hours")}
-          aside={
-            hours.current ? <OpenNow current={hours.current} /> : undefined
-          }
-        >
-          {hours.lines.map((line) => (
-            <Text
-              key={line}
-              style={[type.body, { color: c.text, fontSize: fs(fontSize.md) }]}
+        {hourSets.map((m) => {
+          const h = p.hours(m);
+          return (
+            <Section
+              key={m.id}
+              level={sectionLevel}
+              title={t("detail.hours")}
+              aside={h.current ? <OpenNow current={h.current} /> : undefined}
             >
-              {line}
-            </Text>
-          ))}
-          {hours.exceptions.length > 0 && (
-            <View style={styles.exceptions} testID="detail-exceptions">
-              <Text
-                role="heading"
-                aria-level={sectionLevel + 1}
-                style={[
-                  type.strong,
-                  { color: c.text, fontSize: fs(fontSize.sm + 1) },
-                ]}
-              >
-                {t("detail.exceptional")}
-              </Text>
-              {hours.exceptions.map((line) => (
+              {hourSets.length > 1 && (
+                <Text
+                  style={[
+                    type.strong,
+                    { color: c.text, fontSize: fs(fontSize.sm + 1) },
+                  ]}
+                  testID="detail-hours-members"
+                >
+                  {locs
+                    .filter((o) => sameHours(o, m))
+                    .map((o) => o.name)
+                    .join(", ")}
+                </Text>
+              )}
+              {h.lines.map((line) => (
                 <Text
                   key={line}
                   style={[
@@ -479,21 +468,46 @@ export function ChargerDetail({
                   {line}
                 </Text>
               ))}
-            </View>
-          )}
-          {hours.zoneNote ? (
-            <Text
-              testID="detail-zone"
-              style={[
-                type.body,
-                styles.zoneNote,
-                { color: c.muted, fontSize: fs(fontSize.sm) },
-              ]}
-            >
-              {hours.zoneNote}
-            </Text>
-          ) : null}
-        </Section>
+              {h.exceptions.length > 0 && (
+                <View style={styles.exceptions} testID="detail-exceptions">
+                  <Text
+                    role="heading"
+                    aria-level={sectionLevel + 1}
+                    style={[
+                      type.strong,
+                      { color: c.text, fontSize: fs(fontSize.sm + 1) },
+                    ]}
+                  >
+                    {t("detail.exceptional")}
+                  </Text>
+                  {h.exceptions.map((line) => (
+                    <Text
+                      key={line}
+                      style={[
+                        type.body,
+                        { color: c.text, fontSize: fs(fontSize.md) },
+                      ]}
+                    >
+                      {line}
+                    </Text>
+                  ))}
+                </View>
+              )}
+              {h.zoneNote ? (
+                <Text
+                  testID="detail-zone"
+                  style={[
+                    type.body,
+                    styles.zoneNote,
+                    { color: c.muted, fontSize: fs(fontSize.sm) },
+                  ]}
+                >
+                  {h.zoneNote}
+                </Text>
+              ) : null}
+            </Section>
+          );
+        })}
 
         {directions ? (
           <Section level={sectionLevel} title={t("detail.gettingThere")}>
@@ -529,15 +543,19 @@ export function ChargerDetail({
       />
       <Button
         label={
-          auth.state === "signedIn"
-            ? t("detail.chargeHere")
-            : t("detail.signInToCharge")
+          auth.state !== "signedIn"
+            ? t("detail.signInToCharge")
+            : single
+              ? t("detail.chargeHere")
+              : t("charger.scanOrType")
         }
-        icon="bolt"
+        icon={single || auth.state !== "signedIn" ? "bolt" : "scan"}
         onPress={() =>
-          auth.state === "signedIn"
-            ? router.push(`/charge/${id}`)
-            : router.push("/account")
+          auth.state !== "signedIn"
+            ? router.push("/account")
+            : single
+              ? router.push(`/charge/${ids[0]}`)
+              : router.push("/start")
         }
         style={[styles.action, styles.primaryAction, { flexBasis: dim(168) }]}
         testID="charge"
@@ -550,7 +568,7 @@ export function ChargerDetail({
       role="link"
       aria-label={t("report.open")}
       onPress={() =>
-        router.push({ pathname: "/report", params: { location: id } })
+        router.push({ pathname: "/report", params: { location: ids[0] } })
       }
       style={styles.link}
       testID="detail-report"

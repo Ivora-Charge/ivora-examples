@@ -1,6 +1,7 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { i18n, t, tn } from "../i18n";
 import { cityLine } from "../lib/address";
+import { selectionKey } from "../lib/place";
 import { present } from "../lib/present";
 import type { LocationSummary } from "../lib/types";
 import {
@@ -36,7 +37,7 @@ export function PlaceRow({
   const compact = !useWide();
   const avail = p.availability(place);
   const closed = p.closedNote(place);
-  const price = p.lead(place.price);
+  const price = p.placeLead(place);
   const extras = p.extras(place.price);
   const where = [place.address, cityLine(place)].filter(Boolean).join(", ");
   // Phones: words that stand in for a missing price are quieter than a real one.
@@ -289,7 +290,7 @@ export function PlaceList({
           <PlaceRow
             key={place.id}
             place={place}
-            selected={place.id === selectedId}
+            selected={selectionKey(place) === selectedId}
             onPress={() => onSelect(place)}
           />
         ))

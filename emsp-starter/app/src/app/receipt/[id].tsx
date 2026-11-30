@@ -2,6 +2,7 @@ import { router, useLocalSearchParams } from "expo-router";
 import { useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useAuth } from "../../components/AuthProvider";
+import { EvseIdText } from "../../components/ChargerList";
 import { Button } from "../../components/Controls";
 import { Card, Fact, Notice, Page } from "../../components/Page";
 import { i18n, t } from "../../i18n";
@@ -116,7 +117,19 @@ export default function ReceiptPage() {
       {r.demo && <Notice kind="info">{t("receipt.demo")}</Notice>}
       <Card title={r.place.name ?? t("receipt.session")} icon="receipt">
         <Fact label={t("receipt.where")} value={where} />
-        <Fact label={t("receipt.charger")} value={r.place.evseId} />
+        <Fact
+          label={t("receipt.charger")}
+          // The end that tells this charger from its neighbours in bold, as the
+          // list and the confirm screen show it, to check against the charger.
+          value={
+            <EvseIdText
+              id={r.place.evseId}
+              size={fs(fontSize.md)}
+              color={c.text}
+            />
+          }
+          testID="receipt-charger"
+        />
         {r.place.connector ? (
           <Fact
             label={t("receipt.connector")}

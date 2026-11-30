@@ -87,8 +87,45 @@ export type DisplayPrice = {
   summary: string;
 };
 
+/** One charger of a place, as the grouped search lists it (see the server README, "Places"). */
+export type PlaceEvse = {
+  uid: string;
+  evse_id?: string;
+  /** What is printed on the charger. Often absent. */
+  physical_reference?: string;
+  floor_level?: string;
+  status: EvseStatus;
+  /** Position from 1 in the operator's order across the place's members. */
+  order: number;
+  max_power_kw: number;
+  connector_standards: ConnectorStandard[];
+  price_summary?: string;
+};
+
+/** One OCPI Location of a place. A start addresses it: `locationId` with an EVSE `uid`. */
+export type PlaceMember = {
+  locationId: string;
+  name: string;
+  evse_count: number;
+  evses: PlaceEvse[];
+};
+
 export type LocationSummary = {
+  /**
+   * A location's ID; for a place (`place: true`) the place's ID, which changes when a
+   * member joins or leaves a search. Use it only as a key within one response; never
+   * store it or send it to the server.
+   */
   id: string;
+  /** Present on a place of the grouped search (`group=place`). */
+  place?: true;
+  member_count?: number;
+  members?: PlaceMember[];
+  /**
+   * A place whose members keep different hours: open when any member is, absent when
+   * unknown. A place with one set of hours says it in `opening_times`.
+   */
+  open_now?: boolean;
   name: string;
   address: string;
   postal_code?: string;
@@ -117,6 +154,8 @@ export type LocationSummary = {
     free: boolean;
     summary: string;
     currency?: string;
+    /** The members' prices differ and this is the lowest. */
+    from?: true;
     lead?: LeadPrice;
     /**
      * The other dimensions that cost something, the first rate of each; `conditional`
@@ -159,6 +198,8 @@ export type SearchResult = {
   mode: Mode;
   items: LocationSummary[];
   total: number;
+  /** Grouped search: the matching chargers in those places. */
+  total_chargers?: number;
   limit: number;
   offset: number;
 };
