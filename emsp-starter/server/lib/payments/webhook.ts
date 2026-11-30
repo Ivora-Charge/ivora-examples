@@ -1,6 +1,7 @@
 import "server-only";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { logText } from "@/lib/server/log-error";
+import { onCheckoutCompleted } from "./cards";
 import type { PaymentDeps } from "./registry";
 import { audit, cancelHold, holdKey, nowOf, settleCdr } from "./settle";
 import { refundStatusOf, type Payment } from "./store";
@@ -217,7 +218,10 @@ async function onDispute(dispute: Record<string, unknown>, deps: PaymentDeps) {
   if (done) await audit(deps, "payment.review", done, { reason: "dispute" });
 }
 
-/** A card saved through the PaymentSheet becomes the default when there is none. */
+/**
+ * A card saved through the PaymentSheet (or, where Stripe raises it for one, Checkout's
+ * page on the web) becomes the default when there is none.
+ */
 async function onSetup(intent: Record<string, unknown>, deps: PaymentDeps) {
   const customer = intent.customer;
   const pm = intent.payment_method;
@@ -263,6 +267,11 @@ export async function handleEvent(
       await onCharge(event.type, object as unknown as Charge, deps);
     else if (event.type === "setup_intent.succeeded")
       await onSetup(object, deps);
+    else if (
+      event.type === "checkout.session.completed" &&
+      object.object === "checkout.session"
+    )
+      await onCheckoutCompleted(object, deps);
   } catch (e) {
     // Not recorded: Stripe delivers it again. Every step above is a compare-and-swap,
     // so handling it twice changes nothing twice.

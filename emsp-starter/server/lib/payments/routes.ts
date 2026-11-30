@@ -17,7 +17,14 @@ import {
   WEBHOOK_FAILED,
   WEBHOOK_REFUSED,
 } from "@/lib/setup/log";
-import { listCards, removeCard, setDefaultCard, setupCard } from "./cards";
+import {
+  confirmCardCheckout,
+  listCards,
+  removeCard,
+  setDefaultCard,
+  setupCard,
+  startCardCheckout,
+} from "./cards";
 import { commandDepsOf } from "./listen";
 import { paymentDeps, type PaymentDeps } from "./registry";
 import { PaymentError } from "./settle";
@@ -29,6 +36,8 @@ import { handleEvent, parseEvent, verifySignature } from "./webhook";
  *
  *   GET    /api/v1/cards                      the saved cards (brand, last 4, expiry)
  *   POST   /api/v1/cards/setup                { requestId, stripeVersion } -> PaymentSheet setup
+ *   POST   /api/v1/cards/checkout             { requestId, returnTo } -> Stripe's page (web)
+ *   POST   /api/v1/cards/checkout/confirm     { checkoutId } -> back from Stripe's page
  *   PUT    /api/v1/cards/default              { paymentMethodId }
  *   DELETE /api/v1/cards/{id}
  *   POST   /api/v1/charges                    { requestId, locationId, evseUid?, connectorId? }
@@ -93,6 +102,28 @@ export const setupRoute = (request: Request) =>
     const input = await body(request);
     if (!input) return json(request, { error: "Send a JSON object." }, 400);
     return json(request, await setupCard(driver, input, deps));
+  });
+
+export const checkoutRoute = (request: Request) =>
+  driverRoute(request, "card checkout", async (driver, deps) => {
+    const input = await body(request);
+    if (!input) return json(request, { error: "Send a JSON object." }, 400);
+    return json(
+      request,
+      await startCardCheckout(
+        driver,
+        input,
+        request.headers.get("origin"),
+        deps,
+      ),
+    );
+  });
+
+export const checkoutConfirmRoute = (request: Request) =>
+  driverRoute(request, "card checkout return", async (driver, deps) => {
+    const input = await body(request);
+    if (!input) return json(request, { error: "Send a JSON object." }, 400);
+    return json(request, await confirmCardCheckout(driver, input, deps));
   });
 
 export const defaultCardRoute = (request: Request) =>

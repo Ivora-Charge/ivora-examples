@@ -37,16 +37,6 @@ export const config = {
   get mapAttributionUrl(): string | undefined {
     return httpsUrl(process.env.EXPO_PUBLIC_MAP_ATTRIBUTION_URL);
   },
-  /**
-   * Where drivers get your phone apps (their store pages), linked from the web build
-   * where it says a card is saved in the phone app. Empty: the words alone.
-   */
-  get iosAppUrl(): string | undefined {
-    return httpsUrl(process.env.EXPO_PUBLIC_IOS_APP_URL);
-  },
-  get androidAppUrl(): string | undefined {
-    return httpsUrl(process.env.EXPO_PUBLIC_ANDROID_APP_URL);
-  },
 };
 
 /**

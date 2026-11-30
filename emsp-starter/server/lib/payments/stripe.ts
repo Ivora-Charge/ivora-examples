@@ -90,6 +90,21 @@ export type SetupIntent = {
   status: string;
 };
 
+/**
+ * A Checkout Session in setup mode: Stripe's hosted page where a driver on the web adds
+ * a card to their Customer. `setup_intent` is expanded where we ask for it.
+ */
+export type CheckoutSession = {
+  id: string;
+  object: "checkout.session";
+  mode: "payment" | "setup" | "subscription";
+  status: "open" | "complete" | "expired" | null;
+  url: string | null;
+  customer: string | null;
+  metadata?: Record<string, string> | null;
+  setup_intent: SetupIntent | string | null;
+};
+
 export type Refund = {
   id: string;
   object: "refund";
@@ -164,7 +179,7 @@ export function stripeClient(secretKey: string, options: StripeOptions = {}) {
     params: Params | undefined,
     headers: Record<string, string>,
   ): Promise<T> {
-    const what = `${method} ${path.split("?")[0].replace(/\/(pi|cus|pm|seti|re|ch)_[^/]+/g, "/$1_…")}`;
+    const what = `${method} ${path.split("?")[0].replace(/\/(pi|cus|pm|seti|re|ch|cs)_[^/]+/g, "/$1_…")}`;
     const body = params ? formEncode(params) : undefined;
     const url =
       method === "GET" && body?.size
@@ -286,6 +301,42 @@ export function stripeClient(secretKey: string, options: StripeOptions = {}) {
         { customer },
         { idempotencyKey, stripeVersion },
       ),
+    /**
+     * Stripe's hosted page that saves a card on the driver's Customer (Checkout in
+     * setup mode), for the web, where the PaymentSheet does not run. Cards only; the
+     * driver's reference is on the session and on its SetupIntent. `successUrl` must
+     * hold `{CHECKOUT_SESSION_ID}`, which Stripe replaces with the session's ID.
+     */
+    createSetupCheckout: (
+      p: {
+        customer: string;
+        driverRef: string;
+        /** Which cards the page offers; nothing is charged in it. */
+        currency: string;
+        successUrl: string;
+        cancelUrl: string;
+      },
+      idempotencyKey: string,
+    ) =>
+      request<CheckoutSession>(
+        "POST",
+        "/v1/checkout/sessions",
+        {
+          mode: "setup",
+          customer: p.customer,
+          currency: p.currency.toLowerCase(),
+          payment_method_types: ["card"],
+          success_url: p.successUrl,
+          cancel_url: p.cancelUrl,
+          metadata: { driver_ref: p.driverRef },
+          setup_intent_data: { metadata: { driver_ref: p.driverRef } },
+        },
+        { idempotencyKey },
+      ),
+    getCheckoutSession: (id: string) =>
+      request<CheckoutSession>("GET", `/v1/checkout/sessions/${enc(id)}`, {
+        expand: ["setup_intent"],
+      }),
     listCards: (customer: string) =>
       request<{ data: PaymentMethod[] }>(
         "GET",
