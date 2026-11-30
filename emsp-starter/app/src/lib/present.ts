@@ -96,7 +96,8 @@ export function present(i: I18n) {
     )
       return { amount: t("price.perCharger"), unit: "" };
     const lead_ = lead(price);
-    if (price?.from && !price.free)
+    // An older server's own summary may already say "from".
+    if (price?.from && !price.free && price.lead && price.currency)
       return {
         amount: t("price.from", { price: lead_.amount }),
         unit: lead_.unit,

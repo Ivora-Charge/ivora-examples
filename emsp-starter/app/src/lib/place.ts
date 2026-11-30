@@ -96,6 +96,17 @@ export function evseIdParts(
 }
 
 /**
+ * An EVSE ID as a screen reader should say it: each part spelled out, the separators
+ * as pauses ("ZZ*MCK*E31" reads "Z Z, M C K, E 3 1", not "Z Z star M C K star E 31").
+ */
+export const spokenEvseId = (id: string) =>
+  id
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((part) => part.split("").join(" "))
+    .join(", ");
+
+/**
  * Whether a typed or scanned code names this EVSE: a driver compares it with the ID on
  * the charger, so separators and case do not matter.
  */

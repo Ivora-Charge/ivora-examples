@@ -185,7 +185,18 @@ describe("a place of chargers the operator does not label", () => {
     await act(async () => all("charger-charge")[1].click());
     expect(router.push).toHaveBeenCalledWith({
       pathname: "/charge/[id]",
-      params: { id: "loc-2", evse: "uid-2", base: "1" },
+      params: {
+        id: "loc-2",
+        evse: "uid-2",
+        base: "1",
+        ids: "NL*HUB*E101,NL*HUB*E102,NL*HUB*E103",
+      },
+    });
+    // The first member has base 0, and still passes it so its title shows.
+    await act(async () => all("charger-charge")[0].click());
+    expect(router.push).toHaveBeenLastCalledWith({
+      pathname: "/charge/[id]",
+      params: expect.objectContaining({ id: "loc-1", base: "0" }),
     });
     await act(async () => byId("charger-scan")!.click());
     expect(router.push).toHaveBeenLastCalledWith("/start");
@@ -307,6 +318,34 @@ describe("the confirm screen", () => {
       byId("confirm-charger")!.querySelector('[data-testid="evse-id-end"]')
         ?.textContent,
     ).toMatch(/2$/);
+    params.current = {};
+  });
+
+  it("titles the place's first member and bolds the end the list bolds", async () => {
+    params.current = {
+      id: "loc-1",
+      evse: "uid-1",
+      base: "0",
+      ids: "NL*HUB*E101,NL*HUB*E102,NL*HUB*E103",
+    };
+    await act(async () =>
+      root.render(
+        <AuthProvider>
+          <ConfirmCharge />
+        </AuthProvider>,
+      ),
+    );
+    await vi.waitFor(() => expect(byId("confirm-charger")).toBeTruthy());
+    expect(byId("confirm-charger-title")?.textContent).toBe("Charger 1");
+    expect(
+      byId("confirm-charger")!.querySelector('[data-testid="evse-id-end"]')
+        ?.textContent,
+    ).toBe("1");
+    expect(
+      byId("confirm-charger")!
+        .querySelector('[data-testid="evse-id"]')
+        ?.getAttribute("aria-label"),
+    ).toBe("N L, H U B, E 1 0 1");
     params.current = {};
   });
 });

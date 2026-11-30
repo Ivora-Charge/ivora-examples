@@ -173,7 +173,9 @@ export default function Report() {
                 label={e.evse_id ?? e.uid}
                 detail={
                   e.physical_reference
-                    ? t("detail.reference", { reference: e.physical_reference })
+                    ? t("charger.reference", {
+                        reference: e.physical_reference,
+                      })
                     : undefined
                 }
                 selected={evseUid === e.uid}

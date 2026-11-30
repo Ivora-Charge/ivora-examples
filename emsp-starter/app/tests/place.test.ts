@@ -155,6 +155,13 @@ describe("a place's price", () => {
     expect(p.placeLead(place({ price })).amount).not.toMatch(/^from/);
   });
 
+  it("never prints from twice for a server without lead", () => {
+    const { lead: _lead, ...older } = price;
+    expect(p.placeLead(place({ price: { ...older, from: true } })).amount).toBe(
+      "from €0.35 per kWh",
+    );
+  });
+
   it("never combines currencies: it sends the driver to each charger's own price", () => {
     const members = place().members!;
     members[0].evses[0].price_summary = "€0.35 per kWh";

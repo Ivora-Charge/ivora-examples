@@ -25,6 +25,7 @@ import {
   type Card as SavedCard,
   type Quote,
 } from "../../lib/charging";
+import { spokenEvseId } from "../../lib/place";
 import { present } from "../../lib/present";
 import { startPush } from "../../lib/push";
 import { evseKind } from "../../lib/status";
@@ -62,11 +63,13 @@ export default function ConfirmCharge() {
   const { c } = useTheme();
   const { fs } = useScale();
   const auth = useAuth();
-  const { id, evse, base } = useLocalSearchParams<{
+  const { id, evse, base, ids } = useLocalSearchParams<{
     id: string;
     evse?: string;
     /** Chargers before this location's own in the place, for numbering. */
     base?: string;
+    /** The place's EVSE IDs, comma-separated, so the bold end matches the list. */
+    ids?: string;
   }>();
   const token = auth.token;
   const [load, setLoad] = useState<Load>({ state: "loading" });
@@ -264,9 +267,14 @@ export default function ConfirmCharge() {
     return x?.price ? p.detailPrice(x.price) : undefined;
   })();
 
-  const siblings = load.location.evses.flatMap((e) =>
-    e.evse_id ? [e.evse_id] : [],
-  );
+  // The list told the bold end against the whole place; a start from elsewhere only
+  // knows this location's own.
+  const siblings = [
+    ...new Set([
+      ...load.location.evses.flatMap((e) => (e.evse_id ? [e.evse_id] : [])),
+      ...(ids ? ids.split(",").filter(Boolean) : []),
+    ]),
+  ];
   return (
     <Page title={t("confirm.title")} testID="confirm-screen">
       <Text
@@ -313,7 +321,9 @@ export default function ConfirmCharge() {
               key={o.key}
               label={o.label}
               detail={[o.title, o.detail].filter(Boolean).join(" · ")}
-              spoken={[o.title, o.evseId, o.detail].filter(Boolean).join(" · ")}
+              spoken={[o.title, spokenEvseId(o.evseId), o.detail]
+                .filter(Boolean)
+                .join(" · ")}
               extra={
                 <EvseIdText
                   id={o.evseId}
