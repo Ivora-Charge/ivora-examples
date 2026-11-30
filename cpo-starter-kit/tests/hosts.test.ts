@@ -13,7 +13,7 @@ import {
   type Member,
   type NetworkAction,
 } from "@/lib/hosts";
-import { modulesFor } from "@/lib/modules";
+import { modulesFor, resolveSwitches } from "@/lib/modules";
 import {
   assignableRoles,
   atLeast,
@@ -159,7 +159,7 @@ describe("what a host user may do", () => {
     const m: Member = { role: HOST_ROLE, host: null };
     expect(readsNetwork(m)).toBe(false);
     for (const action of ACTIONS) expect(may(m, action, SITE_A)).toBe(false);
-    expect(modulesFor(m, { fleet: true })).toEqual([]);
+    expect(modulesFor(m, resolveSwitches({ fleet: true }, {}))).toEqual([]);
   });
 
   it("keeps the operator roles as before", () => {
@@ -184,7 +184,9 @@ describe("what a host user may do", () => {
 
   it("shows a host user only their sections, and Pricing and Team with their switches", () => {
     const slugs = (p = NO_PERMISSIONS) =>
-      modulesFor(hostUser(p), { fleet: true }).map((m) => m.slug);
+      modulesFor(hostUser(p), resolveSwitches({ fleet: true }, {})).map(
+        (m) => m.slug,
+      );
     expect(slugs()).toEqual(["overview", "chargers", "live", "reports"]);
     expect(slugs({ ...NO_PERMISSIONS, editPrices: true })).toContain("pricing");
     expect(slugs({ ...NO_PERMISSIONS, invite: true })).toContain("team");
@@ -192,7 +194,9 @@ describe("what a host user may do", () => {
     expect(slugs(ALL_ON)).not.toContain("settings");
     expect(slugs(ALL_ON)).not.toContain("cards");
     expect(
-      modulesFor(staff("viewer"), { fleet: false }).map((m) => m.slug),
+      modulesFor(staff("viewer"), resolveSwitches({ fleet: false }, {})).map(
+        (m) => m.slug,
+      ),
     ).toContain("hosts");
   });
 });

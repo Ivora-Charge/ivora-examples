@@ -500,6 +500,21 @@ export type Database = {
         Update: { [_ in never]: never };
         Relationships: [];
       };
+      cpo_operator_modules: {
+        Row: {
+          operator_id: string;
+          module: string;
+          enabled: boolean;
+          rev: number;
+          source: string;
+          updated_by: string | null;
+          updated_at: Timestamp;
+        };
+        // Written only through cpo_set_module.
+        Insert: { [_ in never]: never };
+        Update: { [_ in never]: never };
+        Relationships: [];
+      };
       cpo_host_fee_plans: {
         Row: {
           id: string;
@@ -1034,6 +1049,16 @@ export type Database = {
           p_limit: number;
         };
         Returns: Database["public"]["Tables"]["cpo_card_sessions"]["Row"][];
+      };
+      cpo_set_module: {
+        Args: {
+          p_actor: string;
+          p_operator: string;
+          p_module: string;
+          p_enabled: boolean;
+          p_expected_rev: number;
+        };
+        Returns: number;
       };
       cpo_set_host_fee_plan: {
         Args: {

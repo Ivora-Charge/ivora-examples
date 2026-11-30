@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { config } from "@/lib/server/env";
 import { currentStaff } from "@/lib/server/auth";
 import { modulesFor } from "@/lib/modules";
+import { currentModules } from "@/lib/server/modules";
 import { ROLE_LABELS } from "@/lib/roles";
 import { brandThemeCss } from "@/lib/brand-colors";
 import { getOnboarding } from "@/lib/server/onboarding";
@@ -53,7 +54,7 @@ export default async function StaffLayout({
   const staff = await signedInStaff();
   const themeCss = await brandCss(staff);
   const sections = staff
-    ? modulesFor(staff, { fleet: config.fleetModule })
+    ? modulesFor(staff, (await currentModules()).switches)
     : [];
   return (
     <div className={staff ? "shell" : "shell signed-out"}>

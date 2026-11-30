@@ -1,5 +1,7 @@
 import "server-only";
 
+import { MODULE_DEFS, parseModuleFlag, type EnvDefaults } from "../modules";
+
 export const DEFAULT_API_BASE_URL = "https://api.ivoracharge.com";
 export const DEFAULT_DASHBOARD_URL = "https://platform.ivoracharge.com";
 
@@ -141,12 +143,28 @@ export const config = {
     return env("CRON_SECRET") ?? "";
   },
   /**
-   * The optional fleet and RFID cards module (Cards), off by default: on with
-   * FLEET_MODULE=1 (or true). Demo mode honours it too.
+   * The module switches' starting state from MODULE_* (see docs/modules.md): `on`,
+   * `off` or null (no default, so the built-in default, off, applies). A stored switch
+   * on the Modules page overrides it. FLEET_MODULE stays an alias of MODULE_FLEET;
+   * MODULE_FLEET wins when it holds a value. `warnings` names each variable with a
+   * value that is neither on nor off (never the value itself).
    */
-  get fleetModule() {
-    const v = env("FLEET_MODULE")?.toLowerCase();
-    return v === "1" || v === "true";
+  get moduleDefaults(): { defaults: EnvDefaults; warnings: string[] } {
+    const defaults: EnvDefaults = {};
+    const warnings: string[] = [];
+    for (const def of MODULE_DEFS) {
+      const names =
+        def.key === "fleet" ? [def.envVar, "FLEET_MODULE"] : [def.envVar];
+      for (const name of names) {
+        const { value, invalid } = parseModuleFlag(env(name));
+        if (invalid)
+          warnings.push(
+            `${name} is not on or off, so it is ignored (the built-in default, off, applies).`,
+          );
+        if (value && !defaults[def.key]) defaults[def.key] = value;
+      }
+    }
+    return { defaults, warnings };
   },
   /** One-time secret that unlocks the setup screen for the first owner. */
   get setupSecret() {

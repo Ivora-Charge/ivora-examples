@@ -2,7 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { atLeast } from "@/lib/roles";
 import { requireRole } from "@/lib/server/auth";
-import { config } from "@/lib/server/env";
+import { requireModule } from "@/lib/server/modules";
 import {
   CARD_SESSIONS,
   FleetError,
@@ -96,7 +96,7 @@ export default async function Page({
   params: Promise<{ id: string }>;
   searchParams: Promise<{ days?: string | string[] }>;
 }) {
-  if (!config.fleetModule) notFound();
+  await requireModule("fleet");
   const me = await requireRole("viewer");
   const { id } = await params;
   if (!/^\d{1,15}$/.test(id)) notFound();
@@ -105,7 +105,7 @@ export default async function Page({
   let v: CardDetail;
   try {
     v = await loadCard(
-      getFleet(),
+      getFleet(true),
       me,
       Number(id),
       typeof days === "string" ? days : null,

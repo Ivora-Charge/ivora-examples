@@ -4,6 +4,7 @@ import { modulesFor } from "@/lib/modules";
 import { atLeast } from "@/lib/roles";
 import { requireNetworkReader } from "@/lib/server/auth";
 import { config } from "@/lib/server/env";
+import { currentModules } from "@/lib/server/modules";
 import {
   getOnboarding,
   loadOnboarding,
@@ -142,7 +143,7 @@ async function Content() {
       <section className="card" aria-labelledby="next-heading">
         <h2 id="next-heading">Sections</h2>
         <ul className="rows">
-          {modulesFor(me, { fleet: config.fleetModule })
+          {modulesFor(me, (await currentModules()).switches)
             .filter((m) => m.slug !== "overview")
             .map((m) => (
               <li key={m.slug}>

@@ -2533,6 +2533,40 @@ details.setup[open] > summary {
 section.card[id] {
   scroll-margin-top: var(--space-4);
 }
+.module-list {
+  display: grid;
+  gap: var(--space-4);
+  margin: 0 0 var(--space-4);
+  padding: 0;
+  list-style: none;
+}
+.module-facts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1) var(--space-4);
+  margin: 0 0 var(--space-3);
+}
+.module-facts dt {
+  font-weight: 600;
+}
+.module-facts dd {
+  margin: 0 0 var(--space-2);
+  overflow-wrap: anywhere;
+}
+.module-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+@media (min-width: 48rem) {
+  .module-facts {
+    grid-template-columns: max-content minmax(0, 1fr);
+  }
+  .module-facts dd {
+    margin: 0;
+  }
+}
 .brand-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
