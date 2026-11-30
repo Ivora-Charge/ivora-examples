@@ -65,3 +65,18 @@ describe("the app's offline demo charges like the server's demo mode", () => {
     expect(constant("DEMO_HOLD")).toBe(HOLD_AMOUNTS_DEFAULT.EUR);
   });
 });
+
+describe("the demo locations' postcodes", () => {
+  it("are in the format of each location's own country", async () => {
+    const formats: Record<string, RegExp> = {
+      NLD: /^\d{4} [A-Z]{2}$/,
+      CAN: /^[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z] \d[ABCEGHJ-NPRSTV-Z]\d$/,
+    };
+    const { locations } = await snapshot();
+    expect(new Set(locations.map((l) => l.country))).toEqual(
+      new Set(Object.keys(formats)),
+    );
+    for (const l of locations)
+      expect(l.postal_code, l.name).toMatch(formats[l.country]);
+  });
+});
