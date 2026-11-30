@@ -12,12 +12,25 @@ const KNOWN: Record<string, string> = {
     "This connected charger only accepts a password of 32 to 40 hexadecimal characters (0-9, a-f). Choose “Set a new password” to generate one in that format; if this keeps happening, tell the site operator.",
   password_push_unproven_vendor:
     "This charger model isn't approved for remote password changes yet: set the password on the charger itself, then save it here while the charger is offline.",
+  // The kit's own answer when Ivora did not confirm a password change.
+  password_unconfirmed:
+    "The charger didn't confirm the new password, so don't use it. Choose “Set a new password” to try again, or set the password on the charger itself.",
   stations_admin_required:
     "Changing the password of a connected charger needs an Ivora API key with the stations:admin scope. Ask the site operator to give this app's key that scope, or set a new password while the charger is offline.",
 };
 
+/**
+ * Fallback for an unmapped error while setting a password. The kit generates
+ * the password, so "check the value you entered" would be wrong there.
+ */
+export const PASSWORD_FALLBACK =
+  "The charger didn't confirm the new password. Choose “Set a new password” to try again, or set the password on the charger itself.";
+
+/** Where the error happened: the password path has its own fallback. */
+export type ErrorPath = "form" | "password";
+
 /** What the operator can do about an error, by kind (see docs/conventions.md). */
-export function nextStep(e: ErrorCode): string {
+export function nextStep(e: ErrorCode, path: ErrorPath = "form"): string {
   const known = KNOWN[e.error];
   if (known) return known;
   if (e.error === "network_error")
@@ -26,5 +39,6 @@ export function nextStep(e: ErrorCode): string {
     return "Sign in again, then retry.";
   if (/^(http_5|operator_password_missing|configuration)/.test(e.error))
     return "This is not something you can fix on site. Tell the site operator and try again later.";
+  if (path === "password") return PASSWORD_FALLBACK;
   return "Check the value you entered, then try again.";
 }
