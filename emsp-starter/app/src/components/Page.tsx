@@ -165,7 +165,7 @@ export function Fact({
   testID,
 }: {
   label: string;
-  value: string;
+  value: ReactNode;
   strong?: boolean;
   testID?: string;
 }) {

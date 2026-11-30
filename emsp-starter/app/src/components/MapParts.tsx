@@ -12,6 +12,7 @@ import { i18n, t, tn } from "../i18n";
 import type { Bounds, LatLng } from "../lib/geo";
 import { present } from "../lib/present";
 import { placeKind } from "../lib/status";
+import { badgeCount } from "../lib/place";
 import type { LocationSummary } from "../lib/types";
 import {
   brand,
@@ -59,7 +60,9 @@ export function PlaceMarker({
   onPress: () => void;
 }) {
   const { c } = useTheme();
+  const { fs, dim } = useScale();
   const { label, closed } = p.marker(place);
+  const count = badgeCount(place);
   return (
     <Pressable
       role="button"
@@ -69,7 +72,7 @@ export function PlaceMarker({
       testID={`marker-${place.name}`}
       style={[
         styles.marker,
-        closed && styles.markerClosed,
+        (closed || count > 0) && styles.markerClosed,
         selected && styles.markerSelected,
       ]}
     >
@@ -91,6 +94,33 @@ export function PlaceMarker({
           testID="marker-closed"
         >
           <Icon name="clock" color={c.text} size={14} />
+        </View>
+      ) : null}
+      {count > 0 ? (
+        // One pin for the place, however many chargers: their number on its corner.
+        <View
+          style={[
+            styles.countBadge,
+            {
+              backgroundColor: c.primary,
+              borderColor: c.surface,
+              minWidth: dim(22),
+              height: dim(22),
+            },
+          ]}
+          aria-hidden
+          testID="marker-count"
+        >
+          <Text
+            style={[
+              type.strong,
+              { color: c.onPrimary, fontSize: fs(fontSize.xs) },
+            ]}
+          >
+            {/* A space first: the marker's visible text reads "150 kW 3", the way its
+                name says it (WCAG 2.5.3, label in name). */}
+            {` ${i18n.number(count)}`}
+          </Text>
         </View>
       ) : null}
     </Pressable>
@@ -319,6 +349,16 @@ const styles = StyleSheet.create({
     right: 0,
     width: 20,
     height: 20,
+    borderRadius: radius.pill,
+    borderWidth: 1.5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  countBadge: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    paddingHorizontal: space.xs,
     borderRadius: radius.pill,
     borderWidth: 1.5,
     alignItems: "center",

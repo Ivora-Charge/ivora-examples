@@ -175,7 +175,7 @@ test.describe("a phone's page", () => {
     page,
   }) => {
     await open(page, { signedIn: true });
-    for (const name of ["Price", "Connectors", "Opening hours"])
+    for (const name of ["Price", "Chargers", "Opening hours"])
       await expect(page.getByRole("heading", { level: 2, name })).toBeVisible();
     await page.getByTestId("detail-report").focus();
     await page.keyboard.press("Tab");
@@ -286,7 +286,7 @@ test.describe("the card on wide screens", () => {
     await expect(
       card.getByRole("heading", { level: 2, name: PLACE }),
     ).toBeVisible();
-    for (const name of ["Price", "Connectors", "Opening hours"])
+    for (const name of ["Price", "Chargers", "Opening hours"])
       await expect(
         card.getByRole("heading", { level: 3, name }),
       ).toBeAttached();

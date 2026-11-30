@@ -113,12 +113,17 @@ test("a charger's page: price from the tariff, connectors, hours and directions"
   ).toBeVisible();
   await expect(page.getByTestId("detail-price")).toContainText("€0.4235");
   await expect(page.getByTestId("detail-price")).toContainText("per kWh");
-  await expect(page.getByTestId("connector")).toHaveCount(2);
-  await expect(page.getByTestId("connector").first()).toContainText(
+  // One row per charger: its own reference, EVSE ID, plug, status and price.
+  await expect(page.getByTestId("charger")).toHaveCount(2);
+  await expect(page.getByTestId("charger").first()).toContainText(
     "Type 2 · 11 kW",
   );
-  await expect(page.getByTestId("connector").first()).toContainText(
-    "ZZ*MCK*E31",
+  await expect(page.getByTestId("charger").first()).toContainText(
+    "Reference C1",
+  );
+  await expect(page.getByTestId("charger").first()).toContainText("ZZ*MCK*E31");
+  await expect(page.getByTestId("charger-price").first()).toContainText(
+    "€0.4235",
   );
   await expect(page.getByText("Mon–Sat")).toBeVisible();
   await expect(page.getByTestId("directions")).toBeVisible();

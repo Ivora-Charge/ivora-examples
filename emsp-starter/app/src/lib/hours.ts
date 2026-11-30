@@ -93,10 +93,13 @@ export type OpenState = "open" | "closed" | "closedCanCharge";
 export function openState(
   place: Pick<
     LocationSummary,
-    "opening_times" | "time_zone" | "charging_when_closed"
+    "opening_times" | "time_zone" | "charging_when_closed" | "open_now"
   >,
   now = new Date(),
 ): OpenState | undefined {
+  // A place whose members keep different hours has none of its own: the server says.
+  if (place.opening_times === undefined && place.open_now !== undefined)
+    return place.open_now ? "open" : "closed";
   const open = isOpenAt(place.opening_times, place.time_zone, now);
   if (open === undefined) return undefined;
   if (open) return "open";
