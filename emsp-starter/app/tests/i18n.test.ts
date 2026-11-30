@@ -216,12 +216,42 @@ describe("presenting places", () => {
     });
 
     it("shows a single hourly fee that applies now with its price", () => {
-      expect(p.extras(priced([other("TIME", 6600)]))).toBe("+\u00a0€0.66/h");
+      expect(p.extras(priced([other("TIME", 6600)]))).toBe(
+        "+\u00a0€0.66 per hour of charging time",
+      );
       // Per-unit precision, as in the lead.
       expect(p.extras(priced([other("PARKING_TIME", 24200)]))).toBe(
-        "+\u00a0€2.42/h",
+        "+\u00a0€2.42 per hour of parking",
       );
-      expect(p.extras(priced([other("TIME", 6612)]))).toBe("+\u00a0€0.6612/h");
+      expect(p.extras(priced([other("TIME", 6612)]))).toBe(
+        "+\u00a0€0.6612 per hour of charging time",
+      );
+    });
+
+    it("names an hourly lead the way its marker does", () => {
+      const lead = (type: "TIME" | "PARKING_TIME") =>
+        p.lead({
+          ...place.price!,
+          lead: { type, unit: "hour", priceE4: 24200, vatIncluded: true },
+        });
+      expect(lead("PARKING_TIME")).toEqual({
+        amount: "€2.42",
+        unit: "per hour of parking",
+      });
+      expect(lead("TIME")).toEqual({
+        amount: "€2.42",
+        unit: "per hour of charging time",
+      });
+    });
+
+    it("says fees for a minimum charge, alone or beside an hourly fee", () => {
+      expect(p.extras({ ...place.price!, minimum: true })).toBe("+\u00a0fees");
+      expect(p.extras(priced([other("PARKING_TIME", 24200)]))).toBe(
+        "+\u00a0€2.42 per hour of parking",
+      );
+      expect(
+        p.extras({ ...priced([other("PARKING_TIME", 24200)]), minimum: true }),
+      ).toBe("+\u00a0fees");
     });
 
     it("says fees when the other cost is a session fee, conditional, or several", () => {
@@ -308,7 +338,7 @@ describe("presenting places", () => {
         ),
       );
       expect(shown).toEqual({
-        amount: "€0.11 per kWh + €0.66 per hour",
+        amount: "€0.11 per kWh + €0.66 per hour of charging time",
         tiers: [],
         session: "plus €0.50 per session",
         later: [],
@@ -321,7 +351,7 @@ describe("presenting places", () => {
         // The confirm screen: the same line and fee; it lists `others` under their
         // own label, as the page does.
         lines: [
-          "€0.11 per kWh + €0.66 per hour",
+          "€0.11 per kWh + €0.66 per hour of charging time",
           "plus €0.50 per session",
           "Minimum €0.50",
           "At most €30.00",
@@ -354,7 +384,7 @@ describe("presenting places", () => {
         ),
       );
       expect(shown).toMatchObject({
-        amount: "€0.11 per kWh + €0.66 per hour",
+        amount: "€0.11 per kWh + €0.66 per hour of charging time",
         others: [],
         min: "Minimum €0.50 excl. VAT",
         vat: "excluding VAT",
@@ -379,13 +409,15 @@ describe("presenting places", () => {
         }),
       );
       expect(shown.amount).toBe("€0.40 per kWh");
-      expect(shown.later).toEqual(["After 45 min: plus €7.26 per hour"]);
+      expect(shown.later).toEqual([
+        "After 45 min: plus €7.26 per hour of charging time",
+      ]);
       // Not an alternative: it is not listed with the other rates.
       expect(shown.others).toEqual(["€0.3509 per kWh (22:00–06:00)"]);
       // The confirm screen has the page's lines.
       expect(shown.lines).toEqual([
         "€0.40 per kWh",
-        "After 45 min: plus €7.26 per hour",
+        "After 45 min: plus €7.26 per hour of charging time",
         "VAT included",
       ]);
     });
@@ -413,7 +445,7 @@ describe("presenting places", () => {
       expect(shown.lines).toEqual([
         "€0.40 per kWh incl. VAT",
         "plus €0.50 per session incl. VAT",
-        "Mon–Fri 07:00–21:00, after 1 h: plus €2.42 per hour parked excl. VAT",
+        "Mon–Fri 07:00–21:00, after 1 h: plus €2.42 per hour of parking excl. VAT",
       ]);
     });
 
@@ -428,7 +460,9 @@ describe("presenting places", () => {
         }),
       );
       expect(shown.later).toEqual([]);
-      expect(shown.others).toEqual(["€3.00 per hour (after 2 h)"]);
+      expect(shown.others).toEqual([
+        "€3.00 per hour of charging time (after 2 h)",
+      ]);
       expect(shown.lines).toEqual(["€0.40 per kWh", "VAT included"]);
     });
 
@@ -466,11 +500,11 @@ describe("presenting places", () => {
       ).toBe("€0.11 per kWh, Sat, Sun until 06:00, before 2027-01-01");
       // Only one of two has a condition: it stays beside its own rate.
       expect(amountOf(day, rate("TIME", 6600))).toBe(
-        "€0.11 per kWh, Mon–Fri 07:00–21:00 + €0.66 per hour",
+        "€0.11 per kWh, Mon–Fri 07:00–21:00 + €0.66 per hour of charging time",
       );
       // The same condition for both is said once.
       expect(amountOf(day, rate("TIME", 6600, day.conditions))).toBe(
-        "€0.11 per kWh + €0.66 per hour, Mon–Fri 07:00–21:00",
+        "€0.11 per kWh + €0.66 per hour of charging time, Mon–Fri 07:00–21:00",
       );
       // A session fee says its own, beside the price or leading it.
       const fee = rate("FLAT", 5000, ["07:00–21:00"]);
@@ -501,7 +535,7 @@ describe("presenting places", () => {
         }),
       );
       expect(shown).toMatchObject({
-        amount: "€0.4641 per kWh + €0.935 per hour",
+        amount: "€0.4641 per kWh + €0.935 per hour of charging time",
         tiers: ["€1.045 per kWh instead, at 50 kW or more"],
         session: "plus €0.61 per session",
         others: ["€0.275 per kWh (22:00–06:00)"],
@@ -579,8 +613,12 @@ describe("presenting places", () => {
         }),
       );
       // Parking costs nothing at any time: it is not mentioned.
-      expect(shown.amount).toBe("€0.00 per hour, first 30 min");
-      expect(shown.later).toEqual(["After 30 min: plus €2.00 per hour"]);
+      expect(shown.amount).toBe(
+        "€0.00 per hour of charging time, first 30 min",
+      );
+      expect(shown.later).toEqual([
+        "After 30 min: plus €2.00 per hour of charging time",
+      ]);
       expect(shown.others).toEqual([]);
     });
 
@@ -607,7 +645,7 @@ describe("presenting places", () => {
       ).toMatchObject({
         amount: "Depends on time and use",
         vat: "VAT included",
-        others: ["€2.00 per hour (after 2 h)"],
+        others: ["€2.00 per hour of charging time (after 2 h)"],
         lines: ["Depends on time and use", "VAT included"],
       });
     });
@@ -623,7 +661,7 @@ describe("presenting places", () => {
         }),
       );
       expect(shown.amount).toBe(
-        "€0.40 per kWh incl. VAT + €0.60 per hour excl. VAT",
+        "€0.40 per kWh incl. VAT + €0.60 per hour of charging time excl. VAT",
       );
       expect(shown.vat).toBe("");
     });
@@ -665,7 +703,10 @@ describe("presenting places", () => {
         ),
       ).toMatchObject({
         amount: "Depends on time and use",
-        others: ["€0.7139 per kWh", "€7.26 per hour (after 45 min)"],
+        others: [
+          "€0.7139 per kWh",
+          "€7.26 per hour of charging time (after 45 min)",
+        ],
         unexplained: undefined,
       });
     });

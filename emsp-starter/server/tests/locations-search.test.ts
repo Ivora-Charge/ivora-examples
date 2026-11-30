@@ -17,6 +17,7 @@ import {
   type SearchQuery,
 } from "@/lib/locations/search";
 import { API_LIMITS } from "@/lib/locations/api";
+import type { Tariff } from "@/lib/ocpi/tariffs";
 import { rateLimit } from "@/lib/server/rate-limit";
 import { MemoryLocationStore } from "@/lib/locations/store";
 
@@ -269,6 +270,46 @@ describe("location search", () => {
     // Energy only, and free: nothing besides the lead.
     expect(others("Motorway Services North")).toBeUndefined();
     expect(others("Riverside Park")).toBeUndefined();
+  });
+
+  it("counts a minimum charge as an extra, and a maximum as none", async () => {
+    const priced = async (extra: Partial<Tariff>) => {
+      const party = { countryCode: "ZZ", partyId: "MCK" };
+      const s = new MemoryLocationStore();
+      const at = "2026-10-21T10:00:00Z";
+      await s.saveLocations(ONE, sampleLocations(party), at);
+      await s.saveTariffs(
+        ONE,
+        sampleTariffs(party).map((t) =>
+          t.id === "HPC" ? { ...t, min_price: undefined, ...extra } : t,
+        ),
+        at,
+      );
+      const all = await searchLocations(s, [ONE], q({ q: "motorway" }));
+      return all.items[0].price;
+    };
+    // Energy only: no other rate, but a minimum can raise the total.
+    const withMin = await priced({ min_price: { excl_vat: 1 } });
+    expect(withMin?.minimum).toBe(true);
+    expect(withMin?.others).toBeUndefined();
+    // A zero minimum adds nothing.
+    expect(
+      (await priced({ min_price: { excl_vat: 0 } }))?.minimum,
+    ).toBeUndefined();
+    // A maximum only caps the total: never an extra charge.
+    const withMax = await priced({ max_price: { excl_vat: 20 } });
+    expect(withMax?.minimum).toBeUndefined();
+    expect(withMax?.others).toBeUndefined();
+    expect(await priced({})).not.toHaveProperty("minimum");
+  });
+
+  it("gives a location without a tariff no price", async () => {
+    const party = { countryCode: "ZZ", partyId: "MCK" };
+    const s = new MemoryLocationStore();
+    await s.saveLocations(ONE, sampleLocations(party), "2026-10-21T10:00:00Z");
+    const { items } = await searchLocations(s, [ONE], q({}));
+    expect(items.length).toBeGreaterThan(0);
+    for (const i of items) expect(i.price).toBeNull();
   });
 
   it("summarises a location for the app", async () => {

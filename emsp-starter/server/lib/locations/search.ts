@@ -316,7 +316,9 @@ export type LocationSummary = {
    * is its main price component (energy first), for apps that format prices in the
    * driver's own language; absent when free. `others` are the other dimensions that
    * cost something (the first rate of each kind), so a list can say "plus fees"; absent
-   * when there are none.
+   * when there are none. `minimum` is set when the tariff has a min_price: a session
+   * can cost more than its rates add up to, which a list should say too. A max_price is
+   * not an extra charge (it only caps the total), so it is left out on purpose.
    */
   price: {
     free: boolean;
@@ -324,6 +326,7 @@ export type LocationSummary = {
     currency: string;
     lead?: LeadPrice;
     others?: OtherPrice[];
+    minimum?: true;
   } | null;
   last_updated: string;
 };
@@ -471,6 +474,9 @@ export function summarise(
           currency: display.currency,
           ...(lead ? { lead } : {}),
           ...(others.length ? { others } : {}),
+          ...(shown?.min_price && shown.min_price.excl_vat > 0
+            ? { minimum: true as const }
+            : {}),
         }
       : null,
     last_updated: l.last_updated,
