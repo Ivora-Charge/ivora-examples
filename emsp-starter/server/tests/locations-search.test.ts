@@ -477,6 +477,22 @@ describe("location API in demo mode", () => {
     expect(await bad.json()).toEqual({ error: "price must be free or paid" });
   });
 
+  it("groups places only when asked with group=place; older apps get the same answer", async () => {
+    const path = `/api/v1/locations?lat=${CENTER.lat}&lng=${CENTER.lng}&radius_m=3000`;
+    const old = await (await searchRoute.GET(get(path))).json();
+    expect(old).not.toHaveProperty("grouped");
+    expect(old.items[0]).not.toHaveProperty("members");
+    const res = await searchRoute.GET(get(`${path}&group=place`));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ mode: "demo", grouped: "place" });
+    expect(body.total).toBeLessThanOrEqual(old.total);
+    expect(body.items[0]).toMatchObject({ place: true });
+    expect(body.items[0].members[0].locationId).toEqual(expect.any(String));
+    const bad = await searchRoute.GET(get(`${path}&group=city`));
+    expect(bad.status).toBe(400);
+  });
+
   it("returns a location's EVSEs, connectors and prices, and previews a session", async () => {
     const search = await (
       await searchRoute.GET(get("/api/v1/locations?q=town+hall"))

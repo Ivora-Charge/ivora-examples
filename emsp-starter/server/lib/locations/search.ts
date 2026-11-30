@@ -71,6 +71,11 @@ export type SearchQuery = {
   /** An EVSE with none of these parking restrictions (for example CUSTOMERS). */
   excludeParking?: ParkingRestriction[];
   price?: "free" | "paid";
+  /**
+   * `place`: the API answers with places, locations of one operator at one spot
+   * grouped into one item (see places.ts). Absent: one item per location, as before.
+   */
+  group?: "place";
   limit: number;
   offset: number;
 };
@@ -136,7 +141,11 @@ export function parseSearchQuery(q: URLSearchParams): SearchQuery {
   const price = q.get("price")?.trim().toLowerCase() || undefined;
   if (price && price !== "free" && price !== "paid")
     throw new SearchQueryError("price must be free or paid");
+  const group = q.get("group")?.trim().toLowerCase() || undefined;
+  if (group && group !== "place")
+    throw new SearchQueryError("group must be place");
   const query: SearchQuery = {
+    group: group as SearchQuery["group"],
     text: text(q, "q", 100),
     evseId: text(q, "evse_id", 48),
     chargerId: text(q, "charger_id", 36),
@@ -229,12 +238,12 @@ export function parseLocationAppId(id: string): ObjectKey | undefined {
   return undefined;
 }
 
-const coords = (l: Location) => ({
+export const coords = (l: Location) => ({
   lat: Number(l.coordinates.latitude),
   lng: Number(l.coordinates.longitude),
 });
 
-const visibleEvses = (l: Location) =>
+export const visibleEvses = (l: Location) =>
   (l.evses ?? []).filter((e) => e.status !== "REMOVED");
 
 function connectorMatches(
@@ -270,7 +279,7 @@ function evseMatches(
   return e.connectors.some((c) => connectorMatches(c, q, tariffs, now));
 }
 
-function chargerMatches(l: Location, e: Evse, id: string): boolean {
+export function chargerMatches(l: Location, e: Evse, id: string): boolean {
   const n = normaliseId(id);
   return [l.id, e.uid, e.evse_id, e.physical_reference].some(
     (v) => v !== undefined && normaliseId(v) === n,
@@ -386,7 +395,7 @@ export type LocationDetail = LocationSummary & {
   evses: EvseDetail[];
 };
 
-const kw = (w: number) => Math.round(w / 100) / 10;
+export const kw = (w: number) => Math.round(w / 100) / 10;
 
 /** A session starting at a connector: the location's clock and the connector's limits. */
 export function priceMoment(
@@ -404,7 +413,7 @@ export function priceMoment(
   return moment;
 }
 
-function priceOf(
+export function priceOf(
   c: Connector,
   tariffs: Tariff[],
   now: Date,
@@ -414,7 +423,7 @@ function priceOf(
   return t ? displayPrice(t, priceMoment(c, now, timeZone)) : null;
 }
 
-function summarise(
+export function summarise(
   s: StoredLocation,
   tariffs: Tariff[],
   matching: number,
@@ -562,12 +571,57 @@ export type SearchResult = {
   offset: number;
 };
 
-export async function searchLocations(
+/** Whether an EVSE passes the search's EVSE and connector filters. */
+export function evseMatchesQuery(
+  l: Location,
+  e: Evse,
+  q: SearchQuery,
+  tariffs: Tariff[],
+  now: Date,
+): boolean {
+  return (
+    evseMatches(e, q, tariffs, now) &&
+    (!q.chargerId || chargerMatches(l, e, q.chargerId))
+  );
+}
+
+/**
+ * One location against the search: how many EVSEs pass the EVSE filters, its distance
+ * from the search point, and whether it is a hit (in the radius, matching the words and
+ * facilities, with at least one matching EVSE).
+ */
+export function assess(
+  s: StoredLocation,
+  q: SearchQuery,
+  tariffs: Tariff[],
+  now: Date,
+): { matching: number; distance?: number; hit: boolean } {
+  const l = s.location;
+  const distance = q.near ? distanceM(q.near, coords(l)) : undefined;
+  const matching = visibleEvses(l).filter((e) =>
+    evseMatchesQuery(l, e, q, tariffs, now),
+  ).length;
+  const inRadius = !q.near || distance! <= q.near.radiusM;
+  const wordsHold =
+    !q.text || words(q.text).every((w) => searchText(l).includes(w));
+  const facilitiesHold = !q.facilities?.some(
+    (f) => !(l.facilities ?? []).includes(f),
+  );
+  return {
+    matching,
+    distance,
+    hit: inRadius && wordsHold && facilitiesHold && matching > 0,
+  };
+}
+
+/**
+ * The store's candidates for a search, and their tariffs.
+ */
+export async function candidatesFor(
   store: LocationStore,
   peerIds: string[],
   q: SearchQuery,
-  now = new Date(),
-): Promise<SearchResult> {
+) {
   const filter: CandidateFilter = {
     peerIds,
     limit: SEARCH_LIMITS.candidates,
@@ -580,27 +634,22 @@ export async function searchLocations(
   const id = q.evseId ?? q.chargerId;
   if (id) filter.id = normaliseId(id);
   const candidates = peerIds.length ? await store.findLocations(filter) : [];
-  const byPeer = await tariffsFor(store, candidates);
+  return { candidates, byPeer: await tariffsFor(store, candidates) };
+}
+
+export async function searchLocations(
+  store: LocationStore,
+  peerIds: string[],
+  q: SearchQuery,
+  now = new Date(),
+): Promise<SearchResult> {
+  const { candidates, byPeer } = await candidatesFor(store, peerIds, q);
 
   const hits: { s: StoredLocation; matching: number; distance?: number }[] = [];
   for (const s of candidates) {
-    const l = s.location;
-    if (!l.publish || !peerIds.includes(s.peerId)) continue;
-    const distance = q.near ? distanceM(q.near, coords(l)) : undefined;
-    if (q.near && distance! > q.near.radiusM) continue;
-    if (q.text) {
-      const t = searchText(l);
-      if (!words(q.text).every((w) => t.includes(w))) continue;
-    }
-    if (q.facilities?.some((f) => !(l.facilities ?? []).includes(f))) continue;
-    const tariffs = tariffsOfLocation(s, byPeer);
-    const matching = visibleEvses(l).filter(
-      (e) =>
-        evseMatches(e, q, tariffs, now) &&
-        (!q.chargerId || chargerMatches(l, e, q.chargerId)),
-    ).length;
-    if (matching === 0) continue;
-    hits.push({ s, matching, distance });
+    if (!s.location.publish || !peerIds.includes(s.peerId)) continue;
+    const a = assess(s, q, tariffsOfLocation(s, byPeer), now);
+    if (a.hit) hits.push({ s, matching: a.matching, distance: a.distance });
   }
   hits.sort((a, b) =>
     a.distance !== undefined && b.distance !== undefined

@@ -15,6 +15,7 @@ import {
   tariffsFor,
   tariffsOfLocation,
 } from "./search";
+import { searchPlaces } from "./places";
 import type { StoredLocation } from "./store";
 
 /**
@@ -79,11 +80,8 @@ export async function searchResponse(request: Request): Promise<Response> {
     throw e;
   }
   try {
-    const result = await searchLocations(
-      locationStore(),
-      await visiblePeerIds(),
-      query,
-    );
+    const search = query.group === "place" ? searchPlaces : searchLocations;
+    const result = await search(locationStore(), await visiblePeerIds(), query);
     return json({ mode: mode(), ...result });
   } catch (e) {
     return failed("search", e);
