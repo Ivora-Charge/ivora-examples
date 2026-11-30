@@ -305,13 +305,16 @@ export type LocationSummary = {
   /**
    * From the cheapest-looking connector tariff; null when no tariff is known. `lead`
    * is its main price component (energy first), for apps that format prices in the
-   * driver's own language; absent when free.
+   * driver's own language; absent when free. `others` are the other dimensions that
+   * cost something (the first rate of each kind), so a list can say "plus fees"; absent
+   * when there are none.
    */
   price: {
     free: boolean;
     summary: string;
     currency: string;
     lead?: LeadPrice;
+    others?: OtherPrice[];
   } | null;
   last_updated: string;
 };
@@ -320,6 +323,9 @@ export type LeadPrice = Pick<
   DisplayComponent,
   "type" | "unit" | "priceE4" | "vatIncluded"
 >;
+
+/** A paid dimension besides the lead, and whether the tariff puts a condition on it. */
+export type OtherPrice = LeadPrice & { conditional: boolean };
 
 /** The component a list shows first: energy, else the first one that costs something. */
 function leadPrice(p: DisplayPrice): LeadPrice | undefined {
@@ -333,6 +339,24 @@ function leadPrice(p: DisplayPrice): LeadPrice | undefined {
         vatIncluded: c.vatIncluded,
       }
     : undefined;
+}
+
+/** The paid dimensions other than the lead's, the first rate of each. */
+function otherPrices(p: DisplayPrice, lead: LeadPrice): OtherPrice[] {
+  const seen = new Set<string>([lead.type]);
+  const others: OtherPrice[] = [];
+  for (const c of p.components) {
+    if (c.priceE4 <= 0 || seen.has(c.type)) continue;
+    seen.add(c.type);
+    others.push({
+      type: c.type,
+      unit: c.unit,
+      priceE4: c.priceE4,
+      vatIncluded: c.vatIncluded,
+      conditional: c.conditions.length > 0,
+    });
+  }
+  return others;
 }
 
 export type ConnectorDetail = {
@@ -407,6 +431,7 @@ function summarise(
   const shown = free ?? prices[0];
   const display = shown ? displayPrice(shown) : undefined;
   const lead = display && !display.free ? leadPrice(display) : undefined;
+  const others = display && lead ? otherPrices(display, lead) : [];
   const summary: LocationSummary = {
     id: locationAppId({
       peerId: s.peerId,
@@ -436,6 +461,7 @@ function summarise(
           summary: display.summary,
           currency: display.currency,
           ...(lead ? { lead } : {}),
+          ...(others.length ? { others } : {}),
         }
       : null,
     last_updated: l.last_updated,

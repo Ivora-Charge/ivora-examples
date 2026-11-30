@@ -191,6 +191,48 @@ describe("presenting places", () => {
     );
   });
 
+  describe("what the list's price leaves out", () => {
+    const other = (
+      type: "TIME" | "PARKING_TIME" | "FLAT",
+      priceE4: number,
+      conditional = false,
+    ) => ({
+      type,
+      unit: type === "FLAT" ? ("session" as const) : ("hour" as const),
+      priceE4,
+      vatIncluded: true,
+      conditional,
+    });
+    const priced = (others?: ReturnType<typeof other>[]) => ({
+      ...place.price!,
+      others,
+    });
+
+    it("says nothing when the lead is the whole price", () => {
+      expect(p.extras(place.price)).toBeUndefined();
+      expect(p.extras(priced([]))).toBeUndefined();
+      expect(p.extras(null)).toBeUndefined();
+      expect(p.extras({ free: true, summary: "Free" })).toBeUndefined();
+    });
+
+    it("shows a single hourly fee that applies now with its price", () => {
+      expect(p.extras(priced([other("TIME", 6600)]))).toBe("+ €0.66/h");
+      // Per-unit precision, as in the lead.
+      expect(p.extras(priced([other("PARKING_TIME", 24200)]))).toBe(
+        "+ €2.42/h",
+      );
+      expect(p.extras(priced([other("TIME", 6612)]))).toBe("+ €0.6612/h");
+    });
+
+    it("says fees when the other cost is a session fee, conditional, or several", () => {
+      expect(p.extras(priced([other("FLAT", 6050)]))).toBe("+ fees");
+      expect(p.extras(priced([other("TIME", 72600, true)]))).toBe("+ fees");
+      expect(p.extras(priced([other("TIME", 6600), other("FLAT", 6050)]))).toBe(
+        "+ fees",
+      );
+    });
+  });
+
   it("shows our computed price, and the CPO's own text only without one", () => {
     const energy: DisplayComponent = {
       type: "ENERGY",

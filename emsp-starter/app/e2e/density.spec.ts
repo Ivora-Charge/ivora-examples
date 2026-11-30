@@ -98,9 +98,11 @@ const faults = (page: Page) =>
 
 for (const [width, height] of SIZES)
   for (const [percent, cards] of [
-    [100, 2.5],
-    [115, 1.5],
-    [130, 1.5],
+    // A card carries the street, city and operator as well as name, status and price,
+    // so fewer show than with the name and status alone (2.5 and 1.5 then).
+    [100, 1.4],
+    [115, 1.1],
+    [130, 0.9],
   ])
     test(`${cards} cards or more show at ${width}×${height} and ${percent}% text`, async ({
       page,

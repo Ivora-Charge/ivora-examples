@@ -1,5 +1,6 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { i18n, t, tn } from "../i18n";
+import { cityLine } from "../lib/address";
 import { present } from "../lib/present";
 import type { LocationSummary } from "../lib/types";
 import {
@@ -17,18 +18,18 @@ import { PowerTile } from "./PowerTile";
 
 const p = present(i18n);
 
-/** One place in the list: power tile, name, availability, distance and price. */
+/**
+ * One place in the list and in a spot's chooser: power tile, name, address, operator,
+ * availability, distance and price.
+ */
 export function PlaceRow({
   place,
   selected,
   onPress,
-  showAddress = false,
 }: {
   place: LocationSummary;
   selected: boolean;
   onPress: () => void;
-  /** The street and city under the name, to tell places at one spot apart. */
-  showAddress?: boolean;
 }) {
   const { c, scheme } = useTheme();
   const { fs } = useScale();
@@ -36,6 +37,8 @@ export function PlaceRow({
   const avail = p.availability(place);
   const closed = p.closedNote(place);
   const price = p.lead(place.price);
+  const extras = p.extras(place.price);
+  const where = [place.address, cityLine(place)].filter(Boolean).join(", ");
   // Phones: words that stand in for a missing price are quieter than a real one.
   const unshared = compact && price.amount === t("price.unknown");
   const distance =
@@ -52,8 +55,8 @@ export function PlaceRow({
           : c.muted;
   return (
     <Pressable
-      // No aria-label: the row's name is its own text (power, name, status, distance,
-      // price), so the words a driver sees are the ones voice control and screen
+      // No aria-label: the row's name is its own text (power, name, address, operator,
+      // status, distance, price), so the words a driver sees are the ones voice control and screen
       // readers use (WCAG 2.5.3).
       role="button"
       aria-current={selected ? "true" : undefined}
@@ -95,13 +98,22 @@ export function PlaceRow({
         >
           {place.name}
         </Text>
-        {showAddress ? (
+        {where ? (
           <Text
             style={[type.body, { color: c.muted, fontSize: fs(fontSize.sm) }]}
             numberOfLines={2}
             testID="place-address"
           >
-            {[place.address, place.city].join(", ")}
+            {where}
+          </Text>
+        ) : null}
+        {place.operator ? (
+          <Text
+            style={[type.body, { color: c.muted, fontSize: fs(fontSize.sm) }]}
+            numberOfLines={2}
+            testID="place-operator"
+          >
+            {place.operator}
           </Text>
         ) : null}
         <View style={[styles.meta, compact && styles.metaCompact]}>
@@ -163,6 +175,14 @@ export function PlaceRow({
             style={[type.body, { color: c.muted, fontSize: fs(fontSize.sm) }]}
           >
             {price.unit}
+          </Text>
+        ) : null}
+        {extras ? (
+          <Text
+            style={[type.strong, { color: c.text, fontSize: fs(fontSize.sm) }]}
+            testID="place-extras"
+          >
+            {extras}
           </Text>
         ) : null}
       </View>
