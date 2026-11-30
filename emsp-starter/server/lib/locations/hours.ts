@@ -1,26 +1,34 @@
 import { dateTimeMs, type Hours } from "@/lib/ocpi/locations";
 
-/** Weekday (1 is Monday, as in OCPI) and minutes since midnight at `now` in `timeZone`. */
+/**
+ * Weekday (1 is Monday, as in OCPI) and minutes since midnight at `now` in `timeZone`.
+ * An unknown time zone falls back to this machine's own clock, as the driver app's
+ * isOpenAt falls back to the device's.
+ */
 function localTime(now: Date, timeZone: string) {
+  let parts: Intl.DateTimeFormatPart[];
   try {
-    const parts = new Intl.DateTimeFormat("en-US", {
+    parts = new Intl.DateTimeFormat("en-US", {
       timeZone,
       weekday: "short",
       hour: "2-digit",
       minute: "2-digit",
       hourCycle: "h23",
     }).formatToParts(now);
-    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-    return {
-      weekday:
-        ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(
-          get("weekday"),
-        ) + 1,
-      minutes: (Number(get("hour")) % 24) * 60 + Number(get("minute")),
-    };
   } catch {
-    return undefined;
+    return {
+      weekday: ((now.getDay() + 6) % 7) + 1,
+      minutes: now.getHours() * 60 + now.getMinutes(),
+    };
   }
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+  return {
+    weekday:
+      ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].indexOf(
+        get("weekday"),
+      ) + 1,
+    minutes: (Number(get("hour")) % 24) * 60 + Number(get("minute")),
+  };
 }
 
 const mins = (hhmm: string) => {
@@ -40,8 +48,9 @@ const within = (
 
 /**
  * Whether a location is open at `now`: true, false, or undefined when it publishes no
- * opening times or its time zone is unknown. Same rules as the driver app's isOpenAt: a
- * period may run past midnight; an end of 00:00 means midnight.
+ * opening times. Same rules as the driver app's isOpenAt: exceptional closings first,
+ * then exceptional openings, then 24/7, then the regular hours; a period may run past
+ * midnight; an end of 00:00 means midnight; an unknown time zone uses the local clock.
  */
 export function isOpenAt(
   opening: Hours | undefined,
@@ -52,9 +61,7 @@ export function isOpenAt(
   if (within(now, opening.exceptional_closings)) return false;
   if (within(now, opening.exceptional_openings)) return true;
   if (opening.twentyfourseven) return true;
-  const local = localTime(now, timeZone);
-  if (!local) return undefined;
-  const { weekday, minutes } = local;
+  const { weekday, minutes } = localTime(now, timeZone);
   const yesterday = weekday === 1 ? 7 : weekday - 1;
   return (opening.regular_hours ?? []).some((h) => {
     const begin = mins(h.period_begin);

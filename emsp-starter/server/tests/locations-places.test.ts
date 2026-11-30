@@ -7,6 +7,7 @@ import {
   groupLocations,
   placeIsStarred,
   searchPlaces,
+  SIBLING_MARGIN_M,
 } from "@/lib/locations/places";
 import { isOpenAt } from "@/lib/locations/hours";
 
@@ -189,13 +190,37 @@ describe("grouping co-located locations", () => {
     expect(new Set(r.items.map((p) => p.id)).size).toBe(4);
   });
 
-  it("gives a place the same ID when it gains a member", async () => {
-    await seed([loc("S1"), loc("S2")]);
-    const before = (await searchPlaces(store, [HUB], q(), NOW)).items[0].id;
+  it("keeps a place's ID across searches and pages, and changes it with its members", async () => {
+    await seed([loc("S1"), loc("S2"), loc("Z1", { lat: 52.1, address: "Z" })]);
+    const id = (await searchPlaces(store, [HUB], q(), NOW)).items[0].id;
+    const paged = await searchPlaces(store, [HUB], q({ limit: "1" }), NOW);
+    const byWords = await searchPlaces(store, [HUB], q({ q: "S2" }), NOW);
+    expect(paged.items[0].id).toBe(id);
+    expect(byWords.items[0].id).toBe(id);
     await seed([loc("S3", { name: "Charger S3" })]);
     const after = await searchPlaces(store, [HUB], q(), NOW);
     expect(after.items[0].member_count).toBe(3);
-    expect(after.items[0].id).toBe(before);
+    expect(after.items[0].id).not.toBe(id);
+  });
+
+  it("gives address-less places of one party and operator 28 m apart different IDs", async () => {
+    // 28 m apart: inside one ~33 m coordinate cell, outside the 25 m radius.
+    const a = loc("Q1", { lat: 52.08992, address: "", postal: "" });
+    const b = loc("Q2", { lat: 52.08992 + 0.000252, address: "", postal: "" });
+    await seed([a, b]);
+    const r = await searchPlaces(store, [HUB], q(), NOW);
+    expect(r.total).toBe(2);
+    expect(new Set(r.items.map((p) => p.id)).size).toBe(2);
+  });
+
+  it("does not move a place's ID when a member moves a few metres", async () => {
+    await seed([loc("G1", { address: "" }), loc("G2", { address: "" })]);
+    const before = (await searchPlaces(store, [HUB], q(), NOW)).items[0];
+    // Across any cell edge: the ID does not come from coordinates.
+    await seed([loc("G1", { address: "", lat: 52.0907 + 0.00009 })]);
+    const after = (await searchPlaces(store, [HUB], q(), NOW)).items[0];
+    expect(after.member_count).toBe(2);
+    expect(after.id).toBe(before.id);
   });
 
   it("counts total, limit and offset in places", async () => {
@@ -257,19 +282,27 @@ describe("place summary", () => {
     expect(p.price!.summary).not.toMatch(/^from/);
   });
 
-  it("is open now when any member is", () => {
-    const hours = (h: Location["opening_times"]) =>
-      isOpenAt(h, "Europe/Amsterdam", NOW);
-    expect(hours({ twentyfourseven: true })).toBe(true);
-    expect(
-      hours({
-        twentyfourseven: false,
-        regular_hours: [
-          { weekday: 3, period_begin: "00:00", period_end: "08:00" },
-        ],
-      }),
-    ).toBe(false);
-    expect(hours(undefined)).toBeUndefined();
+  it("gives no place price when members price in different currencies", async () => {
+    const a = loc("Y1");
+    const b = loc("Y2");
+    const t = sampleTariffs(party);
+    const pounds = {
+      ...structuredClone(
+        t.find((x) => x.id === a.evses![0].connectors[0].tariff_ids![0])!,
+      ),
+      id: "GBP-1",
+      currency: "GBP",
+    };
+    for (const c of b.evses![0].connectors) c.tariff_ids = ["GBP-1"];
+    await store.saveLocations(HUB, [a, b], at);
+    await store.saveTariffs(HUB, [...t, pounds], at);
+    const [p] = (await searchPlaces(store, [HUB], q(), NOW)).items;
+    expect(p.member_count).toBe(2);
+    expect(p.price).toBeNull();
+    // Each charger still says its own price.
+    const summaries = p.members.map((m) => m.evses[0].price_summary);
+    expect(summaries.every((x) => typeof x === "string")).toBe(true);
+    expect(summaries[0]).not.toBe(summaries[1]);
   });
 
   it("reports open_now true when one member is open and another closed", async () => {
@@ -344,10 +377,164 @@ describe("search over places", () => {
     expect(r.total).toBe(0);
   });
 
+  it("lists a place once when an unmatched member chains two matching ones", async () => {
+    // A and B match "alpha" and are 40 m apart; S does not match and is 20 m from each.
+    await seed([
+      loc("A", { name: "Alpha One", address: "", lat: 52.0907 }),
+      loc("S", { name: "Middle", address: "", lat: 52.0907 + 0.00018 }),
+      loc("B", { name: "Alpha Two", address: "", lat: 52.0907 + 0.00036 }),
+      loc("D", { name: "Alpha Far", address: "D", lat: 52.1 }),
+    ]);
+    for (const limit of ["1", "20"]) {
+      const r = await searchPlaces(store, [HUB], q({ q: "alpha", limit }), NOW);
+      expect(r.total).toBe(2);
+      expect(new Set(r.items.map((p) => p.id)).size).toBe(r.items.length);
+    }
+    const r = await searchPlaces(store, [HUB], q({ q: "alpha" }), NOW);
+    expect(r.items.map((p) => p.member_count)).toEqual([3, 1]);
+    expect(r.items[0].members.map((m) => m.locationId)).toHaveLength(3);
+    const second = await searchPlaces(
+      store,
+      [HUB],
+      q({ q: "alpha", limit: "1", offset: "1" }),
+      NOW,
+    );
+    expect(second.items.map((p) => p.name)).toEqual(["Alpha Far"]);
+  });
+
+  it("reads the members a search missed in one bounded query, chains over 500 m included", async () => {
+    // A chain of 32 locations 20 m apart (620 m); only its two ends match the words.
+    const chain = Array.from({ length: 32 }, (_, i) =>
+      loc(`L${String(i).padStart(2, "0")}`, {
+        name: i === 0 || i === 31 ? "Lane End" : "Lane",
+        address: "",
+        lat: 52.0907 + i * 0.00018,
+      }),
+    );
+    await seed(chain);
+    const calls: unknown[] = [];
+    const find = store.findLocations.bind(store);
+    store.findLocations = (f) => (calls.push(f), find(f));
+    const r = await searchPlaces(store, [HUB], q({ q: "end" }), NOW);
+    expect(calls).toHaveLength(2);
+    expect(r.total).toBe(1);
+    expect(r.items[0].member_count).toBe(32);
+  });
+
+  it("finds unmatched members up to SIBLING_MARGIN_M beyond the outermost match", async () => {
+    // 50 locations 20 m apart (980 m); only the first matches.
+    const chain = Array.from({ length: 50 }, (_, i) =>
+      loc(`M${String(i).padStart(2, "0")}`, {
+        name: i === 0 ? "Row Start" : "Row",
+        address: "",
+        lat: 52.0907 + i * 0.00018,
+      }),
+    );
+    await seed(chain);
+    const r = await searchPlaces(store, [HUB], q({ q: "start" }), NOW);
+    const n = r.items[0].member_count;
+    // About 500 m of 20 m steps past the match, and never the whole 980 m row.
+    expect(SIBLING_MARGIN_M).toBe(500);
+    expect(n).toBeGreaterThanOrEqual(25);
+    expect(n).toBeLessThan(50);
+  });
+
+  it("counts total_chargers as the sum of the places' matching chargers", async () => {
+    await seed([
+      loc("U1", { name: "Uno" }),
+      loc("U2", { name: "Due" }),
+      loc("U3", { name: "Uno Far", address: "U", lat: 52.1 }),
+    ]);
+    const r = await searchPlaces(store, [HUB], q({ q: "uno" }), NOW);
+    expect(r.total_chargers).toBe(
+      r.items.reduce((n, p) => n + p.matching_evse_count, 0),
+    );
+    expect(r.total_chargers).toBe(3);
+  });
+
   it("rejects an unknown group value", () => {
     expect(() => q({ group: "city" })).toThrow(/group must be place/);
     expect(q({}).group).toBeUndefined();
     expect(q({ group: "PLACE" }).group).toBe("place");
+  });
+});
+
+describe("opening hours (hours.ts)", () => {
+  // NOW is Wednesday 2026-10-21 12:00 in Amsterdam (10:00 UTC).
+  const tz = "Europe/Amsterdam";
+  const at = (iso: string) => new Date(iso);
+  const weekly = (
+    weekday: number,
+    period_begin: string,
+    period_end: string,
+  ): Location["opening_times"] => ({
+    twentyfourseven: false,
+    regular_hours: [{ weekday, period_begin, period_end }],
+  });
+
+  it("is unknown without opening times, and open all day when 24/7", () => {
+    expect(isOpenAt(undefined, tz, NOW)).toBeUndefined();
+    expect(isOpenAt({ twentyfourseven: true }, tz, NOW)).toBe(true);
+    expect(isOpenAt(weekly(3, "00:00", "08:00"), tz, NOW)).toBe(false);
+    expect(isOpenAt(weekly(3, "08:00", "18:00"), tz, NOW)).toBe(true);
+  });
+
+  it("puts an exceptional closing over 24/7 and an exceptional opening over closed hours", () => {
+    const closing = {
+      period_begin: "2026-10-21T09:00:00Z",
+      period_end: "2026-10-21T11:00:00Z",
+    };
+    expect(
+      isOpenAt(
+        { twentyfourseven: true, exceptional_closings: [closing] },
+        tz,
+        NOW,
+      ),
+    ).toBe(false);
+    expect(
+      isOpenAt(
+        { ...weekly(1, "08:00", "18:00")!, exceptional_openings: [closing] },
+        tz,
+        NOW,
+      ),
+    ).toBe(true);
+    // An exception that is over no longer counts; its end is exclusive.
+    expect(
+      isOpenAt(
+        { twentyfourseven: true, exceptional_closings: [closing] },
+        tz,
+        at("2026-10-21T11:00:00Z"),
+      ),
+    ).toBe(true);
+  });
+
+  it("runs an overnight period into the next day", () => {
+    const night = weekly(3, "22:00", "06:00");
+    // Wednesday 23:00 and Thursday 03:00 in Amsterdam (UTC+2).
+    expect(isOpenAt(night, tz, at("2026-10-21T21:00:00Z"))).toBe(true);
+    expect(isOpenAt(night, tz, at("2026-10-22T01:00:00Z"))).toBe(true);
+    expect(isOpenAt(night, tz, at("2026-10-22T04:00:00Z"))).toBe(false);
+    // Sunday night runs into Monday.
+    const sunday = weekly(7, "22:00", "06:00");
+    expect(isOpenAt(sunday, tz, at("2026-10-26T03:00:00Z"))).toBe(true);
+  });
+
+  it("reads an end of 00:00 as midnight", () => {
+    const evening = weekly(3, "18:00", "00:00");
+    expect(isOpenAt(evening, tz, at("2026-10-21T21:59:00Z"))).toBe(true);
+    expect(isOpenAt(evening, tz, at("2026-10-21T22:00:00Z"))).toBe(false);
+    expect(isOpenAt(evening, tz, at("2026-10-21T15:59:00Z"))).toBe(false);
+  });
+
+  it("uses this machine's clock for an unknown time zone, as the app uses the device's", () => {
+    const weekday = ((NOW.getDay() + 6) % 7) + 1;
+    const other = (weekday % 7) + 1;
+    expect(isOpenAt(weekly(weekday, "00:00", "00:00"), "Not/A_Zone", NOW)).toBe(
+      true,
+    );
+    expect(isOpenAt(weekly(other, "00:00", "00:00"), "Not/A_Zone", NOW)).toBe(
+      false,
+    );
   });
 });
 

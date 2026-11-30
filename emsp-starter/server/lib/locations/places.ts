@@ -123,25 +123,17 @@ function commonest(values: string[]): string {
 }
 
 /**
- * A place's ID: a hash of the peer, the party, the operator and the commonest address
- * of its members (their coordinate cell, about 30 m, when none has an address). It
- * does not change while the place keeps most of its members' address. It is not a
- * location ID: the location endpoints do not accept it; use a member's `locationId`.
+ * A place's ID: `pl_` and a hash of the peer, the party, the operator and the sorted
+ * location IDs of its members. Places partition locations, so two places never share an
+ * ID, and it does not depend on coordinates (no cell edges). It is the same in every
+ * search and page that lists the same members, and changes when a member is added or
+ * removed. It is not a location ID: the location endpoints do not accept it; use a
+ * member's `locationId`.
  */
 export function placeId(members: StoredLocation[]): string {
   const first = members[0];
   const l = first.location;
-  const addresses = members.map((m) => addressKey(m.location)).filter(Boolean);
-  let where: string;
-  if (addresses.length) where = `a:${commonest(addresses)}`;
-  else {
-    const c = {
-      lat: members.reduce((n, m) => n + coords(m.location).lat, 0),
-      lng: members.reduce((n, m) => n + coords(m.location).lng, 0),
-    };
-    const cell = 0.0003;
-    where = `c:${Math.floor(c.lat / members.length / cell)}:${Math.floor(c.lng / members.length / cell)}`;
-  }
+  const ids = members.map((m) => m.location.id).sort();
   const hash = createHash("sha256")
     .update(
       JSON.stringify([
@@ -149,7 +141,7 @@ export function placeId(members: StoredLocation[]): string {
         l.country_code.toUpperCase(),
         l.party_id.toUpperCase(),
         operatorKey(l),
-        where,
+        ids,
       ]),
     )
     .digest("base64url")
@@ -203,9 +195,16 @@ export type PlaceSummary = Omit<LocationSummary, "price"> & {
   members: PlaceMember[];
 };
 
+/**
+ * The place's price. The members' prices are compared only within one currency: when
+ * the members price in different currencies the place has no price (null), and each
+ * EVSE's `price_summary` says its own. Otherwise the lowest (a free one first), with
+ * `from` and "from ..." when a member differs or has no known price.
+ */
 function mergedPrice(parts: LocationSummary[]): PlaceSummary["price"] {
   const priced = parts.filter((p) => p.price);
   if (!priced.length) return null;
+  if (new Set(priced.map((p) => p.price!.currency)).size > 1) return null;
   const free = priced.find((p) => p.price!.free);
   const cheapest =
     free ??
@@ -215,9 +214,7 @@ function mergedPrice(parts: LocationSummary[]): PlaceSummary["price"] {
         (b.price!.lead?.priceE4 ?? Infinity),
     )[0];
   const same = priced.every(
-    (p) =>
-      p.price!.summary === cheapest.price!.summary &&
-      p.price!.currency === cheapest.price!.currency,
+    (p) => p.price!.summary === cheapest.price!.summary,
   );
   const base = cheapest.price!;
   if (same && priced.length === parts.length) return { ...base };
@@ -377,99 +374,90 @@ export async function searchPlaces(
   now = new Date(),
 ): Promise<PlaceSearchResult> {
   const { candidates, byPeer } = await candidatesFor(store, peerIds, q);
-  const usable = candidates.filter(
-    (s) =>
-      s.location.publish &&
-      peerIds.includes(s.peerId) &&
-      visibleEvses(s.location).length > 0,
-  );
-  const hit = new Map<string, number>();
-  const distance = new Map<string, number>();
-  for (const s of usable) {
-    const a = assess(s, q, tariffsOfLocation(s, byPeer), now);
-    if (a.hit) hit.set(memberKey(s), a.matching);
-    if (a.distance !== undefined) distance.set(memberKey(s), a.distance);
-  }
-  const places = groupLocations(usable)
-    .filter((g) => g.some((s) => hit.has(memberKey(s))))
-    .map((members) => ({
-      members,
-      distance: q.near
-        ? Math.min(
-            ...members.map((s) => distance.get(memberKey(s)) ?? Infinity),
-          )
-        : undefined,
-      name: members[0].location.name ?? members[0].location.address,
-    }));
-  places.sort((a, b) =>
-    a.distance !== undefined && b.distance !== undefined
-      ? a.distance - b.distance || a.name.localeCompare(b.name)
-      : a.name.localeCompare(b.name),
-  );
-  const page = places.slice(q.offset, q.offset + q.limit);
+  const shown = (s: StoredLocation) =>
+    s.location.publish &&
+    peerIds.includes(s.peerId) &&
+    visibleEvses(s.location).length > 0;
+  const usable = candidates.filter(shown);
+  const hit = new Set<string>();
+  for (const s of usable)
+    if (assess(s, q, tariffsOfLocation(s, byPeer), now).hit)
+      hit.add(memberKey(s));
 
-  // Words and IDs narrow the store's candidates to the members that match them; the
-  // page's places need their other members too. Read what is near each place.
-  let all = page.map((p) => p.members);
+  // Words and IDs narrow the store's candidates to the members that match them; a
+  // place needs its other members too. One more read, bounded: the hits' peers, in a
+  // box around every hit widened by SIBLING_MARGIN_M, nearest to the search point
+  // first, at most SEARCH_LIMITS.candidates. It runs before grouping and paging, so
+  // every page groups the same pool: no place is listed twice, and total counts
+  // places once.
+  let pool = usable;
   let tariffs = byPeer;
-  if (q.text || q.evseId || q.chargerId) {
-    const wide: StoredLocation[] = [];
-    for (const p of page) {
-      const c = coords(p.members[0].location);
-      const found = await store.findLocations({
-        peerIds: [p.members[0].peerId],
-        bbox: boxAround(c.lat, c.lng, SIBLING_RADIUS_M),
-        limit: SEARCH_LIMITS.candidates,
-      });
-      wide.push(
-        ...found.filter(
-          (s) => s.location.publish && visibleEvses(s.location).length > 0,
-        ),
-      );
-    }
-    const seen = new Set<string>();
-    const pool = [...page.flatMap((p) => p.members), ...wide].filter((s) =>
-      seen.has(memberKey(s)) ? false : (seen.add(memberKey(s)), true),
-    );
-    const regrouped = groupLocations(pool);
-    all = page.map(
-      (p) =>
-        regrouped.find((g) =>
-          g.some((s) => memberKey(s) === memberKey(p.members[0])),
-        ) ?? p.members,
-    );
+  const hits = usable.filter((s) => hit.has(memberKey(s)));
+  if ((q.text || q.evseId || q.chargerId) && hits.length) {
+    const points = hits.map((s) => coords(s.location));
+    const found = await store.findLocations({
+      peerIds: [...new Set(hits.map((s) => s.peerId))],
+      bbox: boxAroundAll(points, SIBLING_MARGIN_M),
+      near: q.near
+        ? { lat: q.near.lat, lng: q.near.lng }
+        : {
+            lat: points.reduce((n, c) => n + c.lat, 0) / points.length,
+            lng: points.reduce((n, c) => n + c.lng, 0) / points.length,
+          },
+      limit: SEARCH_LIMITS.candidates,
+    });
+    const seen = new Set(usable.map(memberKey));
+    pool = [
+      ...usable,
+      ...found.filter((s) =>
+        shown(s) && !seen.has(memberKey(s))
+          ? (seen.add(memberKey(s)), true)
+          : false,
+      ),
+    ];
     tariffs = await tariffsFor(store, pool);
   }
 
-  const matchingIn = new Map<string, number>();
-  for (const group of all)
-    for (const s of group)
-      matchingIn.set(
-        memberKey(s),
-        visibleEvses(s.location).filter((e) =>
-          evseMatchesQuery(
-            s.location,
-            e,
-            q,
-            tariffsOfLocation(s, tariffs),
-            now,
-          ),
-        ).length,
-      );
+  const matching = (s: StoredLocation) =>
+    visibleEvses(s.location).filter((e) =>
+      evseMatchesQuery(s.location, e, q, tariffsOfLocation(s, tariffs), now),
+    ).length;
+  const places = groupLocations(pool)
+    .filter((g) => g.some((s) => hit.has(memberKey(s))))
+    .map((members) => ({
+      members,
+      id: placeId(members),
+      distance: q.near
+        ? Math.min(
+            ...members.map((s) => distanceM(q.near!, coords(s.location))),
+          )
+        : undefined,
+      name: members[0].location.name ?? members[0].location.address,
+      matching: members.map(matching),
+    }));
+  places.sort(
+    (a, b) =>
+      (a.distance !== undefined && b.distance !== undefined
+        ? a.distance - b.distance
+        : 0) ||
+      a.name.localeCompare(b.name) ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  );
+  const page = places.slice(q.offset, q.offset + q.limit);
   return {
-    items: all.map((members) =>
-      placeOf(
-        members,
+    items: page.map((p) => {
+      const n = new Map(p.members.map((s, i) => [memberKey(s), p.matching[i]]));
+      return placeOf(
+        p.members,
         tariffs,
-        (s) => matchingIn.get(memberKey(s)) ?? 0,
+        (s) => n.get(memberKey(s)) ?? 0,
         q,
         now,
-      ),
-    ),
+      );
+    }),
     total: places.length,
     total_chargers: places.reduce(
-      (n, p) =>
-        n + p.members.reduce((m, s) => m + (hit.get(memberKey(s)) ?? 0), 0),
+      (n, p) => n + p.matching.reduce((m, k) => m + k, 0),
       0,
     ),
     limit: q.limit,
@@ -478,17 +466,32 @@ export async function searchPlaces(
   };
 }
 
-/** How far around a place the members its search words missed are looked for. */
-const SIBLING_RADIUS_M = 500;
+/**
+ * How far beyond the outermost hit the members its search words or ID missed are
+ * looked for. A place whose unmatched members chain further out than this lists the
+ * members found within it.
+ */
+export const SIBLING_MARGIN_M = 500;
 
-function boxAround(lat: number, lng: number, radiusM: number) {
-  const dLat = radiusM / 111_320;
-  const cos = Math.max(0.01, Math.cos((lat * Math.PI) / 180));
-  const dLng = radiusM / (111_320 * cos);
-  return {
-    minLat: lat - dLat,
-    maxLat: lat + dLat,
-    minLng: lng - dLng,
-    maxLng: lng + dLng,
+/** A box holding every point, widened by `marginM` on each side. */
+function boxAroundAll(points: { lat: number; lng: number }[], marginM: number) {
+  const lats = points.map((p) => p.lat);
+  const lngs = points.map((p) => p.lng);
+  const minLat = Math.min(...lats);
+  const maxLat = Math.max(...lats);
+  const dLat = marginM / 111_320;
+  // Longitude degrees are shortest at the latitude farthest from the equator.
+  const widest = Math.max(Math.abs(minLat), Math.abs(maxLat));
+  const cos = Math.cos((Math.min(widest + dLat, 89) * Math.PI) / 180);
+  const dLng = marginM / (111_320 * Math.max(0.01, cos));
+  const box = {
+    minLat: Math.max(-90, minLat - dLat),
+    maxLat: Math.min(90, maxLat + dLat),
   };
+  const minLng = Math.min(...lngs) - dLng;
+  const maxLng = Math.max(...lngs) + dLng;
+  // Across the antimeridian, or near a pole: latitudes only, as boundingBox() does.
+  if (minLng < -180 || maxLng > 180 || box.maxLat >= 89 || box.minLat <= -89)
+    return box;
+  return { ...box, minLng, maxLng };
 }
