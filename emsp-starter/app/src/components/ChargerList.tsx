@@ -1,6 +1,6 @@
 import { StyleSheet, Text, View } from "react-native";
 import { i18n, t, tn } from "../i18n";
-import { chargersOf, evseIdParts } from "../lib/place";
+import { chargersOf, evseIdParts, spokenEvseId } from "../lib/place";
 import { present } from "../lib/present";
 import { evseKind } from "../lib/status";
 import type { EvseDetail, LocationDetail } from "../lib/types";
@@ -99,6 +99,7 @@ export function EvseIdText({
     <Text
       style={[type.mono, { color, fontSize: size }]}
       selectable
+      aria-label={spokenEvseId(id)}
       testID="evse-id"
     >
       {head}
@@ -238,7 +239,7 @@ function ChargerRow({
         label: title,
         connectors,
         status: p.status(kind),
-        id: e.evse_id ?? e.uid,
+        id: e.evse_id ? spokenEvseId(e.evse_id) : e.uid,
       })}
       style={[styles.row, { borderBottomColor: c.border }]}
       testID="charger"

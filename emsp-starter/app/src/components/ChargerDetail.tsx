@@ -165,14 +165,20 @@ export function ChargerDetail({
   // A charger's own "Charge here": that member's location and that EVSE, never the
   // place. `base` is how many chargers come before this location's in the place, so
   // the confirm screen can number them as the list did.
-  const charge = (r: Row) =>
+  const evseIdsOf = (all: Row[]) =>
+    all.flatMap((r) => (r.evse.evse_id ? [r.evse.evse_id] : []));
+  const charge = (r: Row, all: Row[]) =>
     auth.state === "signedIn"
       ? router.push({
           pathname: "/charge/[id]",
           params: {
             id: r.locationId,
             evse: r.evse.uid,
-            ...(r.base ? { base: String(r.base) } : {}),
+            ...(r.base !== undefined ? { base: String(r.base) } : {}),
+            // The place's EVSE IDs: only for the bold end (not stored, not sent).
+            ...(evseIdsOf(all).length > 1
+              ? { ids: evseIdsOf(all).join(",") }
+              : {}),
           },
         })
       : router.push("/account");
@@ -430,7 +436,7 @@ export function ChargerDetail({
             onScan={() =>
               router.push(auth.state === "signedIn" ? "/start" : "/account")
             }
-            onCharge={charge}
+            onCharge={(r) => charge(r, rows)}
           />
         </Section>
 
