@@ -8,6 +8,11 @@ import { createI18n } from "../src/i18n/core";
  */
 const TILES = /tiles\.openfreemap\.org/;
 
+// The app takes its locale from the browser (expo-localization); pin it for this spec
+// and build the expected text with the same one.
+const LOCALE = "en-US";
+test.use({ locale: LOCALE });
+
 const isPhone = (page: Page) => (page.viewportSize()?.width ?? 0) < 900;
 
 async function open(page: Page, percent = 100) {
@@ -236,8 +241,10 @@ for (const scheme of ["light", "dark"] as const)
     const price = await priceStyle(page, "Station Square");
     const none = await priceStyle(page, "Old Mill Lane");
     // Station Square's rate is 0.7139 EUR per kWh (demo data); the card keeps the
-    // tariff's precision, so ask the formatter the card uses.
-    expect(price.text).toBe(createI18n("en-US").unitPrice(7139, "EUR"));
+    // tariff's precision. Both the formatter the card uses (in step with the locale
+    // set above) and the literal text, so a precision change in unitPrice shows.
+    expect(price.text).toBe(createI18n(LOCALE).unitPrice(7139, "EUR"));
+    expect(price.text).toBe("€0.7139");
     expect(none.text).toBe("Price not shared");
     expect(none.size).toBeLessThan(price.size);
     expect(none.size).toBeGreaterThanOrEqual(12);
