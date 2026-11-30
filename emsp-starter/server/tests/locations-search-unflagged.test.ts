@@ -106,6 +106,12 @@ describe("a search without group=place", () => {
   });
 
   it("answers byte for byte as before places were added", async () => {
+    // The golden is refreshed by hand, never in CI: a refresh there would record a
+    // regression of the unflagged response as the new expected answer.
+    if (process.env.UPDATE_GOLDEN && process.env.CI)
+      throw new Error(
+        "UPDATE_GOLDEN is set in CI (CI=true). The unflagged search golden can only be refreshed locally; unset UPDATE_GOLDEN.",
+      );
     const now = await answers();
     if (process.env.UPDATE_GOLDEN === "1")
       writeFileSync(GOLDEN, `${JSON.stringify(now, null, 2)}\n`);
