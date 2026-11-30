@@ -78,6 +78,23 @@ export function present(i: I18n) {
   };
 
   /**
+   * What else the list's price leaves out: "+ fees", or "+ €0.66/h" when the only other
+   * paid dimension is one hourly fee with no condition on it. Nothing when there is none.
+   */
+  const extras = (price: LocationSummary["price"]): string | undefined => {
+    const others = price?.others;
+    if (!price?.currency || !others?.length) return undefined;
+    const [only] = others;
+    if (
+      others.length === 1 &&
+      !only.conditional &&
+      (only.type === "TIME" || only.type === "PARKING_TIME")
+    )
+      return t("price.plusPerHour", { price: priceOf(only, price.currency) });
+    return t("price.plusFees");
+  };
+
+  /**
    * From a server that does not say what applies now: only a rate without conditions
    * counts as applying, the first of its kind. A rate with conditions placed before it
    * may price that kind instead (first match), so it is shown beside it. When a kind
@@ -412,6 +429,7 @@ export function present(i: I18n) {
     connector,
     parking,
     lead,
+    extras,
     detailPrice,
     availability,
     closedNote,

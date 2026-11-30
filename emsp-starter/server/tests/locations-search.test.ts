@@ -247,6 +247,30 @@ describe("location search", () => {
     expect(fast.items[0].matching_evse_count).toBe(2);
   });
 
+  it("lists the other paid dimensions beside the lead price", async () => {
+    const all = await searchLocations(store, [ONE], q({}));
+    const others = (name: string) =>
+      all.items.find((i) => i.name === name)?.price?.others;
+    // A fee per hour parked, with no condition on it.
+    expect(others("Town Hall Garage")).toEqual([
+      {
+        type: "PARKING_TIME",
+        unit: "hour",
+        priceE4: 24200,
+        vatIncluded: true,
+        conditional: false,
+      },
+    ]);
+    // A time fee that starts after 45 minutes is conditional.
+    expect(
+      others("Station Square")?.map((o) => [o.type, o.conditional]),
+    ).toEqual([["TIME", true]]);
+    expect(others("Market Hall")?.map((o) => o.type)).toEqual(["FLAT"]);
+    // Energy only, and free: nothing besides the lead.
+    expect(others("Motorway Services North")).toBeUndefined();
+    expect(others("Riverside Park")).toBeUndefined();
+  });
+
   it("summarises a location for the app", async () => {
     const [motorway] = (
       await searchLocations(store, [ONE], q({ q: "motorway" }))

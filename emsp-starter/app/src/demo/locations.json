@@ -36,7 +36,16 @@
           "unit": "kWh",
           "priceE4": 7139,
           "vatIncluded": true
-        }
+        },
+        "others": [
+          {
+            "type": "TIME",
+            "unit": "hour",
+            "priceE4": 72600,
+            "vatIncluded": true,
+            "conditional": true
+          }
+        ]
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1000 AA",
@@ -302,7 +311,16 @@
           "unit": "kWh",
           "priceE4": 7139,
           "vatIncluded": true
-        }
+        },
+        "others": [
+          {
+            "type": "TIME",
+            "unit": "hour",
+            "priceE4": 72600,
+            "vatIncluded": true,
+            "conditional": true
+          }
+        ]
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1000 AA",
@@ -566,7 +584,16 @@
           "unit": "kWh",
           "priceE4": 4235,
           "vatIncluded": true
-        }
+        },
+        "others": [
+          {
+            "type": "PARKING_TIME",
+            "unit": "hour",
+            "priceE4": 24200,
+            "vatIncluded": true,
+            "conditional": false
+          }
+        ]
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1000 AC",
@@ -783,7 +810,16 @@
           "unit": "kWh",
           "priceE4": 4719,
           "vatIncluded": true
-        }
+        },
+        "others": [
+          {
+            "type": "FLAT",
+            "unit": "session",
+            "priceE4": 6050,
+            "vatIncluded": true,
+            "conditional": false
+          }
+        ]
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1000 AB",
@@ -1114,7 +1150,16 @@
           "unit": "kWh",
           "priceE4": 4719,
           "vatIncluded": true
-        }
+        },
+        "others": [
+          {
+            "type": "FLAT",
+            "unit": "session",
+            "priceE4": 6050,
+            "vatIncluded": true,
+            "conditional": false
+          }
+        ]
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1000 AB",
@@ -1439,7 +1484,16 @@
           "unit": "kWh",
           "priceE4": 4719,
           "vatIncluded": true
-        }
+        },
+        "others": [
+          {
+            "type": "FLAT",
+            "unit": "session",
+            "priceE4": 6050,
+            "vatIncluded": true,
+            "conditional": false
+          }
+        ]
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1000 AB",
@@ -2367,7 +2421,16 @@
           "unit": "kWh",
           "priceE4": 7139,
           "vatIncluded": true
-        }
+        },
+        "others": [
+          {
+            "type": "TIME",
+            "unit": "hour",
+            "priceE4": 72600,
+            "vatIncluded": true,
+            "conditional": true
+          }
+        ]
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1000 AA",
@@ -2631,7 +2694,16 @@
           "unit": "kWh",
           "priceE4": 4235,
           "vatIncluded": true
-        }
+        },
+        "others": [
+          {
+            "type": "PARKING_TIME",
+            "unit": "hour",
+            "priceE4": 24200,
+            "vatIncluded": true,
+            "conditional": false
+          }
+        ]
       },
       "last_updated": "2026-10-01T00:00:00Z",
       "postal_code": "1000 AC",

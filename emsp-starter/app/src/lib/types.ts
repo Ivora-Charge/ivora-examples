@@ -118,6 +118,12 @@ export type LocationSummary = {
     summary: string;
     currency?: string;
     lead?: LeadPrice;
+    /**
+     * The other dimensions that cost something, the first rate of each; `conditional`
+     * when the tariff limits it to certain times or conditions. Older servers do not
+     * send it.
+     */
+    others?: (LeadPrice & { conditional: boolean })[];
   } | null;
   last_updated: string;
 };

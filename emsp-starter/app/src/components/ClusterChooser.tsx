@@ -142,7 +142,6 @@ function ClusterChooser({
                 place={place}
                 selected={place.id === selectedId}
                 onPress={() => onPick(place)}
-                showAddress
               />
             ))}
           </ScrollView>

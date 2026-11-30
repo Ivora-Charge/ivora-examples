@@ -1,5 +1,6 @@
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { i18n, t, tn } from "../i18n";
+import { cityLine } from "../lib/address";
 import { present } from "../lib/present";
 import type { LocationSummary } from "../lib/types";
 import {
@@ -17,18 +18,18 @@ import { PowerTile } from "./PowerTile";
 
 const p = present(i18n);
 
-/** One place in the list: power tile, name, availability, distance and price. */
+/**
+ * One place in the list and in a spot's chooser: power tile, name, address, operator,
+ * availability, distance and price.
+ */
 export function PlaceRow({
   place,
   selected,
   onPress,
-  showAddress = false,
 }: {
   place: LocationSummary;
   selected: boolean;
   onPress: () => void;
-  /** The street and city under the name, to tell places at one spot apart. */
-  showAddress?: boolean;
 }) {
   const { c, scheme } = useTheme();
   const { fs } = useScale();
@@ -36,6 +37,8 @@ export function PlaceRow({
   const avail = p.availability(place);
   const closed = p.closedNote(place);
   const price = p.lead(place.price);
+  const extras = p.extras(place.price);
+  const where = [place.address, cityLine(place)].filter(Boolean).join(", ");
   // Phones: words that stand in for a missing price are quieter than a real one.
   const unshared = compact && price.amount === t("price.unknown");
   const distance =
@@ -52,8 +55,8 @@ export function PlaceRow({
           : c.muted;
   return (
     <Pressable
-      // No aria-label: the row's name is its own text (power, name, status, distance,
-      // price), so the words a driver sees are the ones voice control and screen
+      // No aria-label: the row's name is its own text (power, name, address, operator,
+      // status, distance, price), so the words a driver sees are the ones voice control and screen
       // readers use (WCAG 2.5.3).
       role="button"
       aria-current={selected ? "true" : undefined}
@@ -95,13 +98,19 @@ export function PlaceRow({
         >
           {place.name}
         </Text>
-        {showAddress ? (
+        {where || place.operator ? (
+          // One line, cut short with an ellipsis where it does not fit; the whole text
+          // stays in the card's name for screen readers and voice control.
           <Text
             style={[type.body, { color: c.muted, fontSize: fs(fontSize.sm) }]}
-            numberOfLines={2}
-            testID="place-address"
+            numberOfLines={1}
+            testID="place-where"
           >
-            {[place.address, place.city].join(", ")}
+            {where ? <Text testID="place-address">{where}</Text> : null}
+            {where && place.operator ? " · " : null}
+            {place.operator ? (
+              <Text testID="place-operator">{place.operator}</Text>
+            ) : null}
           </Text>
         ) : null}
         <View style={[styles.meta, compact && styles.metaCompact]}>
@@ -136,7 +145,7 @@ export function PlaceRow({
           ) : null}
         </View>
       </View>
-      <View style={styles.price}>
+      <View style={[styles.price, compact && styles.priceCompact]}>
         <Text
           style={
             unshared
@@ -158,11 +167,25 @@ export function PlaceRow({
         >
           {price.amount}
         </Text>
-        {price.unit ? (
+        {price.unit || extras ? (
+          // The unit and what else costs money share a line under the price.
           <Text
-            style={[type.body, { color: c.muted, fontSize: fs(fontSize.sm) }]}
+            style={[
+              type.body,
+              styles.priceLine,
+              { color: c.muted, fontSize: fs(fontSize.sm) },
+            ]}
           >
             {price.unit}
+            {price.unit && extras ? " " : null}
+            {extras ? (
+              <Text
+                style={[type.strong, { color: c.text }]}
+                testID="place-extras"
+              >
+                {extras}
+              </Text>
+            ) : null}
           </Text>
         ) : null}
       </View>
@@ -277,7 +300,7 @@ export function PlaceList({
 
 const styles = StyleSheet.create({
   list: { gap: space.sm + 2 },
-  listCompact: { gap: space.xs + 2 },
+  listCompact: { gap: space.xs },
   head: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -296,12 +319,12 @@ const styles = StyleSheet.create({
   },
   rowCompact: {
     gap: space.sm + 2,
-    paddingVertical: space.sm,
+    paddingVertical: space.xs,
     paddingHorizontal: space.sm + 2,
   },
   pressed: { opacity: 0.9 },
   middle: { flex: 1, minWidth: 0, gap: space.xs },
-  middleCompact: { gap: 2 },
+  middleCompact: { gap: 0 },
   meta: {
     flexDirection: "row",
     alignItems: "center",
@@ -311,8 +334,12 @@ const styles = StyleSheet.create({
   metaCompact: { rowGap: 0 },
   closed: { flexDirection: "row", alignItems: "center", gap: space.xs + 2 },
   price: { alignItems: "flex-end", maxWidth: "38%" },
+  // Phones: narrower, so at large text "+ fees" wraps under the unit rather than
+  // squeezing the name and status onto more lines.
+  priceCompact: { maxWidth: "30%" },
   // Wrapped, the words stay against the card's right edge, as the price does.
   unshared: { textAlign: "right" },
+  priceLine: { textAlign: "right" },
   note: { padding: space.md },
   empty: {
     gap: space.sm + 4,
