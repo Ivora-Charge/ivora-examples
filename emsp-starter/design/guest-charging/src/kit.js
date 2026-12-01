@@ -73,6 +73,15 @@
         c.setAttribute("aria-checked", String(c === choice));
       return;
     }
+    // A consent box: ticking it unlocks the control it names.
+    const box = t.closest("[role='checkbox']");
+    if (box) {
+      const on = box.getAttribute("aria-checked") !== "true";
+      box.setAttribute("aria-checked", String(on));
+      for (const el of document.querySelectorAll(`[data-needs="${box.id}"]`))
+        el.setAttribute("aria-disabled", String(!on));
+      return;
+    }
     if (t.closest('[aria-disabled="true"]')) e.preventDefault();
   });
 

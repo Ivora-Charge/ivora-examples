@@ -1,10 +1,10 @@
 import { icon, when } from "./parts.mjs";
 import { connectors, place, price } from "./start.mjs";
 
-const note = (text) =>
+export const note = (text) =>
   `<p class="illustration">${icon("lock")}<span>${text}</span></p>`;
 
-const field = (id, label, value) => `
+export const field = (id, label, value) => `
 <div class="s-field"><label for="${id}">${label}</label><input id="${id}" value="${value}" readonly></div>`;
 
 const hosted = (state, name) => `

@@ -514,6 +514,76 @@ main {
 .choice[aria-checked="true"] .dot {
   border: 6px solid var(--c-primary);
 }
+.choice.tall {
+  align-items: flex-start;
+  padding: 0.875rem 0.75rem;
+}
+.choice.tall .dot {
+  margin-top: 0.125rem;
+}
+.choice.tall .grow {
+  gap: 0.25rem;
+}
+.choice:disabled {
+  border-style: dashed;
+  cursor: not-allowed;
+}
+.choice:disabled strong {
+  font-weight: 400;
+}
+.choice[role="checkbox"] .dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: var(--r-sm);
+  color: transparent;
+}
+.choice[role="checkbox"][aria-checked="true"] .dot {
+  border: 2px solid var(--c-primary);
+  background: var(--c-primary);
+  color: var(--c-on-primary);
+}
+.choice .dot svg.i {
+  width: 1rem;
+  height: 1rem;
+  stroke-width: 3;
+}
+.btn[aria-disabled="true"][data-needs] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.tag {
+  display: inline-block;
+  margin-left: 0.375rem;
+  padding: 0 0.5rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-family: var(--f-mono);
+  font-weight: 500;
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.crumb {
+  font-family: var(--f-mono);
+  font-weight: 500;
+  font-size: 0.75rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--c-muted);
+}
+.multiple {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.multiple input {
+  width: 5.5rem;
+  text-align: center;
+}
 .status {
   font-size: 0.875rem;
   font-weight: 600;
@@ -977,7 +1047,7 @@ main {
 </div>
 <main><div class="page">
   <header class="head"><h1>Guest charging: mockups</h1><span class="logo" role="img" aria-label="Kilolane"><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><g transform="rotate(-12 24 24)"><path fill="var(--c-primary)" fill-rule="evenodd" d="M24 2.5c-9.7 0-17.5 7.6-17.5 17.1 0 12.2 15.1 24.6 16.4 25.6a1.8 1.8 0 0 0 2.2 0c1.3-1 16.4-13.4 16.4-25.6C41.5 10.1 33.7 2.5 24 2.5ZM17.6 12.4a2.4 2.4 0 0 1 2.4 2.4v7.4a2.4 2.4 0 0 1-4.8 0v-7.4a2.4 2.4 0 0 1 2.4-2.4Zm12.8 0a2.4 2.4 0 0 1 2.4 2.4v7.4a2.4 2.4 0 0 1-4.8 0v-7.4a2.4 2.4 0 0 1 2.4-2.4Z"/></g><circle cx="40.5" cy="40.5" r="5" fill="var(--c-flare)"/></svg><span class="word" aria-hidden="true">kilolane</span></span></header>
-  <p class="muted">A design only: none of this is built. Seven screens, each with its states in the dark strip at the top. Use Light and Dark there to switch theme. The brief, the decisions to make and the proposed builds are in this folder's README.</p>
+  <p class="muted">A design only: none of this is built. Nine screens, each with its states in the dark strip at the top. Use Light and Dark there to switch theme. The brief, the decisions to make and the proposed builds are in this folder's README; the last two screens belong to its Amendment 1 (AMENDMENT-1.md), on settlement modes.</p>
   <ul class="stack">
 <li class="card">
   <h2><a href="start.html">Confirm and pay</a></h2>
@@ -1013,6 +1083,16 @@ main {
   <h2><a href="account.html">Signed in on the web: add a card</a></h2>
   <p>A side effect for signed-in web drivers: add a card in the browser, which ends today's phone-app dead end.</p>
   <p class="links small"><a href="account.html#nocard">No card</a><a href="account.html#added">Card saved</a><a href="account.html#wallet">Wallet</a></p>
+</li>
+<li class="card">
+  <h2><a href="modes.html">Amendment 1: paying, by settlement mode</a></h2>
+  <p>Amendment 1. What a guest sees in the two new settlement modes: the agreement to a later charge and a saved card, the card page, a charge above the hold, the stop at the session limit, and the three receipts.</p>
+  <p class="links small"><a href="modes.html#rest">Charge the rest: agree</a><a href="modes.html#cardpage">Card page</a><a href="modes.html#over">Above the hold</a><a href="modes.html#limit">Stopped at the limit</a><a href="modes.html#two">Receipt: two charges</a><a href="modes.html#unpaid">Receipt: rest not charged</a><a href="modes.html#cover">Cover the rest: confirm</a><a href="modes.html#covered">Receipt: rest covered</a></p>
+</li>
+<li class="card">
+  <h2><a href="settings.html">Amendment 1: Settings, guest charging (admin)</a></h2>
+  <p>Amendment 1. The operator's setting in the admin: the three settlement modes, the session limit, which modes the hub's data allows, and what a change does to charges already running.</p>
+  <p class="links small"><a href="settings.html#current">In use</a><a href="settings.html#blocked">No running cost</a><a href="settings.html#change">Changing the mode</a><a href="settings.html#first">Not chosen yet</a></p>
 </li></ul>
 </div></main>
 <script>// Mockup behaviour only: which state of a screen is showing (the URL hash), the theme
@@ -1088,6 +1168,15 @@ main {
     if (choice && !choice.disabled) {
       for (const c of choice.parentElement.querySelectorAll("[role='radio']"))
         c.setAttribute("aria-checked", String(c === choice));
+      return;
+    }
+    // A consent box: ticking it unlocks the control it names.
+    const box = t.closest("[role='checkbox']");
+    if (box) {
+      const on = box.getAttribute("aria-checked") !== "true";
+      box.setAttribute("aria-checked", String(on));
+      for (const el of document.querySelectorAll(`[data-needs="${box.id}"]`))
+        el.setAttribute("aria-disabled", String(!on));
       return;
     }
     if (t.closest('[aria-disabled="true"]')) e.preventDefault();

@@ -514,6 +514,76 @@ main {
 .choice[aria-checked="true"] .dot {
   border: 6px solid var(--c-primary);
 }
+.choice.tall {
+  align-items: flex-start;
+  padding: 0.875rem 0.75rem;
+}
+.choice.tall .dot {
+  margin-top: 0.125rem;
+}
+.choice.tall .grow {
+  gap: 0.25rem;
+}
+.choice:disabled {
+  border-style: dashed;
+  cursor: not-allowed;
+}
+.choice:disabled strong {
+  font-weight: 400;
+}
+.choice[role="checkbox"] .dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: var(--r-sm);
+  color: transparent;
+}
+.choice[role="checkbox"][aria-checked="true"] .dot {
+  border: 2px solid var(--c-primary);
+  background: var(--c-primary);
+  color: var(--c-on-primary);
+}
+.choice .dot svg.i {
+  width: 1rem;
+  height: 1rem;
+  stroke-width: 3;
+}
+.btn[aria-disabled="true"][data-needs] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.tag {
+  display: inline-block;
+  margin-left: 0.375rem;
+  padding: 0 0.5rem;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-family: var(--f-mono);
+  font-weight: 500;
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.crumb {
+  font-family: var(--f-mono);
+  font-weight: 500;
+  font-size: 0.75rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--c-muted);
+}
+.multiple {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.multiple input {
+  width: 5.5rem;
+  text-align: center;
+}
 .status {
   font-size: 0.875rem;
   font-weight: 600;
@@ -1152,6 +1222,15 @@ main {
     if (choice && !choice.disabled) {
       for (const c of choice.parentElement.querySelectorAll("[role='radio']"))
         c.setAttribute("aria-checked", String(c === choice));
+      return;
+    }
+    // A consent box: ticking it unlocks the control it names.
+    const box = t.closest("[role='checkbox']");
+    if (box) {
+      const on = box.getAttribute("aria-checked") !== "true";
+      box.setAttribute("aria-checked", String(on));
+      for (const el of document.querySelectorAll(`[data-needs="${box.id}"]`))
+        el.setAttribute("aria-disabled", String(!on));
       return;
     }
     if (t.closest('[aria-disabled="true"]')) e.preventDefault();

@@ -11,7 +11,7 @@ import {
 } from "./parts.mjs";
 import { keepRow } from "./status.mjs";
 
-const numbers = (
+export const numbers = (
   kwh,
   time,
   cost,
@@ -25,7 +25,7 @@ const numbers = (
 
 const stop = button("Stop charging", { icon: "stop", go: "stopping" });
 
-const help = card(
+export const help = card(
   `<p class="small">Reference <span class="mono">3F9A-2C71</span></p>
   <p class="small muted">You can also stop at the charger, or unplug if your car allows it.</p>
   ${button("Report a problem", { icon: "flag", variant: "secondary" })}`,
