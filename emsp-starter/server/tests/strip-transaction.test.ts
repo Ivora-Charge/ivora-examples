@@ -168,6 +168,18 @@ describe("hasTransactionControl", () => {
     "select 1; start transaction;",
     "select 1;\n  Commit\n;",
     "select 1;\ncommit",
+    "create table t (a int);\nend;\ncreate table u (a int);",
+    "select 1; END TRANSACTION;",
+    "select 1; end work;",
+    "select 1; end and no chain;",
+    "select 1;\nabort;",
+    "select 1; ABORT work;",
+    "select 1; prepare transaction 'x';",
+    // A stray end after a begin atomic function, whose body its own end closes.
+    "create function g() returns int language sql begin atomic select 1; end;\nend;",
+    "create function g() returns int language sql begin atomic select 1; select 2; end;\nend;",
+    // An empty body (begin atomic end) needs no later end.
+    "create function h() returns void language sql begin atomic end;\nend;",
   ])("finds %j", (sql) => {
     expect(hasTransactionControl(sql)).toBe(true);
   });
@@ -183,6 +195,13 @@ describe("hasTransactionControl", () => {
     "drop table autocommit;",
     "select commit_log from t;",
     "create function g() returns int language sql begin atomic select 1; end;",
+    "create function g() returns int language sql begin atomic select 1; select 2; end;\ncreate table t (a int);",
+    "create function g() returns int language sql begin atomic select case when true then 1 end; end;",
+    "create function h() returns void language sql begin atomic end;\ncreate table t (a int);",
+    "select case when true then 1 end;",
+    'create table t ("end" int, abort_reason text);',
+    "drop table abortive;",
+    "-- end;\nselect 'end;';",
   ])("ignores %j", (sql) => {
     expect(hasTransactionControl(sql)).toBe(false);
   });

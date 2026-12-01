@@ -162,12 +162,6 @@ describe.skipIf(!URL_ || !local)(
         select status, roles, rev::int as rev from public.emsp_ocpi_peers where id = ${id}`
       )[0];
 
-    /**
-     * `first` runs in a transaction on connection a and stays open. `second` then runs
-     * on connection b: the test waits until the server shows b blocked on a lock (it is
-     * waiting for a's uncommitted claim), and only then commits a. Resolves to the error
-     * `second` failed with, or undefined if it succeeded.
-     */
     /** Polls until a session of the race database waits on a lock; false after ~5 s. */
     async function lockWaiter(): Promise<boolean> {
       for (let i = 0; i < 100; i++) {
@@ -180,6 +174,12 @@ describe.skipIf(!URL_ || !local)(
       return false;
     }
 
+    /**
+     * `first` runs in a transaction on connection a and stays open. `second` then runs
+     * on connection b: the test waits until the server shows b blocked on a lock (it is
+     * waiting for a's uncommitted claim), and only then commits a. Resolves to the error
+     * `second` failed with, or undefined if it succeeded.
+     */
     async function race(
       first: (tx: Tx) => Promise<unknown>,
       second: (tx: Tx) => Promise<unknown>,

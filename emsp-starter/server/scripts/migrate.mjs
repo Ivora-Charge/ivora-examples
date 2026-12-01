@@ -169,18 +169,42 @@ export function stripTransaction(sql) {
   return comments ? `${before}${before ? "\n" : ""}${comments}` : before;
 }
 
+// Statements that end or open a transaction: commit, rollback and abort (any form),
+// begin (not `begin atomic`), start transaction and prepare transaction.
 const TRANSACTION_CONTROL =
-  /^(?:commit|rollback|begin(?!\s+atomic\b)|start\s+transaction)\b/i;
+  /^(?:commit|rollback|abort|begin(?!\s+atomic\b)|start\s+transaction|prepare\s+transaction)\b/i;
+// `end`, `end transaction` and `end work` (Postgres runs them as commit), as a whole
+// statement, optionally with `and [no] chain`.
+const END =
+  /^end(?:\s+(?:transaction|work))?(?:\s+and\s+(?:no\s+)?chain)?\s*$/i;
+// A statement that opens a `begin atomic` function body, and one whose body is empty
+// (`begin atomic end`), which needs no later `end`.
+const BEGIN_ATOMIC = /\bbegin\s+atomic\b/i;
+const EMPTY_ATOMIC = /\bbegin\s+atomic\s+end\s*$/i;
 
 /**
  * True if a top-level statement of `sql` (outside comments, strings and dollar-quoted
- * bodies) is commit, rollback, begin or start transaction. `begin atomic` opens a
- * function body, not a transaction.
+ * bodies) is commit, rollback, abort, begin, start transaction, prepare transaction or
+ * a bare end. `begin atomic` opens a function body, not a transaction: the next bare
+ * `end` statement after it closes that body and is allowed.
  */
 export function hasTransactionControl(sql) {
-  return maskNonCode(sql)
-    .split(";")
-    .some((statement) => TRANSACTION_CONTROL.test(statement.trimStart()));
+  let inAtomicBody = false;
+  for (const raw of maskNonCode(sql).split(";")) {
+    const statement = raw.trim();
+    if (inAtomicBody && END.test(statement)) {
+      inAtomicBody = false;
+      continue;
+    }
+    if (TRANSACTION_CONTROL.test(statement) || END.test(statement)) return true;
+    if (
+      !inAtomicBody &&
+      BEGIN_ATOMIC.test(statement) &&
+      !EMPTY_ATOMIC.test(statement)
+    )
+      inAtomicBody = true;
+  }
+  return false;
 }
 
 /** How long a run waits for the migration lock, or for a lock on a table it changes. */

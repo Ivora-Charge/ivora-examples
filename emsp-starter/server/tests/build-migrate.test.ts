@@ -453,6 +453,19 @@ describe("the runner (applyPending) on PGlite", () => {
       "a second begin",
       "create table public.t1 (x int);\nbegin;\ncreate table public.t2 (x int);\n",
     ],
+    [
+      "an end in the middle",
+      "create table public.t1 (x int);\nend;\ncreate table public.t2 (x int);\n",
+    ],
+    [
+      "an END TRANSACTION",
+      "create table public.t1 (x int);\nEND TRANSACTION;\ncreate table public.t2 (x int);\n",
+    ],
+    ["an abort", "create table public.t1 (x int);\nabort;\n"],
+    [
+      "a stray end after a begin atomic function",
+      "create table public.t1 (x int);\ncreate function public.f1() returns int language sql begin atomic select 1; end;\nend;\n",
+    ],
   ])(
     "refuses a file with %s and leaves the database unchanged",
     async (_name, body) => {
@@ -483,6 +496,22 @@ describe("the runner (applyPending) on PGlite", () => {
     },
     60_000,
   );
+
+  it("applies a file with a begin atomic function", async () => {
+    dir = await mkdtemp(path.join(tmpdir(), "emsp-migrations-"));
+    await writeFile(
+      path.join(dir, "209912310004_atomic.sql"),
+      "begin;\ncreate function public.f2() returns int language sql\nbegin atomic\n  select 1;\n  select 2;\nend;\ncommit;\n",
+    );
+    const db = new PGlite();
+    await db.exec(SUPABASE_STUB);
+    expect(
+      await applyPending(pgliteClient(db), pathToFileURL(dir + path.sep)),
+    ).toEqual(["209912310004_atomic.sql"]);
+    const { rows } = await db.query("select public.f2() as v");
+    expect(rows).toEqual([{ v: 2 }]);
+    await db.close();
+  }, 60_000);
 
   it("applies a file whose final commit is followed by comments", async () => {
     dir = await mkdtemp(path.join(tmpdir(), "emsp-migrations-"));
