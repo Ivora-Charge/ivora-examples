@@ -17,7 +17,7 @@
 // drops both at the end. It refuses a host other than localhost and a database that
 // already exists. The runner requires TLS (ssl: "require"); a server without it (the
 // CI service container) gets a self-signed certificate for the run, and its settings
-// are reset at the end. That needs a superuser, as the CI service's postgres user is.
+// are reset and the certificate and key files removed at the end. That needs a superuser, as the CI service's postgres user is.
 //
 // It prints database names and runner output only, never the connection string.
 import assert from "node:assert/strict";
@@ -92,11 +92,25 @@ async function writeServerFile(admin, path, pem) {
 
 /**
  * Turns TLS on if the server has it off: a self-signed certificate written to the data
- * directory, `ssl = on` by alter system, then a reload. Returns whether it did.
+ * directory, `ssl = on` by alter system, then a reload. Returns the data directory
+ * when it did (resetTls undoes it), or null when TLS was already on. A failure part
+ * way undoes what it had done.
  */
 async function ensureTls(admin) {
   const [{ ssl }] = await admin`select current_setting('ssl') as ssl`;
-  if (ssl === "on") return false;
+  if (ssl === "on") return null;
+  const [{ data }] =
+    await admin`select current_setting('data_directory') as data`;
+  try {
+    await installTls(admin, data);
+  } catch (error) {
+    await resetTls(admin, data).catch(() => {});
+    throw error;
+  }
+  return data;
+}
+
+async function installTls(admin, data) {
   const dir = await mkdtemp(join(tmpdir(), "emsp-ci-tls-"));
   try {
     execFileSync(
@@ -118,8 +132,6 @@ async function ensureTls(admin) {
       ],
       { stdio: "ignore" },
     );
-    const [{ data }] =
-      await admin`select current_setting('data_directory') as data`;
     await writeServerFile(
       admin,
       `${data}/${CERT_FILE}`,
@@ -137,14 +149,31 @@ async function ensureTls(admin) {
   await admin.unsafe(`alter system set ssl_key_file = '${KEY_FILE}'`);
   await admin.unsafe(`alter system set ssl = on`);
   await admin`select pg_reload_conf()`;
-  return true;
 }
 
-async function resetTls(admin) {
-  await admin.unsafe(`alter system reset ssl`);
-  await admin.unsafe(`alter system reset ssl_cert_file`);
-  await admin.unsafe(`alter system reset ssl_key_file`);
-  await admin`select pg_reload_conf()`;
+/** Resets the TLS settings, then removes the certificate and key from the data directory. */
+async function resetTls(admin, data) {
+  assert.match(data, /^\/[A-Za-z0-9/._-]+$/, "unexpected server path");
+  const steps = [
+    () => admin.unsafe(`alter system reset ssl`),
+    () => admin.unsafe(`alter system reset ssl_cert_file`),
+    () => admin.unsafe(`alter system reset ssl_key_file`),
+    () => admin`select pg_reload_conf()`,
+    () =>
+      admin.unsafe(
+        `copy (select 1) to program 'rm -f ${data}/${CERT_FILE} ${data}/${KEY_FILE}'`,
+      ),
+  ];
+  // Every step runs, so one failure does not leave the later ones undone.
+  let failure;
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      failure ??= error;
+    }
+  }
+  if (failure) throw failure;
 }
 
 /** Waits until a TLS connection to `url` works (the reload applies asynchronously). */
@@ -169,8 +198,9 @@ async function waitForTls(url) {
   }
 }
 
-async function createWithStub(admin, url, db) {
+async function createWithStub(admin, url, db, onCreated) {
   await admin.unsafe(`create database ${db}`);
+  onCreated();
   const sql = postgres(url, { max: 1, ...quiet });
   try {
     await sql.unsafe(SUPABASE_STUB);
@@ -234,20 +264,20 @@ async function check() {
   const txnDb = `${name}_txn`;
   const shipped = await listMigrations(MIGRATIONS_DIRECTORY);
   const admin = postgres(on("postgres"), { max: 1, ...quiet });
-  let tlsChanged = false;
+  let tlsData = null;
   const created = [];
   const fixture = await mkdtemp(join(tmpdir(), "emsp-ci-migrations-"));
   try {
-    tlsChanged = await ensureTls(admin);
+    tlsData = await ensureTls(admin);
     console.log(
-      tlsChanged
+      tlsData
         ? "TLS: turned on for this run (self-signed)."
         : "TLS: already on.",
     );
     await waitForTls(on("postgres"));
     for (const db of [name, txnDb]) {
-      await createWithStub(admin, on(db), db);
-      created.push(db);
+      // Listed as soon as it exists, so a failing stub still gets it dropped.
+      await createWithStub(admin, on(db), db, () => created.push(db));
     }
 
     console.log(`Case 1: npm run db:migrate on the fresh database ${name}`);
@@ -304,7 +334,7 @@ async function check() {
       await admin
         .unsafe(`drop database if exists ${db} with (force)`)
         .catch(() => {});
-    if (tlsChanged) await resetTls(admin).catch(() => {});
+    if (tlsData) await resetTls(admin, tlsData).catch(() => {});
     await admin.end({ timeout: 5 }).catch(() => {});
   }
 }
