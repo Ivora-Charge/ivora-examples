@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { readdirSync, readFileSync } from "node:fs";
-import { stripTransaction } from "../scripts/migrate.mjs";
+import {
+  hasTransactionControl,
+  stripTransaction,
+} from "../scripts/migrate.mjs";
 
 describe("stripTransaction", () => {
   it("removes begin; and commit; at the file's edges", () => {
@@ -80,6 +83,31 @@ describe("stripTransaction", () => {
     );
   });
 
+  it("removes a final commit; when comments follow it on later lines, and keeps them", () => {
+    expect(
+      stripTransaction("begin;\nselect 1;\ncommit;\n-- end\n-- of file\n"),
+    ).toBe("select 1;\n-- end\n-- of file");
+    expect(
+      stripTransaction("select 1;\ncommit;\n\n/* done\n commit; */\n"),
+    ).toBe("select 1;\n/* done\n commit; */");
+    expect(stripTransaction("select 1;\ncommit; -- a\n/* b */ -- c\n")).toBe(
+      "select 1;\n-- a\n/* b */ -- c",
+    );
+    expect(stripTransaction("commit;\n-- only comment after")).toBe(
+      "-- only comment after",
+    );
+  });
+
+  it("does not take a commit inside a trailing comment, string or body for the closing one", () => {
+    for (const sql of [
+      "select 1;\n-- commit;",
+      "select 1;\n/* commit; */",
+      "select 'x\ncommit;'",
+      "do $$ begin\ncommit;\n$$",
+    ])
+      expect(stripTransaction(sql)).toBe(sql);
+  });
+
   it("runs in linear time on a long run of whitespace", () => {
     const start = performance.now();
     expect(stripTransaction(" ".repeat(200_000) + "commit;")).toBe("");
@@ -116,5 +144,46 @@ describe("stripTransaction", () => {
         /^\s*(begin|commit|start\s+transaction)(\s+(transaction|work))?\s*;\s*$/im,
       );
     }
+  });
+
+  it("leaves no top-level transaction control in any shipped migration", () => {
+    const dir = new URL("../supabase/migrations/", import.meta.url);
+    for (const f of readdirSync(dir).filter((n) => n.endsWith(".sql")))
+      expect(
+        hasTransactionControl(
+          stripTransaction(readFileSync(new URL(f, dir), "utf8")),
+        ),
+        f,
+      ).toBe(false);
+  });
+});
+
+describe("hasTransactionControl", () => {
+  it.each([
+    "commit;",
+    "select 1; COMMIT work;",
+    "select 1;\nrollback;",
+    "select 1; begin;",
+    "select 1; begin isolation level serializable;",
+    "select 1; start transaction;",
+    "select 1;\n  Commit\n;",
+    "select 1;\ncommit",
+  ])("finds %j", (sql) => {
+    expect(hasTransactionControl(sql)).toBe(true);
+  });
+
+  it.each([
+    "select 1;",
+    "-- commit;\nselect 1;",
+    "/* a /* nested rollback; */ begin; */ select 1;",
+    "select 'commit;', \"begin\";",
+    "select E'it\\'s; commit;';",
+    "create function f() returns void language plpgsql as $f$ begin commit; end $f$;",
+    "do $$ begin rollback; end $$;",
+    "drop table autocommit;",
+    "select commit_log from t;",
+    "create function g() returns int language sql begin atomic select 1; end;",
+  ])("ignores %j", (sql) => {
+    expect(hasTransactionControl(sql)).toBe(false);
   });
 });
