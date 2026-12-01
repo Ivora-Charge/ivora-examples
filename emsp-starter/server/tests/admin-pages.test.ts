@@ -830,8 +830,39 @@ describe("payments: one payment's panel", () => {
     reviewedAt: null,
     stopReason: null,
     error: "",
+    releaseReason: null,
     createdAt: "2026-11-24T14:07:00.000Z",
     ...over,
+  });
+
+  it("shows why the payment sweep took a hold, and offers the read-only report", () => {
+    const taken = page(
+      ana,
+      createElement(PaymentPanel, {
+        payment: payment({
+          status: "released",
+          review: "sweep_released",
+          releaseReason: "start_ended_no_session",
+        }),
+      }),
+    );
+    expect(taken).toContain("Needs review");
+    expect(taken).toContain(
+      "The payment sweep took a hold its start left behind: nothing was charged",
+    );
+    expect(taken).toContain("<dt>Sweep</dt>");
+    expect(taken).toContain("no session, CDR or release followed");
+    // A payment the sweep did not take has no such row.
+    expect(
+      page(ana, createElement(PaymentPanel, { payment: payment() })),
+    ).not.toContain("<dt>Sweep</dt>");
+    const whole = page(
+      ana,
+      createElement(PaymentAdmin, { demo: false, stripeSet: true }),
+    );
+    expect(whole).toContain("Holds left behind");
+    expect(whole).toContain("List holds left behind");
+    expect(whole).toContain("The report changes nothing.");
   });
 
   it("offers capture and release for any held payment, not only one under review", () => {
