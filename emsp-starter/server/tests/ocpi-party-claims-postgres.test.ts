@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { listMigrations, stripTransaction } from "../scripts/migrate.mjs";
+import { listMigrations } from "../scripts/migrate.mjs";
 
 // The party-claims trigger (202611270001_ocpi_party_claims) against a real Postgres,
 // with two connections whose transactions overlap. The PGlite tests in
@@ -72,16 +72,37 @@ describe.skipIf(!URL_ || !local)(
       return u.toString();
     };
 
+    /**
+     * Fails loudly unless `sql` is connected to `db` and sees the peers table. The first
+     * CI run left an empty database behind without any error (see migrate below).
+     */
+    async function expectSchema(sql: Sql, db: string) {
+      const [row] = await sql<{ db: string; peers: boolean }[]>`
+        select current_database() as db,
+               to_regclass('public.emsp_ocpi_peers') is not null as peers`;
+      expect(row).toEqual({ db, peers: true });
+    }
+
+    // Each file runs as written, with its own begin; ... commit;. Not through
+    // stripTransaction: the files open with a comment header, so its ^begin; never
+    // matches while its commit;$ does, and every file would join one transaction that
+    // is never committed and is rolled back without an error when the connection
+    // closes. (applyPending runs them inside its own transaction, where the leftover
+    // begin; is only a warning.)
     async function migrate(db: string, { before }: { before?: string } = {}) {
       const sql = postgres(urlFor(db), { max: 1, ...quiet });
       try {
         await sql.unsafe(STUB);
+        const applied: string[] = [];
         for (const file of await listMigrations(MIGRATIONS)) {
           if (before && file >= before) break;
-          await sql.unsafe(
-            stripTransaction(await readFile(new URL(file, MIGRATIONS), "utf8")),
-          );
+          await sql.unsafe(await readFile(new URL(file, MIGRATIONS), "utf8"));
+          applied.push(file);
         }
+        expect(applied.length).toBeGreaterThan(0);
+        if (before) expect(applied).not.toContain(before);
+        else expect(applied).toContain(CLAIMS_MIGRATION);
+        await expectSchema(sql, db);
       } finally {
         await sql.end();
       }
@@ -94,6 +115,8 @@ describe.skipIf(!URL_ || !local)(
       await migrate(raceDb);
       a = postgres(urlFor(raceDb), { max: 1, ...quiet });
       b = postgres(urlFor(raceDb), { max: 1, ...quiet });
+      await expectSchema(a, raceDb);
+      await expectSchema(b, raceDb);
     }, 60_000);
 
     afterAll(async () => {
@@ -281,6 +304,7 @@ describe.skipIf(!URL_ || !local)(
       await migrate(backfillDb, { before: CLAIMS_MIGRATION });
       const sql = postgres(urlFor(backfillDb), { max: 1, ...quiet });
       try {
+        await expectSchema(sql, backfillDb);
         const add = async (
           label: string,
           registeredAt: string,
@@ -298,9 +322,7 @@ describe.skipIf(!URL_ || !local)(
         const later = await add("Later", "2026-11-02T00:00:00Z", "LAT");
         const earlier = await add("Earlier", "2026-11-01T00:00:00Z", "EAR");
         await sql.unsafe(
-          stripTransaction(
-            await readFile(new URL(CLAIMS_MIGRATION, MIGRATIONS), "utf8"),
-          ),
+          await readFile(new URL(CLAIMS_MIGRATION, MIGRATIONS), "utf8"),
         );
         const claims = async (id: string) =>
           (
