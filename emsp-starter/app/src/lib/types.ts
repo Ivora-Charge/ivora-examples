@@ -129,6 +129,8 @@ export type LocationSummary = {
   name: string;
   address: string;
   postal_code?: string;
+  /** State or province, when the CPO sent one. Older servers do not send it. */
+  state?: string;
   city: string;
   country: string;
   coordinates: { lat: number; lng: number };

@@ -107,4 +107,52 @@ describe("the order of postal code and city", () => {
     );
     expect(cityLine({ country: "GBR", city: "" })).toBe("");
   });
+
+  it.each([
+    ["USA", "IL", "62701", "Springfield", "Springfield, IL 62701"],
+    ["CAN", "ON", "M5V 2T6", "Toronto", "Toronto ON M5V 2T6"],
+    ["AUS", "NSW", "2000", "Sydney", "Sydney NSW 2000"],
+    ["usa", " IL ", "62701", "Springfield", "Springfield, IL 62701"],
+  ])("writes the state in %s", (country, state, postal_code, city, line) => {
+    expect(cityLine({ country, state, postal_code, city })).toBe(line);
+  });
+
+  it("keeps the state with what is left of the line", () => {
+    expect(cityLine({ country: "USA", state: "IL", city: "Springfield" })).toBe(
+      "Springfield, IL",
+    );
+    expect(
+      cityLine({ country: "USA", state: "IL", postal_code: "62701", city: "" }),
+    ).toBe("IL 62701");
+  });
+
+  it("leaves the state out where the country does not write it", () => {
+    expect(
+      cityLine({
+        country: "DEU",
+        state: "BE",
+        postal_code: "10115",
+        city: "Berlin",
+      }),
+    ).toBe("10115 Berlin");
+    expect(
+      cityLine({
+        country: "GBR",
+        state: "ENG",
+        postal_code: "SW1A 1AA",
+        city: "London",
+      }),
+    ).toBe("London SW1A 1AA");
+  });
+
+  it("is unchanged by an empty state", () => {
+    expect(
+      cityLine({
+        country: "USA",
+        state: " ",
+        postal_code: "62701",
+        city: "Springfield",
+      }),
+    ).toBe("Springfield 62701");
+  });
 });

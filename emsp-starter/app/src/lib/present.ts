@@ -370,7 +370,7 @@ export function present(i: I18n) {
   const address = (
     place: Pick<
       LocationSummary,
-      "address" | "postal_code" | "city" | "country"
+      "address" | "postal_code" | "state" | "city" | "country"
     >,
   ) =>
     [place.address, cityLine(place), i.country(place.country)]
