@@ -1078,8 +1078,8 @@ describe("a payment still pending after its start ended", () => {
     // Nothing to cancel is known here: no request to Stripe.
     expect(cancels()).toHaveLength(0);
     expect(stripe.callsTo(/payment_intents/, "GET")).toHaveLength(0);
-    const ended_ = await paymentOf(c.id);
-    expect(ended_).toMatchObject({
+    const flagged = await paymentOf(c.id);
+    expect(flagged).toMatchObject({
       status: "failed",
       paymentIntentId: null,
       releaseReason: "hold_not_recorded",
@@ -1089,10 +1089,10 @@ describe("a payment still pending after its start ended", () => {
     // The admin's to review, not the driver's: the driver was never charged and has
     // nothing to do. No underReview in the driver API, no payment.review event.
     expect((await payments.listReview(10)).map((x) => x.id)).toEqual([
-      ended_.id,
+      flagged.id,
     ]);
-    expect(paymentView(ended_).underReview).toBe(false);
-    expect(underReviewForDriver(ended_)).toBe(false);
+    expect(paymentView(flagged).underReview).toBe(false);
+    expect(underReviewForDriver(flagged)).toBe(false);
     expect(events.filter((e) => e.type === "payment.review")).toEqual([]);
     await handleEvent(capturableEvent(pi), deps());
     expect(stripe.intent(pi.id)!.status).toBe("canceled");
