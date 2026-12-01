@@ -453,6 +453,7 @@ describe("a driver's page", () => {
     expect(r.sessions![0].ref).toContain(`${ANA}-11`);
     expect(r.payments).toHaveLength(10);
     expect(r.payments![0]).toEqual({
+      command: null,
       id: expect.any(String),
       status: "pending",
       currency: "EUR",
@@ -664,6 +665,7 @@ describe("pages and links", () => {
             review: null,
             reviewedAt: null,
             createdAt: "2026-10-01T00:00:00Z",
+            command: null,
           },
         ],
       }),
