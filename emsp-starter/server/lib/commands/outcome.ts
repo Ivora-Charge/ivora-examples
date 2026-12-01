@@ -1,4 +1,15 @@
-import { OPEN_STATUSES, type Command } from "./store";
+import type { Command, OpenStatus } from "./store";
+
+/**
+ * The open statuses, kept here because the admin's client components import this module
+ * and the store is server-only: only its types may be imported. The Record type makes
+ * the compiler fail if the store gains or loses an open status.
+ */
+const OPEN: Record<OpenStatus, true> = {
+  claimed: true,
+  sending: true,
+  accepted: true,
+};
 
 /** Whether a request left this server, as the admin web says it. */
 export type Delivery = "not_sent" | "waiting" | "answered" | "uncertain";
@@ -110,8 +121,7 @@ function delivery(c: Command): Delivery {
   if (c.responseResult === null && c.result === null) {
     if (/^Not sent\b/.test(c.error) || NOT_SENT_REFUSAL.test(c.error))
       return "not_sent";
-    if ((OPEN_STATUSES as readonly string[]).includes(c.status))
-      return "waiting";
+    if (c.status in OPEN) return "waiting";
     // Sent, no CommandResponse, and the deadline passed: whether it arrived is unknown.
     if (c.status === "timed_out") return "uncertain";
   }

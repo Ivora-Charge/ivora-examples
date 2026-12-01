@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -73,6 +74,20 @@ const base = (over: Partial<Command>): Command => ({
   sentAt: null,
   finishedAt: "2026-12-01T00:00:01.000Z",
   ...over,
+});
+
+describe("the outcome module", () => {
+  // The admin's client components import it, and the stores are server-only: a runtime
+  // import from one breaks the build, which these tests would not otherwise notice.
+  it("imports only types", () => {
+    const source = readFileSync(
+      new URL("../lib/commands/outcome.ts", import.meta.url),
+      "utf8",
+    );
+    const imports = source.match(/^import\b[^;]*;/gm) ?? [];
+    expect(imports.length).toBeGreaterThan(0);
+    for (const line of imports) expect(line).toMatch(/^import type\b/);
+  });
 });
 
 describe("redactSecrets", () => {
