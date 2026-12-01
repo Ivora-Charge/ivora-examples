@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { listMigrations } from "../scripts/migrate.mjs";
+import { SUPABASE_STUB as STUB } from "./support/supabase-stub.mjs";
 
 // The party-claims trigger (202611270001_ocpi_party_claims) against a real Postgres,
 // with two connections whose transactions overlap. The PGlite tests in
@@ -27,22 +28,6 @@ const local = (() => {
 
 const MIGRATIONS = new URL("../supabase/migrations/", import.meta.url);
 const CLAIMS_MIGRATION = "202611270001_ocpi_party_claims.sql";
-
-// Supabase's roles are cluster-wide, so they are created only when missing.
-const STUB = `
-do $$ begin
-  if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if;
-  if not exists (select 1 from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
-  if not exists (select 1 from pg_roles where rolname = 'service_role') then create role service_role nologin bypassrls; end if;
-end $$;
-create schema if not exists auth;
-create table auth.users (id uuid primary key, email text);
-create function auth.uid() returns uuid language sql stable as
-  $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
-grant usage on schema public to anon, authenticated, service_role;
-grant usage on schema auth to authenticated, service_role;
-grant execute on function auth.uid() to authenticated, service_role;
-`;
 
 type Sql = postgres.Sql;
 type Tx = postgres.TransactionSql;
