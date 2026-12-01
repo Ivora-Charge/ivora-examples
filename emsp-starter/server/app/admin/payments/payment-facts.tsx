@@ -20,6 +20,16 @@ export const REVIEW_TEXT: Record<string, string> = {
     "Another CDR came for this charge: compare it with the one settled (see the audit log)",
   capture_refused:
     "Stripe refused the capture: nothing was charged yet; capture an amount or release the hold",
+  sweep_released:
+    "The payment sweep took a hold its start left behind: nothing was charged",
+};
+
+/** Why the payment sweep took a hold (the payment's release reason). */
+export const RELEASE_TEXT: Record<string, string> = {
+  start_ended_no_session:
+    "The start ended and no session, CDR or release followed within 30 minutes: the sweep released the hold",
+  hold_not_recorded:
+    "The start ended before its hold was recorded: the sweep ended the payment and cancelled any hold it knew of",
 };
 
 export function PaymentFacts({ p }: { p: PaymentSummary }) {
@@ -46,6 +56,12 @@ export function PaymentFacts({ p }: { p: PaymentSummary }) {
     ],
     ["Review", p.review ? (REVIEW_TEXT[p.review] ?? p.review) : null],
     ["Reviewed", p.reviewedAt ? utc(p.reviewedAt) : null],
+    [
+      "Sweep",
+      p.releaseReason
+        ? (RELEASE_TEXT[p.releaseReason] ?? p.releaseReason)
+        : null,
+    ],
     ["Stopped", p.stopReason],
     ["Note", p.error || null],
     ["Created", utc(p.createdAt)],

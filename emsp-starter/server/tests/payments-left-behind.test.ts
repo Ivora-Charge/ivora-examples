@@ -1,0 +1,949 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setAccountStoreForTests } from "@/lib/accounts/registry";
+import { MemoryAccountStore } from "@/lib/accounts/store";
+import {
+  CLAIM_TTL_MS,
+  expireCommands,
+  startSession,
+  type CommandDeps,
+} from "@/lib/commands/manage";
+import { setPreAuthForTests } from "@/lib/commands/pre-auth";
+import { setCommandStoreForTests } from "@/lib/commands/registry";
+import {
+  MemoryCommandStore,
+  type Command,
+  type FinalStatus,
+} from "@/lib/commands/store";
+import { setLocationStoreForTests } from "@/lib/locations/registry";
+import { locationAppId } from "@/lib/locations/search";
+import { MemoryLocationStore } from "@/lib/locations/store";
+import { createMockCpo, type MockCpo } from "@/lib/mock-cpo";
+import type { ClientOptions } from "@/lib/ocpi/client";
+import { connectToCpo } from "@/lib/ocpi/handshake";
+import { setPeerStoreForTests } from "@/lib/ocpi/registry";
+import { MemoryPeerStore, type Peer } from "@/lib/ocpi/store";
+import { paymentsPreAuth, placeHold } from "@/lib/payments/hold";
+import { listLeftBehind } from "@/lib/payments/left-behind";
+import { installPaymentListeners } from "@/lib/payments/listen";
+import {
+  paymentDeps,
+  setPaymentStoreForTests,
+  setStripeForTests,
+  type PaymentDeps,
+} from "@/lib/payments/registry";
+import {
+  ENDED_START_WAIT_MS,
+  releaseForReview,
+  sweepPayments,
+} from "@/lib/payments/settle";
+import { MemoryPaymentStore, type PaymentStore } from "@/lib/payments/store";
+import {
+  stripeClient,
+  type PaymentIntent,
+  type StripeApi,
+} from "@/lib/payments/stripe";
+import { handleEvent } from "@/lib/payments/webhook";
+import { setSessionStoreForTests } from "@/lib/sessions/registry";
+import { MemorySessionStore, type StoredCdr } from "@/lib/sessions/store";
+import { createAppToken } from "@/lib/tokens/manage";
+import { setTokenStoreForTests } from "@/lib/tokens/registry";
+import { MemoryTokenStore } from "@/lib/tokens/store";
+import { createMockStripe, type MockStripe } from "./support/mock-stripe";
+import {
+  emspHandler,
+  inProcessNetwork,
+  installNetwork,
+  LIVE_ENV,
+  uninstallNetwork,
+} from "./support/network";
+
+/**
+ * Holds a start left behind. A start that ends without charging releases its card hold
+ * (or queues it for release) in one write after the command has ended. When that write
+ * is lost, or the server stops before the hold is recorded, the payment sweep takes the
+ * payment ENDED_START_WAIT_MS after the start ended, unless a session or a CDR came.
+ * Everything here runs against the in-process Stripe and CPO mocks.
+ */
+const DRIVER = "driver-1";
+const KEY = "sk_test_mock0123456789";
+const client: ClientOptions = { retries: 0, timeoutMs: 500 };
+const MINUTE = 60_000;
+const WAIT_MIN = ENDED_START_WAIT_MS / MINUTE;
+
+let peers: MemoryPeerStore;
+let tokens: MemoryTokenStore;
+let locations: MemoryLocationStore;
+let commands: MemoryCommandStore;
+let sessions: MemorySessionStore;
+let accounts: MemoryAccountStore;
+let payments: MemoryPaymentStore;
+let stripe: MockStripe;
+let realStripe: StripeApi;
+let cpo: MockCpo;
+let one: Peer;
+let uninstall: () => void;
+const saved = { ...process.env };
+
+/** Store calls that fail like a database that does not answer, while they match. */
+let failing: ((method: string, args: unknown[]) => boolean) | null;
+
+const flaky = (store: MemoryPaymentStore): PaymentStore =>
+  new Proxy(store, {
+    get(target, prop, receiver) {
+      const v = Reflect.get(target, prop, receiver);
+      if (typeof v !== "function") return v;
+      return async (...args: unknown[]) => {
+        if (failing?.(String(prop), args))
+          throw new Error("Database request failed");
+        return (v as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    },
+  });
+
+const commandDeps = (over: Partial<CommandDeps> = {}): CommandDeps => ({
+  commands,
+  peers,
+  tokens,
+  locations,
+  client,
+  ...over,
+});
+
+const deps = (over: Partial<PaymentDeps> = {}): PaymentDeps => ({
+  ...paymentDeps("test"),
+  ...over,
+});
+
+/** `minutes` from now: where the sweep's clock is put. */
+const inMinutes = (minutes: number) => () =>
+  new Date(Date.now() + minutes * MINUTE);
+const sweepAt = (minutes: number, over: Partial<PaymentDeps> = {}) =>
+  sweepPayments(deps({ now: inMinutes(minutes), ...over }));
+
+beforeEach(async () => {
+  Object.assign(process.env, LIVE_ENV, { STRIPE_SECRET_KEY: KEY });
+  for (const k of ["DEMO_MODE", "HOLD_AMOUNTS", "STRIPE_INCREMENTAL_AUTH"])
+    delete process.env[k];
+  failing = null;
+  peers = new MemoryPeerStore();
+  tokens = new MemoryTokenStore(peers);
+  locations = new MemoryLocationStore();
+  commands = new MemoryCommandStore();
+  sessions = new MemorySessionStore();
+  accounts = new MemoryAccountStore();
+  payments = new MemoryPaymentStore();
+  setPeerStoreForTests(peers);
+  setTokenStoreForTests(tokens);
+  setLocationStoreForTests(locations);
+  setCommandStoreForTests(commands);
+  setSessionStoreForTests(sessions);
+  setAccountStoreForTests(accounts);
+  setPaymentStoreForTests(flaky(payments));
+  setPreAuthForTests(undefined);
+  stripe = createMockStripe();
+  const net = inProcessNetwork({
+    "emsp.example.test": emspHandler,
+    "mock-cpo.example.test": (r) => cpo.handle(r),
+    "api.stripe.com": (r) => stripe.handle(r),
+  });
+  cpo = createMockCpo({ transport: net.transport });
+  installNetwork(net.transport);
+  realStripe = stripeClient(KEY, { retryDelayMs: 0 });
+  setStripeForTests(realStripe);
+  uninstall = installPaymentListeners();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+
+  one = await connectToCpo(
+    {
+      label: "Mock CPO",
+      versionsUrl: cpo.urls.versions,
+      tokenA: cpo.issueTokenA(),
+    },
+    { store: peers, client },
+  );
+  const now = new Date().toISOString();
+  await locations.saveTariffs(one.id, cpo.state.tariffs, now);
+  await locations.saveLocations(one.id, cpo.state.locations, now);
+  await createAppToken(
+    { driverRef: DRIVER },
+    { tokens, peers, client, actor: "test" },
+  );
+  await accounts.ensureDriver(DRIVER, "driver1@example.com", now);
+  const customer = stripe.customer("driver1@example.com");
+  await accounts.setCustomer(DRIVER, customer, now);
+  const card = stripe.attachCard(customer, "visa");
+  await accounts.updateDriver(DRIVER, { defaultPaymentMethodId: card }, now);
+  await payments.markSwept(now);
+});
+
+afterEach(() => {
+  uninstall();
+  uninstallNetwork();
+  for (const set of [
+    setPeerStoreForTests,
+    setTokenStoreForTests,
+    setLocationStoreForTests,
+    setCommandStoreForTests,
+    setSessionStoreForTests,
+    setAccountStoreForTests,
+    setPaymentStoreForTests,
+    setStripeForTests,
+    setPreAuthForTests,
+  ] as ((s: undefined) => void)[])
+    set(undefined);
+  process.env = { ...saved };
+  vi.restoreAllMocks();
+});
+
+let seq = 0;
+const tapStart = (over: Partial<CommandDeps> = {}) =>
+  startSession(
+    {
+      driverRef: DRIVER,
+      requestId: `req-left-${String(++seq).padStart(4, "0")}`,
+      locationId: locationAppId({
+        peerId: one.id,
+        countryCode: "ZZ",
+        partyId: "MCK",
+        id: "LOC1",
+      }),
+      evseUid: "LOC1-1",
+      connectorId: "1",
+    },
+    commandDeps(over),
+  );
+
+const paymentOf = async (commandId: string) =>
+  (await payments.getByCommand(commandId))!;
+const cancels = () => stripe.callsTo(/\/cancel$/);
+const audited = (action: string) =>
+  peers.auditLog.filter((a) => a.action === action);
+const onlyIntent = () => [...stripe.state.intents.values()][0];
+
+/** The release's first read fails: nothing of it is written. */
+const releaseReadFails = () => {
+  failing = (method) => method === "getByCommand";
+};
+
+/**
+ * A start that ended in `status` while the write that releases (or queues) its hold was
+ * lost: the payment stays held, with no session, no CDR and no release queued.
+ */
+async function leftBehind(status: FinalStatus): Promise<Command> {
+  const cancelled = cancels().length;
+  let id: string;
+  if (status === "hold_failed") {
+    // The hold was placed and recorded, then the request failed before the start went
+    // out: the command ends hold_failed with a held payment.
+    const real = paymentsPreAuth();
+    releaseReadFails();
+    const { command } = await tapStart({
+      preAuth: {
+        hold: async (c) => {
+          await real.hold(c);
+          throw new Error("stopped after the hold");
+        },
+        release: real.release,
+      },
+    });
+    id = command.id;
+  } else if (status === "not_supported") {
+    cpo.answerCommands({ result: "REJECTED", timeout: 30 });
+    releaseReadFails();
+    id = (await tapStart()).command.id;
+  } else {
+    const { command } = await tapStart();
+    expect(command.status).toBe("accepted");
+    releaseReadFails();
+    await cpo.sendCommandResult(
+      status === "succeeded"
+        ? "ACCEPTED"
+        : status === "timed_out"
+          ? "TIMEOUT"
+          : "EVSE_OCCUPIED",
+    );
+    id = command.id;
+  }
+  failing = null;
+  const c = (await commands.get(id))!;
+  expect(c).toMatchObject({ status, sessionId: null });
+  expect(c.finishedAt).not.toBeNull();
+  expect(await paymentOf(id)).toMatchObject({
+    status: "held",
+    releaseAfter: null,
+    releaseReason: null,
+    cdrId: null,
+  });
+  expect(cancels()).toHaveLength(cancelled);
+  return c;
+}
+
+/** A CDR stored for a start, without any event. */
+async function storeCdr(command: Command, over: { credit?: boolean } = {}) {
+  const session = cpo.sessionForCommand({ id: "SESSION-L", at: new Date() });
+  await cpo.putSession(session);
+  const stored: StoredCdr = {
+    cdr: cpo.cdrFor(session.id, {
+      totalCost: { excl_vat: 5, incl_vat: 6 },
+      ...(over.credit ? { credit: true } : {}),
+    }),
+    id: crypto.randomUUID(),
+    peerId: one.id,
+    driverRef: DRIVER,
+    commandId: command.id,
+    source: "push",
+    receivedAt: new Date().toISOString(),
+  };
+  sessions.cdrs.set(stored.id, stored);
+  return stored;
+}
+
+const NOTHING = { settled: 0, released: 0, expired: 0 };
+const RELEASED = { settled: 0, released: 1, expired: 0 };
+
+describe("a held payment whose start ended without a session", () => {
+  it.each<FinalStatus>([
+    "failed",
+    "not_supported",
+    "timed_out",
+    "succeeded",
+    "hold_failed",
+  ])(
+    "is released by the sweep 30 minutes after a start that ended %s",
+    async (status) => {
+      const c = await leftBehind(status);
+      expect(audited("command.release_failed")).toHaveLength(1);
+
+      // Not before the wait is over, measured from when the command finished.
+      expect(await sweepAt(WAIT_MIN - 1)).toEqual(NOTHING);
+      expect(cancels()).toHaveLength(0);
+      expect(await paymentOf(c.id)).toMatchObject({
+        status: "held",
+        releaseAfter: null,
+        releaseReason: null,
+      });
+
+      expect(await sweepAt(WAIT_MIN + 1)).toEqual(RELEASED);
+      const p = await paymentOf(c.id);
+      expect(p).toMatchObject({
+        status: "released",
+        releaseAfter: null,
+        releaseReason: "start_ended_no_session",
+        review: "sweep_released",
+        reviewedAt: null,
+        capturedAmount: 0,
+      });
+      expect(stripe.intent(p.paymentIntentId!)!.status).toBe("canceled");
+      expect(cancels().map((x) => x.key)).toEqual([`emsp:${c.id}:cancel`]);
+
+      // Recorded with its reason, and shown in the review list.
+      expect(audited("payment.release_queued")[0].details).toMatchObject({
+        reason: "start_ended_no_session",
+        source: "sweep",
+        command_status: status,
+        command_id: c.id,
+      });
+      expect(audited("payment.released")[0].details).toMatchObject({
+        reason: "start_ended_no_session",
+        status: "released",
+      });
+      expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+
+      // Another pass changes nothing and asks Stripe nothing.
+      expect(await sweepAt(WAIT_MIN + 2)).toEqual(NOTHING);
+      expect(cancels()).toHaveLength(1);
+      expect(audited("payment.released")).toHaveLength(1);
+    },
+  );
+
+  it("is also taken when the write that queues the release fails, not only the read", async () => {
+    cpo.answerCommands({ result: "REJECTED", timeout: 30 });
+    failing = (method, args) =>
+      method === "transition" &&
+      "releaseAfter" in (args[2] as Record<string, unknown>);
+    const { command } = await tapStart();
+    failing = null;
+    expect(command.status).toBe("not_supported");
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "held",
+      releaseAfter: null,
+    });
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(RELEASED);
+    expect((await paymentOf(command.id)).status).toBe("released");
+  });
+
+  it("leaves a start that is still open, whatever its age", async () => {
+    const { command } = await tapStart();
+    expect(command.status).toBe("accepted");
+    // The command store's clock is not moved: the start is still open.
+    expect(await sweepAt(WAIT_MIN + 5)).toEqual(NOTHING);
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "held",
+      releaseReason: null,
+    });
+    expect(cancels()).toHaveLength(0);
+  });
+
+  it("never releases a payment whose session came before the wait was over", async () => {
+    const c = await leftBehind("succeeded");
+    await cpo.putSession(
+      cpo.sessionForCommand({ id: "SESSION-A", at: new Date() }),
+      { push: true },
+    );
+    expect((await commands.get(c.id))!.sessionId).toBe("SESSION-A");
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(NOTHING);
+    expect(cancels()).toHaveLength(0);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "held",
+      releaseAfter: null,
+      releaseReason: null,
+      review: null,
+    });
+    // Its CDR then charges it, as for any session.
+    await cpo.postCdr(
+      cpo.cdrFor("SESSION-A", { totalCost: { excl_vat: 5, incl_vat: 6 } }),
+      { push: true },
+    );
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "captured",
+      capturedAmount: 600,
+    });
+  });
+
+  it("never releases a payment whose session came after the release was queued", async () => {
+    const c = await leftBehind("timed_out");
+    // Stripe does not answer the cancellation: queued, still held.
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(NOTHING);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "held",
+      releaseReason: "start_ended_no_session",
+    });
+    // The session's event takes the hold off the queue, reason and all.
+    await cpo.putSession(
+      cpo.sessionForCommand({ id: "SESSION-B", at: new Date() }),
+      { push: true },
+    );
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "held",
+      releaseAfter: null,
+      releaseReason: null,
+    });
+    const before = cancels().length;
+    expect(await sweepAt(WAIT_MIN + 2)).toEqual(NOTHING);
+    expect(cancels()).toHaveLength(before);
+    expect(stripe.intent(onlyIntent().id)!.status).toBe("requires_capture");
+  });
+
+  it("withdraws a queued release when the session is linked but its event was missed", async () => {
+    const c = await leftBehind("timed_out");
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    await sweepAt(WAIT_MIN + 1);
+    // Linked on the command only: no session event reached the payment.
+    await commands.linkSession(c.id, "SESSION-C", new Date().toISOString());
+    const before = cancels().length;
+    expect(await sweepAt(WAIT_MIN + 2)).toEqual(NOTHING);
+    expect(cancels()).toHaveLength(before);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "held",
+      releaseAfter: null,
+      releaseReason: null,
+      review: null,
+    });
+    expect(audited("payment.release_withdrawn")).toHaveLength(1);
+  });
+
+  it("settles from a CDR that is there, and never releases", async () => {
+    const c = await leftBehind("timed_out");
+    await storeCdr(c);
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual({
+      settled: 1,
+      released: 0,
+      expired: 0,
+    });
+    expect(cancels()).toHaveLength(0);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "captured",
+      capturedAmount: 600,
+      releaseReason: null,
+    });
+  });
+
+  it("settles from a CDR that arrives between the queue and the release", async () => {
+    const c = await leftBehind("failed");
+    // No CDR at the first look; one is stored by the time the sweep looks again.
+    let looks = 0;
+    const racing = new Proxy(sessions, {
+      get(target, prop, receiver) {
+        if (prop !== "findCdrsByCommand")
+          return Reflect.get(target, prop, receiver);
+        return async (commandId: string) => {
+          if (++looks === 2) await storeCdr(c);
+          return target.findCdrsByCommand(commandId);
+        };
+      },
+    });
+    expect(await sweepAt(WAIT_MIN + 1, { sessions: racing })).toEqual({
+      settled: 1,
+      released: 0,
+      expired: 0,
+    });
+    expect(cancels()).toHaveLength(0);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "captured",
+      capturedAmount: 600,
+    });
+  });
+
+  it("leaves a payment whose only CDR is a credit CDR for a person", async () => {
+    const c = await leftBehind("failed");
+    await storeCdr(c, { credit: true });
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(NOTHING);
+    expect(cancels()).toHaveLength(0);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "held",
+      releaseAfter: null,
+      releaseReason: null,
+    });
+  });
+
+  it("does not queue a payment another change settled first (compare-and-set)", async () => {
+    const c = await leftBehind("failed");
+    const p = await paymentOf(c.id);
+    // Between the sweep's read and its write, a CDR is recorded on the payment.
+    const stale = new Proxy(flaky(payments), {
+      get(target, prop, receiver) {
+        if (prop !== "listHeld") return Reflect.get(target, prop, receiver);
+        return async (limit: number) => {
+          const rows = await payments.listHeld(limit);
+          await payments.transition(
+            p.id,
+            ["held"],
+            { cdrId: crypto.randomUUID(), review: "currency_mismatch" },
+            new Date().toISOString(),
+          );
+          return rows;
+        };
+      },
+    });
+    expect(await sweepAt(WAIT_MIN + 1, { payments: stale })).toEqual(NOTHING);
+    expect(cancels()).toHaveLength(0);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "held",
+      releaseAfter: null,
+      releaseReason: null,
+    });
+    expect(audited("payment.release_queued")).toHaveLength(0);
+  });
+
+  it("retries with the same key when Stripe does not answer, and cancels once", async () => {
+    const c = await leftBehind("not_supported");
+    // The request reaches Stripe, which cancels; both answers are lost.
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+      after: true,
+    });
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(NOTHING);
+    const queued = await paymentOf(c.id);
+    expect(queued).toMatchObject({
+      status: "held",
+      releaseReason: "start_ended_no_session",
+      review: null,
+    });
+    expect(queued.releaseAfter).not.toBeNull();
+    expect(
+      (await listLeftBehind(deps({ now: inMinutes(WAIT_MIN + 1) })))[0],
+    ).toMatchObject({ paymentId: queued.id, sweep: "queued" });
+
+    expect(await sweepAt(WAIT_MIN + 2)).toEqual(RELEASED);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "released",
+      review: "sweep_released",
+    });
+    expect(new Set(cancels().map((x) => x.key))).toEqual(
+      new Set([`emsp:${c.id}:cancel`]),
+    );
+    expect(audited("payment.release_queued")).toHaveLength(1);
+    expect(audited("payment.released")).toHaveLength(1);
+  });
+
+  it("treats a hold Stripe has cancelled already as released", async () => {
+    const c = await leftBehind("failed");
+    stripe.expire((await paymentOf(c.id)).paymentIntentId!);
+    // Stripe refuses to cancel a PaymentIntent that is cancelled already.
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "refused",
+      times: 1,
+    });
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(RELEASED);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "released",
+      releaseReason: "start_ended_no_session",
+    });
+  });
+
+  it("follows Stripe when the hold was captured outside this server instead", async () => {
+    const c = await leftBehind("failed");
+    const p = await paymentOf(c.id);
+    await realStripe.capture(p.paymentIntentId!, 700, "dashboard-capture-0001");
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(NOTHING);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "captured",
+      capturedAmount: 700,
+    });
+    expect(stripe.intent(p.paymentIntentId!)!.status).toBe("succeeded");
+  });
+
+  it("releases once when an admin releases by hand and the sweep runs too", async () => {
+    const c = await leftBehind("failed");
+    const p = await paymentOf(c.id);
+    await releaseForReview(p.id, deps({ actor: "admin" }));
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(NOTHING);
+    expect(new Set(cancels().map((x) => x.key))).toEqual(
+      new Set([`emsp:${c.id}:cancel`]),
+    );
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "released",
+      releaseReason: null,
+      review: null,
+    });
+  });
+
+  it("does not read the driver's account: a payment of any kind of driver is covered", async () => {
+    const c = await leftBehind("failed");
+    accounts.drivers.clear();
+    const noAccounts = new Proxy(accounts, {
+      get() {
+        throw new Error("the sweep must not read accounts");
+      },
+    });
+    expect(await sweepAt(WAIT_MIN + 1, { accounts: noAccounts })).toEqual(
+      RELEASED,
+    );
+    expect((await paymentOf(c.id)).status).toBe("released");
+  });
+});
+
+const canceledEvent = (pi: PaymentIntent | Record<string, unknown>) => ({
+  id: `evt_${crypto.randomUUID().replace(/-/g, "")}`,
+  type: "payment_intent.canceled",
+  data: {
+    object: { ...pi, object: "payment_intent", status: "canceled" },
+  },
+});
+const capturableEvent = (pi: Record<string, unknown>) => ({
+  id: `evt_${crypto.randomUUID().replace(/-/g, "")}`,
+  type: "payment_intent.amount_capturable_updated",
+  data: { object: { ...pi, object: "payment_intent", latest_charge: null } },
+});
+
+describe("the sweep and the webhook", () => {
+  it("release once when the webhook's cancellation lands before the sweep's own write", async () => {
+    const c = await leftBehind("failed");
+    // Stripe cancels, and its webhook is handled before the sweep records it.
+    setStripeForTests({
+      ...realStripe,
+      cancel: async (id: string, key: string) => {
+        const pi = await realStripe.cancel(id, key);
+        await handleEvent(canceledEvent(pi), deps());
+        return pi;
+      },
+    });
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(RELEASED);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "released",
+      releaseAfter: null,
+      releaseReason: "start_ended_no_session",
+      review: "sweep_released",
+    });
+    expect(cancels()).toHaveLength(1);
+    const released = audited("payment.released");
+    expect(released).toHaveLength(1);
+    expect(released[0].details).toMatchObject({
+      source: "webhook",
+      reason: "start_ended_no_session",
+    });
+  });
+
+  it("change nothing more when the webhook comes after the sweep released", async () => {
+    const c = await leftBehind("failed");
+    await sweepAt(WAIT_MIN + 1);
+    const before = await paymentOf(c.id);
+    expect(
+      await handleEvent(
+        canceledEvent(stripe.intent(before.paymentIntentId!)!),
+        deps(),
+      ),
+    ).toBe("handled");
+    expect(await paymentOf(c.id)).toEqual(before);
+    expect(audited("payment.released")).toHaveLength(1);
+    expect(cancels()).toHaveLength(1);
+  });
+
+  it("mark a hold dropped on Stripe's side expired, and the sweep then leaves it", async () => {
+    const c = await leftBehind("failed");
+    const p = await paymentOf(c.id);
+    stripe.expire(p.paymentIntentId!);
+    await handleEvent(
+      canceledEvent(stripe.intent(p.paymentIntentId!)!),
+      deps(),
+    );
+    expect((await paymentOf(c.id)).status).toBe("expired");
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(NOTHING);
+    expect(cancels()).toHaveLength(0);
+  });
+});
+
+describe("a payment still pending after its start ended", () => {
+  /**
+   * The server stops during the Stripe hold call: Stripe placed the hold, and nothing
+   * after the call ran. The command is claimed, the payment pending.
+   */
+  async function stoppedDuringHold(): Promise<Command> {
+    const { command: c } = await commands.claim({
+      type: "START_SESSION",
+      driverRef: DRIVER,
+      requestId: "req-stopped-0001",
+      peerId: one.id,
+      toCountryCode: "ZZ",
+      toPartyId: "MCK",
+      locationId: "LOC1",
+      evseUid: "LOC1-1",
+      connectorId: "1",
+      sessionId: null,
+      authorizationReference: crypto.randomUUID(),
+      deadlineAt: new Date(Date.now() + CLAIM_TTL_MS).toISOString(),
+    });
+    const stopping: StripeApi = {
+      ...realStripe,
+      createHold: async (p, key) => {
+        await realStripe.createHold(p, key);
+        throw new Error("the function was stopped");
+      },
+    };
+    await expect(placeHold(c, deps({ stripe: stopping }))).rejects.toThrow(
+      "the function was stopped",
+    );
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "pending",
+      paymentIntentId: null,
+    });
+    expect(onlyIntent().status).toBe("requires_capture");
+    return c;
+  }
+
+  /** The claim's deadline passes: the command ends failed; nothing was sent. */
+  async function endClaim(c: Command) {
+    expect(
+      await expireCommands(
+        commandDeps({ now: inMinutes(CLAIM_TTL_MS / MINUTE + 1) }),
+      ),
+    ).toBe(1);
+    expect((await commands.get(c.id))!.status).toBe("failed");
+    expect(cpo.state.commands).toHaveLength(0);
+    return CLAIM_TTL_MS / MINUTE + 1;
+  }
+
+  it("is cancelled by the sweep when the webhook came before the command was final", async () => {
+    const c = await stoppedDuringHold();
+    const pi = onlyIntent();
+    // The start is still open: the hold may yet be recorded, so nothing is cancelled.
+    expect(await handleEvent(capturableEvent(pi), deps())).toBe("handled");
+    expect(cancels()).toHaveLength(0);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "pending",
+      paymentIntentId: pi.id,
+    });
+    const ended = await endClaim(c);
+
+    expect(await sweepAt(ended + WAIT_MIN - 1)).toEqual(NOTHING);
+    expect(cancels()).toHaveLength(0);
+    expect((await paymentOf(c.id)).status).toBe("pending");
+
+    expect(await sweepAt(ended + WAIT_MIN + 1)).toEqual(NOTHING);
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    expect(cancels().map((x) => x.key)).toEqual([`emsp:${c.id}:cancel`]);
+    const p = await paymentOf(c.id);
+    expect(p).toMatchObject({
+      status: "failed",
+      releaseReason: "hold_not_recorded",
+      review: "sweep_released",
+      reviewedAt: null,
+      capturedAmount: 0,
+    });
+    expect(audited("payment.left_behind")[0].details).toMatchObject({
+      reason: "hold_not_recorded",
+      source: "sweep",
+      command_status: "failed",
+      payment_intent_known: true,
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+    // Once: the next pass finds nothing pending.
+    await sweepAt(ended + WAIT_MIN + 2);
+    expect(cancels()).toHaveLength(1);
+    expect(audited("payment.left_behind")).toHaveLength(1);
+  });
+
+  it("is cancelled by the webhook at once when it comes after the command is final", async () => {
+    const c = await stoppedDuringHold();
+    const pi = onlyIntent();
+    const ended = await endClaim(c);
+    await handleEvent(capturableEvent(pi), deps());
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    expect(cancels().map((x) => x.key)).toEqual([`emsp:${c.id}:cancel-orphan`]);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "pending",
+      paymentIntentId: pi.id,
+    });
+    // The sweep then ends the payment; the hold is gone already.
+    await sweepAt(ended + WAIT_MIN + 1);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "failed",
+      releaseReason: "hold_not_recorded",
+      review: "sweep_released",
+    });
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+  });
+
+  it("stays pending while Stripe does not answer the cancellation, then ends", async () => {
+    const c = await stoppedDuringHold();
+    const pi = onlyIntent();
+    await handleEvent(capturableEvent(pi), deps());
+    const ended = await endClaim(c);
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    await sweepAt(ended + WAIT_MIN + 1);
+    expect((await paymentOf(c.id)).status).toBe("pending");
+    expect(stripe.intent(pi.id)!.status).toBe("requires_capture");
+    await sweepAt(ended + WAIT_MIN + 2);
+    expect((await paymentOf(c.id)).status).toBe("failed");
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    expect(new Set(cancels().map((x) => x.key))).toEqual(
+      new Set([`emsp:${c.id}:cancel`]),
+    );
+  });
+
+  it("is flagged for a person when no webhook ever named its hold, and a late one cancels it", async () => {
+    const c = await stoppedDuringHold();
+    const pi = onlyIntent();
+    const ended = await endClaim(c);
+    await sweepAt(ended + WAIT_MIN + 1);
+    // Nothing to cancel is known here: no request to Stripe.
+    expect(cancels()).toHaveLength(0);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "failed",
+      paymentIntentId: null,
+      releaseReason: "hold_not_recorded",
+      review: "hold_unknown",
+      reviewedAt: null,
+    });
+    await handleEvent(capturableEvent(pi), deps());
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    const p = await paymentOf(c.id);
+    expect(p.paymentIntentId).toBe(pi.id);
+    expect(p.reviewedAt).not.toBeNull();
+  });
+
+  it("covers the write that records the hold failing: nothing is sent, the hold is cancelled", async () => {
+    failing = (method, args) =>
+      method === "transition" &&
+      (args[2] as { status?: string }).status === "held";
+    const { command } = await tapStart();
+    failing = null;
+    expect(command.status).toBe("hold_failed");
+    expect(cpo.state.commands).toHaveLength(0);
+    const pi = onlyIntent();
+    expect(pi.status).toBe("requires_capture");
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "pending",
+      paymentIntentId: null,
+    });
+    // The command is final already: Stripe's webhook cancels the hold at once.
+    await handleEvent(capturableEvent(pi), deps());
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    await sweepAt(WAIT_MIN + 1);
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "failed",
+      releaseReason: "hold_not_recorded",
+      review: "sweep_released",
+    });
+  });
+
+  it("leaves a pending payment whose start is still open", async () => {
+    const c = await stoppedDuringHold();
+    await sweepAt(WAIT_MIN + 5);
+    expect((await paymentOf(c.id)).status).toBe("pending");
+    expect(cancels()).toHaveLength(0);
+  });
+});
+
+describe("the read-only report of holds left behind", () => {
+  it("lists them with payment, command, age and PaymentIntent, and changes nothing", async () => {
+    const c = await leftBehind("timed_out");
+    const p = await paymentOf(c.id);
+    const snapshot = () =>
+      JSON.stringify([
+        [...payments.payments.values()],
+        [...commands.commands.values()],
+        peers.auditLog.length,
+        stripe.state.calls.length,
+      ]);
+    const before = snapshot();
+
+    const early = await listLeftBehind(deps({ now: inMinutes(10) }));
+    expect(early).toHaveLength(1);
+    expect(early[0]).toMatchObject({
+      paymentId: p.id,
+      commandId: c.id,
+      status: "held",
+      commandStatus: "timed_out",
+      finishedAt: c.finishedAt,
+      paymentIntentId: p.paymentIntentId,
+      currency: "EUR",
+      authorizedAmount: 2500,
+      holdAmount: 2500,
+      sweep: "waiting",
+    });
+    expect(early[0].ageSeconds).toBeGreaterThanOrEqual(599);
+    expect(early[0].ageSeconds).toBeLessThan(700);
+    expect(
+      (await listLeftBehind(deps({ now: inMinutes(WAIT_MIN + 1) })))[0].sweep,
+    ).toBe("due");
+    expect(snapshot()).toBe(before);
+  });
+
+  it("leaves out payments with a session, a CDR, a queued release or an open start", async () => {
+    // A hold kept for 30 minutes in the normal way (queued, no reason).
+    const { command: waiting } = await tapStart();
+    await cpo.sendCommandResult("TIMEOUT");
+    expect((await paymentOf(waiting.id)).releaseAfter).not.toBeNull();
+    expect(await listLeftBehind(deps({ now: inMinutes(5) }))).toEqual([]);
+
+    const withSession = await leftBehind("succeeded");
+    await commands.linkSession(
+      withSession.id,
+      "SESSION-R",
+      new Date().toISOString(),
+    );
+    expect(await listLeftBehind(deps({ now: inMinutes(5) }))).toEqual([]);
+
+    const withCdr = await leftBehind("failed");
+    expect(await listLeftBehind(deps({ now: inMinutes(5) }))).toHaveLength(1);
+    await storeCdr(withCdr);
+    expect(await listLeftBehind(deps({ now: inMinutes(5) }))).toEqual([]);
+  });
+});

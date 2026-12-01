@@ -1,5 +1,6 @@
 "use server";
 
+import { listLeftBehind, type LeftBehindRow } from "@/lib/payments/left-behind";
 import { paymentDeps } from "@/lib/payments/registry";
 import {
   captureForReview,
@@ -35,6 +36,7 @@ export type PaymentSummary = Pick<
   | "reviewedAt"
   | "stopReason"
   | "error"
+  | "releaseReason"
   | "createdAt"
 > & {
   refunds?: Pick<
@@ -82,6 +84,8 @@ export type PaymentActionState = {
   nextStep?: string;
   payments?: PaymentSummary[];
   audit?: AuditLine[];
+  /** The read-only report of holds a start left behind. */
+  leftBehind?: LeftBehindRow[];
 };
 
 const summary = (p: Payment, refunds?: Refund[]): PaymentSummary => ({
@@ -101,6 +105,7 @@ const summary = (p: Payment, refunds?: Refund[]): PaymentSummary => ({
   reviewedAt: p.reviewedAt,
   stopReason: p.stopReason,
   error: p.error,
+  releaseReason: p.releaseReason,
   createdAt: p.createdAt,
   refunds: refunds?.map((r) => ({
     id: r.id,
@@ -144,6 +149,26 @@ export async function reviewListAction(
         ? `${payments.length} payment(s) to review.`
         : "Nothing to review.",
       payments,
+    };
+  });
+}
+
+/**
+ * The holds a start left behind (lib/payments/left-behind.ts): a report. It reads and
+ * changes nothing; the payment sweep releases them, or an admin does by hand.
+ */
+export async function leftBehindAction(
+  _prev: PaymentActionState,
+  form: FormData,
+): Promise<PaymentActionState> {
+  return asAdmin(form, async () => {
+    const leftBehind = await listLeftBehind(paymentDeps("admin"));
+    return {
+      ok: true,
+      message: leftBehind.length
+        ? `${leftBehind.length} payment(s) left behind by a start that ended.`
+        : "No payment is left behind by a start that ended.",
+      leftBehind,
     };
   });
 }

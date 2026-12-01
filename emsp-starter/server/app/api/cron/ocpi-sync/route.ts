@@ -46,9 +46,11 @@ function authorised(header: string | null): boolean {
  *    CDRs (changes since the last pull). Each call pulls at most 20 pages per peer and
  *    module; a larger pull resumes on the next call.
  * 4. Payments: settles held payments whose start has a CDR, releases holds queued for
- *    release (an uncertain start with no session), and marks expired holds (at most
- *    100 per call). Session events do this as CDRs arrive; this catches what they
- *    missed.
+ *    release (an uncertain start with no session), releases the hold of a start that
+ *    ended 30 minutes ago with no session, no CDR and no release queued, ends payments
+ *    still pending that long after their start ended, and marks expired holds (at most
+ *    100 of each per call). Session events do this as CDRs arrive; this catches what
+ *    they missed.
  *
  * A failure of one job does not stop the others.
  *

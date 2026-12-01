@@ -228,6 +228,95 @@ describe("payments in Supabase", () => {
     expect(await payments.claimReceipt(p.id, NOW)).toBe(false);
   });
 
+  it("queues a release only while the payment has no CDR and no release queued", async () => {
+    const p = await newPayment();
+    // Pending payments made before a moment, oldest first; none once it is held.
+    expect(
+      (await payments.listPending("2100-01-01T00:00:00.000Z", 10)).map(
+        (x) => x.id,
+      ),
+    ).toEqual([p.id]);
+    expect(await payments.listPending("2000-01-01T00:00:00.000Z", 10)).toEqual(
+      [],
+    );
+    expect(p.releaseReason).toBeNull();
+    await payments.transition(
+      p.id,
+      ["pending"],
+      { status: "held", authorizedAmount: 2500 },
+      NOW,
+    );
+    expect(await payments.listPending("2100-01-01T00:00:00.000Z", 10)).toEqual(
+      [],
+    );
+    const queue = () =>
+      payments.transition(
+        p.id,
+        ["held"],
+        { releaseAfter: NOW, releaseReason: "start_ended_no_session" },
+        NOW,
+        { ifUnsettled: true },
+      );
+    expect(await queue()).toMatchObject({
+      releaseAfter: NOW,
+      releaseReason: "start_ended_no_session",
+    });
+    // Queued already: a second pass does not queue it again.
+    expect(await queue()).toBeNull();
+    // Released with the review reason of a hold the sweep took.
+    expect(
+      await payments.transition(
+        p.id,
+        ["held"],
+        { status: "released", releaseAfter: null, review: "sweep_released" },
+        NOW,
+      ),
+    ).toMatchObject({
+      status: "released",
+      review: "sweep_released",
+      releaseReason: "start_ended_no_session",
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+
+    // The same request also asks for no CDR: one compare-and-set in the database.
+    // (CDR rows cannot be removed again here, so the filter itself is checked.)
+    const asked: string[] = [];
+    const recording = new SupabasePaymentStore(
+      "https://db.example.test",
+      "test-service-role-key",
+      async (url, init) => {
+        asked.push(`${init?.method} ${String(url)}`);
+        return new Response("[]", {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    );
+    expect(
+      await recording.transition(
+        p.id,
+        ["held"],
+        { releaseAfter: NOW, releaseReason: "start_ended_no_session" },
+        NOW,
+        { ifUnsettled: true },
+      ),
+    ).toBeNull();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatch(/^PATCH /);
+    expect(asked[0]).toContain("status=in.(");
+    expect(asked[0]).toContain("cdr_id=is.null");
+    expect(asked[0]).toContain("release_after=is.null");
+    // Only the two known reasons are stored.
+    await expect(
+      payments.transition(
+        p.id,
+        ["released"],
+        { releaseReason: "anything" as never },
+        NOW,
+      ),
+    ).rejects.toThrow();
+  });
+
   it("never captures more than was authorised", async () => {
     const p = await newPayment();
     await payments.transition(

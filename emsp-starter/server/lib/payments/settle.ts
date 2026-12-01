@@ -497,7 +497,7 @@ export async function settleCdr(
 }
 
 /** True when a start ended, with no session linked, at least `waitMs` before `now`. */
-function endedWithoutSession(
+export function endedWithoutSession(
   c: Command | null,
   now: Date,
   waitMs = ENDED_START_WAIT_MS,

@@ -11,7 +11,11 @@ import {
   listPeersAction,
   syncPeerAction,
 } from "@/app/admin/peers/actions";
-import { paymentAuditAction, refundAction } from "@/app/admin/payments/actions";
+import {
+  leftBehindAction,
+  paymentAuditAction,
+  refundAction,
+} from "@/app/admin/payments/actions";
 import { requestIdSpent } from "@/app/admin/payments/request-id";
 import { reconcileAction } from "@/app/admin/reconciliation/actions";
 import { listSessionsAction } from "@/app/admin/sessions/actions";
@@ -942,6 +946,81 @@ describe("refunds: partial or full, with a reason and an audit log", () => {
     ]);
     expect(audit.audit![0].details).toContain("reason: Goodwill");
     expect(audit.audit![1].details).toContain("amount: 500");
+  });
+
+  it("lists the holds a start left behind, for a signed-in admin only, and changes nothing", async () => {
+    const payments = new MemoryPaymentStore();
+    const commands = new MemoryCommandStore();
+    setPaymentStoreForTests(payments);
+    setCommandStoreForTests(commands);
+    const { command } = await commands.claim({
+      type: "START_SESSION",
+      driverRef: "driver-1",
+      requestId: "req-left-behind-1",
+      peerId: "peer-1",
+      toCountryCode: "ZZ",
+      toPartyId: "MCK",
+      locationId: "LOC1",
+      evseUid: null,
+      connectorId: null,
+      sessionId: null,
+      authorizationReference: "ref-1",
+      deadlineAt: "2026-10-01T07:02:00.000Z",
+    });
+    await commands.transition(
+      command.id,
+      ["claimed"],
+      { status: "failed", finishedAt: "2026-10-01T07:02:00.000Z" },
+      "2026-10-01T07:02:00.000Z",
+    );
+    const p = (await payments.insert(
+      {
+        commandId: command.id,
+        driverRef: "driver-1",
+        currency: "EUR",
+        holdAmount: 2500,
+        paymentMethodId: null,
+      },
+      "2026-10-01T07:00:00.000Z",
+    ))!;
+    await payments.transition(
+      p.id,
+      ["pending"],
+      { status: "held", authorizedAmount: 2500, paymentIntentId: "pi_test_9" },
+      "2026-10-01T07:00:01.000Z",
+    );
+    const before = JSON.stringify([
+      [...payments.payments.values()],
+      [...commands.commands.values()],
+      peers.auditLog,
+    ]);
+    const r = await leftBehindAction({}, form({}));
+    expect(r).toMatchObject({
+      ok: true,
+      message: "1 payment(s) left behind by a start that ended.",
+    });
+    expect(r.leftBehind).toMatchObject([
+      {
+        paymentId: p.id,
+        commandId: command.id,
+        status: "held",
+        commandStatus: "failed",
+        paymentIntentId: "pi_test_9",
+        sweep: "due",
+      },
+    ]);
+    expect(
+      JSON.stringify([
+        [...payments.payments.values()],
+        [...commands.commands.values()],
+        peers.auditLog,
+      ]),
+    ).toBe(before);
+
+    resetRequest();
+    const signedOut = await leftBehindAction({}, form({}));
+    expect(signedOut.ok).toBe(false);
+    expect(signedOut.leftBehind).toBeUndefined();
   });
 
   it("retries a full refund Stripe never answered with its own amount and key", async () => {
