@@ -1563,6 +1563,93 @@ describe("the Stripe webhook", () => {
     expect(orphanAudits()).toHaveLength(0);
   });
 
+  it("flags an orphan refund_outside, with the amount, when Stripe shows it captured", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    // Captured outside this server (the Dashboard, say) since the event was sent.
+    await stripeClient(KEY, { retryDelayMs: 0 }).capture(
+      pi.id,
+      700,
+      "dashboard-capture-0001",
+    );
+    const res = await post(payload, sign(payload));
+    // Final: no delivery could cancel it, so the event is handled, not failed.
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    expect(stripe.intent(pi.id)!.status).toBe("succeeded");
+    const p = await paymentOf(command.id);
+    // Money was taken: for a person. Nothing is recorded as captured by this server.
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "refund_outside",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+      capturedAmount: 0,
+    });
+    expect(p.error).toContain(`700 ${p.currency}`);
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(true);
+    expect(orphanAudits()).toHaveLength(0);
+    const reviews = peers.auditLog.filter((a) => a.action === "payment.review");
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0].details).toMatchObject({
+      reason: "refund_outside",
+      amount: 700,
+      review: "refund_outside",
+    });
+    // Delivered again: a duplicate, and nothing more is asked of Stripe or written.
+    const cancelCalls = stripe.callsTo(/\/cancel$/).length;
+    const again = await post(payload, sign(payload));
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({
+      received: true,
+      outcome: "duplicate",
+    });
+    expect(stripe.callsTo(/\/cancel$/)).toHaveLength(cancelCalls);
+    expect(await paymentOf(command.id)).toEqual(p);
+    expect(
+      peers.auditLog.filter((a) => a.action === "payment.review"),
+    ).toHaveLength(1);
+  });
+
+  it("fails a late hold event for a released payment while Stripe does not answer, then handles it", async () => {
+    process.env.STRIPE_WEBHOOK_SECRET = WHSEC;
+    const { command, payment } = await charging();
+    await cdr("SESSION-1", { excl_vat: 0, incl_vat: 0 });
+    const released = await paymentOf(command.id);
+    expect(released.status).toBe("released");
+    const cancelCalls = stripe.callsTo(/\/cancel$/).length;
+    // An event from before the release, delivered late: it still reports the hold.
+    const payload = event("payment_intent.amount_capturable_updated", {
+      ...stripe.intent(payment.paymentIntentId!)!,
+      status: "requires_capture",
+      latest_charge: null,
+    });
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    const res = await post(payload, sign(payload));
+    expect(res.status).toBe(500);
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(false);
+    expect(await paymentOf(command.id)).toEqual(released);
+    expect(orphanAudits()).toHaveLength(0);
+    // Redelivered, and Stripe answers: cancelled already.
+    const again = await post(payload, sign(payload));
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ received: true, outcome: "handled" });
+    expect(
+      new Set(
+        stripe
+          .callsTo(/\/cancel$/)
+          .slice(cancelCalls)
+          .map((c) => c.key),
+      ),
+    ).toEqual(new Set([`emsp:${command.id}:cancel-orphan`]));
+    expect(await paymentOf(command.id)).toEqual(released);
+    expect(orphanAudits()).toHaveLength(1);
+  });
+
   it("follows holds dropped on Stripe's side, disputes, outside refunds and new cards", async () => {
     const { payment } = await charging();
     stripe.expire(payment.paymentIntentId!);

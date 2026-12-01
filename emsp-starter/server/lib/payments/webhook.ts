@@ -25,7 +25,9 @@ import type { Charge, PaymentIntent, Refund as StripeRefund } from "./stripe";
  * A hold reported for a payment that has none (an orphan) is cancelled. The event
  * counts as handled, and a payment flagged `hold_unknown` or `sweep_hold_unknown` as
  * reviewed, only when Stripe confirms the cancellation. Otherwise the event fails,
- * Stripe delivers it again, and the payment stays under review.
+ * Stripe delivers it again, and the payment stays under review. One case is final and
+ * does not fail: Stripe shows the PaymentIntent captured (outside this server). The
+ * payment is then flagged `refund_outside` with the amount taken, for a person.
  */
 export const SIGNATURE_TOLERANCE_S = 300;
 
@@ -122,6 +124,38 @@ async function onIntent(pi: PaymentIntent, deps: PaymentDeps) {
       deps,
       "cancel-orphan",
     );
+    if (on !== "canceled" && on !== "unknown" && on.status === "succeeded") {
+      // Captured outside this server (the Dashboard, say): money was taken, and no
+      // delivery of this event will ever cancel it. For a person: flagged, with the
+      // amount, in one write, and the event counts as handled. The payment keeps its
+      // status. Written already by an earlier delivery: nothing more to do.
+      if (p.review === "refund_outside" && p.paymentIntentId === pi.id) return;
+      const done = await deps.payments.transition(
+        p.id,
+        [p.status],
+        {
+          paymentIntentId: pi.id,
+          review: "refund_outside",
+          reviewedAt: null,
+          error:
+            `Stripe holds this payment as captured: ${on.amount_received} ${on.currency.toUpperCase()} in minor units, taken outside this server`.slice(
+              0,
+              300,
+            ),
+        },
+        now,
+      );
+      if (!done)
+        // The payment moved meanwhile: deliver again, and decide from what it is then.
+        throw new SafeLogError(
+          `The hold of payment ${p.id} was captured outside, and the payment changed before that was recorded`,
+        );
+      await audit(deps, "payment.review", done, {
+        reason: "refund_outside",
+        amount: on.amount_received,
+      });
+      return;
+    }
     // Confirmed: cancelled now, or found cancelled already.
     const cancelled = on === "canceled";
     const flagged =

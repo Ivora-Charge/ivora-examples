@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHmac } from "node:crypto";
 import { setAccountStoreForTests } from "@/lib/accounts/registry";
 import { MemoryAccountStore } from "@/lib/accounts/store";
 import {
@@ -52,6 +53,7 @@ import {
   type StripeApi,
 } from "@/lib/payments/stripe";
 import { handleEvent } from "@/lib/payments/webhook";
+import { POST as webhookPOST } from "@/app/api/webhooks/stripe/route";
 import { setSessionStoreForTests } from "@/lib/sessions/registry";
 import {
   MemorySessionStore,
@@ -79,6 +81,7 @@ import {
  */
 const DRIVER = "driver-1";
 const KEY = "sk_test_mock0123456789";
+const WHSEC = "whsec_mocksecret0123456789";
 const client: ClientOptions = { retries: 0, timeoutMs: 500 };
 const MINUTE = 60_000;
 const WAIT_MIN = ENDED_START_WAIT_MS / MINUTE;
@@ -1034,6 +1037,46 @@ describe("a payment still pending after its start ended", () => {
       review: "sweep_released",
     });
     expect(stripe.intent(pi.id)!.status).toBe("canceled");
+  });
+
+  it("fails the webhook for a pending orphan while Stripe does not answer, keeping its PaymentIntent", async () => {
+    process.env.STRIPE_WEBHOOK_SECRET = WHSEC;
+    const c = await stoppedDuringHold();
+    const pi = onlyIntent();
+    await endClaim(c);
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    const reported = capturableEvent(pi);
+    const payload = JSON.stringify(reported);
+    const t = Math.floor(Date.now() / 1000);
+    const res = await webhookPOST(
+      new Request("https://emsp.example.test/api/webhooks/stripe", {
+        method: "POST",
+        body: payload,
+        headers: {
+          "Stripe-Signature": `t=${t},v1=${createHmac("sha256", WHSEC)
+            .update(`${t}.${payload}`)
+            .digest("hex")}`,
+        },
+      }),
+    );
+    // Not handled: Stripe delivers the event again.
+    expect(res.status).toBe(500);
+    expect(await payments.hasEvent(reported.id)).toBe(false);
+    expect(stripe.intent(pi.id)!.status).toBe("requires_capture");
+    expect(cancels().every((x) => x.key === `emsp:${c.id}:cancel-orphan`)).toBe(
+      true,
+    );
+    // Still pending, now with the PaymentIntent, so the sweep can cancel the hold.
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "pending",
+      paymentIntentId: pi.id,
+      review: null,
+    });
+    expect(audited("payment.orphan_cancelled")).toHaveLength(0);
   });
 
   it("stays pending while Stripe does not answer the cancellation, then ends", async () => {
