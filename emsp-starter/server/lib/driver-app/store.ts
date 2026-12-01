@@ -90,6 +90,8 @@ export interface DriverAppStore {
   /** Newest first. Without the photo, which `getReport` gives. */
   listReports(q: {
     status?: "open" | "resolved";
+    /** Only this driver's reports. */
+    driverRef?: string;
     limit: number;
   }): Promise<ProblemReport[]>;
   /** How many reports this driver sent since `since`, for the rate limit. */
@@ -181,9 +183,14 @@ export class MemoryDriverAppStore implements DriverAppStore {
     return r ? { ...r } : null;
   }
 
-  async listReports(q: { status?: "open" | "resolved"; limit: number }) {
+  async listReports(q: {
+    status?: "open" | "resolved";
+    driverRef?: string;
+    limit: number;
+  }) {
     return [...this.reports.values()]
       .filter((r) => !q.status || r.status === q.status)
+      .filter((r) => q.driverRef === undefined || r.driverRef === q.driverRef)
       .sort(newestFirst)
       .slice(0, q.limit)
       .map((r) => ({ ...r, photoBase64: null }));

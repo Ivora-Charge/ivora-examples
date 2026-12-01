@@ -201,8 +201,14 @@ export class SupabaseDriverAppStore implements DriverAppStore {
     return rows[0] ? toReport(rows[0]) : null;
   }
 
-  async listReports(q: { status?: "open" | "resolved"; limit: number }) {
-    const filter = q.status ? `status=${eq(q.status)}&` : "";
+  async listReports(q: {
+    status?: "open" | "resolved";
+    driverRef?: string;
+    limit: number;
+  }) {
+    const filter =
+      (q.status ? `status=${eq(q.status)}&` : "") +
+      (q.driverRef !== undefined ? `driver_ref=${eq(q.driverRef)}&` : "");
     const rows = await this.rest<ReportRow[]>(
       "GET",
       `${REPORTS}?${filter}select=${REPORT_LIST_COLUMNS}&order=created_at.desc&limit=${q.limit}`,

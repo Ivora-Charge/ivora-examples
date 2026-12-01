@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useId, useState } from "react";
+import { driverHref } from "../drivers/reference";
 import { Result, State, Tile, utc } from "../ui/kit";
 import { ActionForm } from "../ui/parts";
 import { fields, useAction, useList } from "../ui/use-action";
@@ -13,7 +14,7 @@ import {
   type ProblemsState,
 } from "./actions";
 
-const CATEGORY_TEXT: Record<ProblemRow["category"], string> = {
+export const CATEGORY_TEXT: Record<ProblemRow["category"], string> = {
   not_starting: "Won't start",
   stopped_early: "Stopped early",
   damaged: "Damaged",
@@ -270,9 +271,19 @@ export function FindReport({
   );
 }
 
-export function ProblemAdmin({ demo }: { demo: boolean }) {
+export function ProblemAdmin({
+  demo,
+  driverRef = "",
+}: {
+  demo: boolean;
+  /** Only this driver's reports (from the driver's page); empty for everyone's. */
+  driverRef?: string;
+}) {
   const [status, setStatus] = useState<Filter>("open");
-  const list = useList(listProblemsAction, { status });
+  const list = useList(listProblemsAction, {
+    status,
+    ...(driverRef && { driver: driverRef }),
+  });
   const resolve = useAction(resolveProblemAction);
   const reports = list.state.reports ?? [];
   return (
@@ -290,6 +301,16 @@ export function ProblemAdmin({ demo }: { demo: boolean }) {
           </button>
         ))}
       </div>
+
+      {driverRef && (
+        <p>
+          Reports of driver{" "}
+          <Link className="mono" href={driverHref(driverRef)}>
+            {driverRef}
+          </Link>{" "}
+          only. <Link href="/admin/problems">Show all drivers</Link>
+        </p>
+      )}
 
       <Result state={resolve.state} />
 
