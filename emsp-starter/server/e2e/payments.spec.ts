@@ -48,6 +48,14 @@ test("demo: the review list opens by itself, and a payment is found by its ID", 
   await expect(alert).toContainText("not_found");
   await expect(alert).toContainText("Next step");
 
+  // The report of holds left behind is read only when asked for, and changes nothing.
+  const left = page.getByRole("region", { name: "Holds left behind" });
+  await expect(left.getByRole("status")).toHaveCount(0);
+  await left.getByRole("button", { name: "List holds left behind" }).click();
+  await expect(left.getByRole("status")).toContainText(
+    "No payment is left behind by a start that ended.",
+  );
+
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
     await expectAccessible(page, `payments, signed in, ${colorScheme}`);

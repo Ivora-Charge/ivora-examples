@@ -9,6 +9,7 @@ import { fields, useAction, useList } from "../ui/use-action";
 import {
   decideAction,
   driverPaymentsAction,
+  leftBehindAction,
   lookupPaymentAction,
   paymentAuditAction,
   refundAction,
@@ -16,7 +17,7 @@ import {
   type AuditLine,
   type PaymentSummary,
 } from "./actions";
-import { PaymentFacts, REVIEW_TEXT } from "./payment-facts";
+import { PaymentFacts, RELEASE_TEXT, REVIEW_TEXT } from "./payment-facts";
 import {
   refundRequestId,
   requestIdSpent,
@@ -308,6 +309,15 @@ function ReviewList() {
                   <tr key={p.id}>
                     <th scope="row" className="c-main">
                       {reviewShort(p)}
+                      {p.releaseReason && (
+                        <span className="sub">
+                          {
+                            (
+                              RELEASE_TEXT[p.releaseReason] ?? p.releaseReason
+                            ).split(":")[0]
+                          }
+                        </span>
+                      )}
                       <span className="sub mono">{p.id}</span>
                     </th>
                     <td className="c-kv" data-l="Driver">
@@ -349,6 +359,116 @@ function ReviewList() {
           </div>
           {opened && <PaymentPanel key={opened.id} payment={opened} />}
         </>
+      )}
+    </section>
+  );
+}
+
+const SWEEP_TEXT = {
+  waiting: "The sweep releases it 30 minutes after the start ended",
+  due: "The next sweep releases it",
+  queued: "Release queued; Stripe has not confirmed it yet",
+} as const;
+
+/** Whole minutes, hours or days: how long ago a start ended. */
+const ago = (seconds: number) =>
+  seconds < 3600
+    ? `${Math.floor(seconds / 60)} min`
+    : seconds < 172_800
+      ? `${Math.floor(seconds / 3600)} h`
+      : `${Math.floor(seconds / 86_400)} d`;
+
+/**
+ * A report, read only when asked for: payments whose start ended with no session and
+ * no CDR, and whose hold was never released (or never recorded). Nothing is changed by
+ * listing them.
+ */
+function LeftBehind() {
+  const list = useAction(leftBehindAction);
+  const rows = list.state.ok ? (list.state.leftBehind ?? []) : [];
+  return (
+    <section className="stack" aria-labelledby="left-h">
+      <h2 id="left-h">Holds left behind</h2>
+      <div className="card form stack">
+        <p className="small muted">
+          A start that ends without charging releases its hold. If that write is
+          lost, the payment sweep releases the hold 30 minutes after the start
+          ended and lists the payment under To review. This report shows such
+          payments now, with their PaymentIntent, so one can be released by
+          hand: find a held payment by its ID and release its hold; cancel the
+          PaymentIntent of a pending one in the Stripe Dashboard. The report
+          changes nothing. It reads the 100 oldest held and the 100 oldest
+          pending payments, and leaves out a hold past its expiry: the card
+          network has dropped that hold already.
+        </p>
+        <div aria-busy={list.pending}>
+          <button
+            className="btn ghost sm"
+            type="button"
+            onClick={() => void list.run(fields({}))}
+          >
+            <Icon name="refresh" />
+            List holds left behind
+          </button>
+        </div>
+      </div>
+      {list.state.ok === false && <Result state={list.state} />}
+      {list.state.ok && (
+        <p className="muted small" role="status">
+          {list.state.message}
+          {rows.length > 0 && " Oldest first."}
+        </p>
+      )}
+      {rows.length > 0 && (
+        <div className="card tablecard">
+          <table className="data">
+            <caption className="sr">
+              Payments left behind by a start that ended, oldest first
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">Payment and charge</th>
+                <th scope="col">State</th>
+                <th scope="col">Start ended</th>
+                <th scope="col">PaymentIntent</th>
+                <th scope="col" className="num">
+                  Hold
+                </th>
+                <th scope="col">Sweep</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.paymentId}>
+                  <th scope="row" className="c-main">
+                    <span className="mono">{r.paymentId}</span>
+                    <span className="sub mono">charge {r.commandId}</span>
+                  </th>
+                  <td className="c-kv" data-l="State">
+                    {r.status}, start {r.commandStatus}
+                  </td>
+                  <td className="c-kv" data-l="Start ended">
+                    {utc(r.finishedAt)} ({ago(r.ageSeconds)} ago)
+                  </td>
+                  <td className="c-kv" data-l="PaymentIntent">
+                    {r.paymentIntentId ? (
+                      <span className="mono">{r.paymentIntentId}</span>
+                    ) : (
+                      "not known"
+                    )}
+                  </td>
+                  <td className="c-big num">
+                    {formatMinorAmount(
+                      r.authorizedAmount || r.holdAmount,
+                      r.currency,
+                    )}
+                  </td>
+                  <td className="c-wide small">{SWEEP_TEXT[r.sweep]}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   );
@@ -550,6 +670,7 @@ export function PaymentAdmin({
       <ReviewList />
       <FindPayment find={find} />
       {!driver && <DriverPayments />}
+      <LeftBehind />
     </div>
   );
 }
