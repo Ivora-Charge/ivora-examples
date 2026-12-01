@@ -297,6 +297,8 @@ The token's own status comes first, then the driver's standing. Unknown tokens, 
 
 A command past its deadline ends when the app reads it (`getCommand`), when the driver taps again, or on the cron route, which also ends claims whose server stopped before sending. A start that times out, without any CommandResult or with the CPO's CommandResult `TIMEOUT`, releases its hold marked `uncertain`, because a session may still appear for its `authorization_reference`; a CommandResult that arrives after our own timeout is kept as `late_result`, and the Sessions module shows whether a session runs. Every step goes to the audit log, which names the command, never the driver or the token. Demo mode sends nothing: a start for the demo CPO is accepted at once, labelled "Demo mode: nothing was sent to a charger."
 
+The command view also carries `delivery`, whether the request left this server: `not_sent` (a claim that ended before the send, or a peer address we refused), `waiting`, `answered` or `uncertain`. The app says "The start was not sent to the charger. Nothing was charged; try again." for a `failed` start that was `not_sent`, and its usual words otherwise, also when an older server sends no `delivery`.
+
 The app reaches these through the driver API (`POST /api/v1/charges`, `GET /api/v1/charges/{id}`, `POST /api/v1/charges/{id}/stop`; see [Driver API](#driver-api)), which takes the signed-in driver's ID, never one the app sends.
 
 ## Sessions and CDRs

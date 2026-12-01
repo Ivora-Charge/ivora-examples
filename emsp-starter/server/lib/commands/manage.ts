@@ -31,6 +31,7 @@ import { logText } from "@/lib/server/log-error";
 import { toOcpiToken, tokenValid } from "@/lib/tokens/push";
 import type { TokenStore } from "@/lib/tokens/store";
 import { emitCommandEvent } from "./events";
+import { commandOutcome, type Delivery } from "./outcome";
 import {
   holdError,
   parseHoldError,
@@ -131,6 +132,11 @@ export type CommandView = {
    * the code existed.
    */
   holdCode: HoldCode | null;
+  /**
+   * Whether the request left this server: `not_sent` when nothing went out (a claim
+   * that expired before the send, or a refused address), so the app can say so.
+   */
+  delivery: Delivery;
   /** The CPO's own message, when it gave one. */
   peerMessage: string | null;
   /** For a start the charger refuses from the app: other ways to start there. */
@@ -332,6 +338,7 @@ export async function viewCommand(
     result: c.result ?? c.responseResult,
     message: message(c),
     holdCode: c.status === "hold_failed" ? parseHoldError(c.error).code : null,
+    delivery: commandOutcome(c, "").delivery,
     peerMessage: c.peerMessage || null,
     alternatives: await alternatives(c, deps),
     sessionId: c.sessionId,
@@ -404,6 +411,7 @@ async function finish(
       requestId: done.requestId,
       createdAt: done.createdAt,
       finishedAt: done.finishedAt,
+      delivery: commandOutcome(done, "").delivery,
     },
   });
   return done;

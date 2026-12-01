@@ -1,5 +1,6 @@
 import "server-only";
 import { logText } from "@/lib/server/log-error";
+import type { Delivery } from "./outcome";
 import type { Command } from "./store";
 
 /**
@@ -25,7 +26,10 @@ export type CommandEvent = {
     | "requestId"
     | "createdAt"
     | "finishedAt"
-  >;
+  > & {
+    /** Whether the request left this server (the command outcome's `delivery`). */
+    delivery: Delivery;
+  };
 };
 
 export type CommandEventListener = (

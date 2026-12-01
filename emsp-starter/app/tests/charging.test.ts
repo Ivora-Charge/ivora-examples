@@ -428,6 +428,36 @@ describe("words and formats for charging", () => {
     expect(startProblem(command({}))).toBeNull();
   });
 
+  it("says a start that never went out was not sent, and keeps the usual words otherwise", () => {
+    const failed = (over: Partial<CommandView>) =>
+      startProblem(command({ status: "failed", result: null, ...over }));
+    expect(failed({ delivery: "not_sent" })).toBe("notSent");
+    // An older server sends no delivery: today's words.
+    expect(failed({})).toBe("failed");
+    expect(failed({ delivery: "answered", result: "REJECTED" })).toBe("failed");
+    expect(failed({ delivery: "uncertain" })).toBe("failed");
+    // A CPO's result keeps its own words.
+    expect(failed({ delivery: "answered", result: "EVSE_OCCUPIED" })).toBe(
+      "occupied",
+    );
+    expect(
+      startProblem(command({ status: "timed_out", delivery: "not_sent" })),
+    ).toBe("timedOut");
+    expect(
+      startProblem(
+        command({ status: "hold_failed", result: null, delivery: "not_sent" }),
+      ),
+    ).toBe("card");
+
+    const en = createI18n("en-IE");
+    expect(en.t("start.problem.notSent")).toBe(
+      "The start was not sent to the charger. Nothing was charged; try again.",
+    );
+    expect(en.t("start.problem.failed")).toBe(
+      "The charger couldn't start. Nothing was charged; try again.",
+    );
+  });
+
   it("words each refused hold by its code, and only a real refusal blames the card", () => {
     const held = (holdCode?: CommandView["holdCode"]) =>
       startProblem(command({ status: "hold_failed", result: null, holdCode }));

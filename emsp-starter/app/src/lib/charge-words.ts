@@ -19,6 +19,7 @@ const PROBLEM: Record<StartProblem, () => string> = {
   occupied: () => t("start.problem.occupied"),
   inoperative: () => t("start.problem.inoperative"),
   timedOut: () => t("start.problem.timedOut"),
+  notSent: () => t("start.problem.notSent"),
   failed: () => t("start.problem.failed"),
 };
 

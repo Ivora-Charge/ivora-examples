@@ -104,8 +104,15 @@ export async function onCommand(
 ) {
   const c = event.command;
   // Not pushed: a start that succeeded, or whose hold was refused (the app shows it).
-  const kind = (c.type === "START_SESSION" ? START_KIND : STOP_KIND)[c.status];
+  let kind = (c.type === "START_SESSION" ? START_KIND : STOP_KIND)[c.status];
   if (!kind) return;
+  // A start that failed before any request went out (its claim expired unsent).
+  if (
+    c.type === "START_SESSION" &&
+    c.status === "failed" &&
+    c.delivery === "not_sent"
+  )
+    kind = "start_not_sent";
   // A stop the payments module sent after a declined raise is told by that push.
   if (c.type === "STOP_SESSION" && c.requestId.startsWith("hold-declined:"))
     return;

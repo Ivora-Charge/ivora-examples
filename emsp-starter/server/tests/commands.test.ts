@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onCommandEvent } from "@/lib/commands/events";
 import {
   applyCommandResult,
   CLAIM_TTL_MS,
@@ -584,11 +585,22 @@ describe("one tap, one command", () => {
       authorizationReference: "ref-stale",
       deadlineAt: T0.toISOString(),
     });
+    const seen: string[] = [];
+    const off = onCommandEvent((e) => {
+      if (e.command.id === stale.command.id) seen.push(e.command.delivery);
+    });
     const { state } = await start();
+    off();
     expect(state).toBe("created");
     expect(await stored(stale.command.id)).toMatchObject({
       status: "failed",
       error: "Not sent: it stopped before the request went out",
+      sentAt: null,
+    });
+    expect(seen).toEqual(["not_sent"]);
+    expect(await getCommand(stale.command.id, DRIVER, deps())).toMatchObject({
+      status: "failed",
+      delivery: "not_sent",
     });
     expect(releases[0]).toEqual({ id: stale.command.id, uncertain: false });
     expect(cpo.state.commands).toHaveLength(1);
