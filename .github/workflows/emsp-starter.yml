@@ -51,6 +51,15 @@ jobs:
       - run: npm test
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      # The migration runner through its real entry, npm run db:migrate, on the same
+      # service: all files on a fresh database, nothing on a second run, and a refused
+      # file with a commit; mid-file leaving the database unchanged. The script creates
+      # emsp_migrate_ci (and emsp_migrate_ci_txn) with the race test's Supabase stub,
+      # turns TLS on for the run (the runner requires it) and drops both at the end.
+      - name: Migration runner on Postgres
+        run: node tests/migrate-postgres.mjs
+        env:
+          SUPABASE_DB_URL: postgres://postgres:postgres@localhost:5432/emsp_migrate_ci
       # The OCPI e2e suite, against the mock CPO only. It never runs against a real
       # CPO here: those credentials stay out of the repository (see the server README).
       - run: npm run test:ocpi-e2e
