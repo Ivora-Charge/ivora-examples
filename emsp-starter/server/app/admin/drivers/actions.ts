@@ -7,6 +7,8 @@ import {
   type DriverCounts,
   type DriverCursor,
 } from "@/lib/accounts/store";
+import { commandOutcome, type CommandOutcome } from "@/lib/commands/outcome";
+import { commandStore } from "@/lib/commands/registry";
 import { driverAppStore } from "@/lib/driver-app/registry";
 import type { ProblemReport } from "@/lib/driver-app/store";
 import { peerStore } from "@/lib/ocpi/registry";
@@ -62,7 +64,10 @@ export type PaymentLine = Pick<
   | "review"
   | "reviewedAt"
   | "createdAt"
->;
+> & {
+  /** The charge's command outcome; null when the command cannot be found. */
+  command: CommandOutcome | null;
+};
 
 /** A problem report on a driver's page: what and when, not the photo. */
 export type ProblemLine = {
@@ -234,7 +239,11 @@ export async function listDriversAction(
   );
 }
 
-const paymentLine = (p: Payment): PaymentLine => ({
+const paymentLine = (
+  p: Payment,
+  command: CommandOutcome | null,
+): PaymentLine => ({
+  command,
   id: p.id,
   status: p.status,
   currency: p.currency,
@@ -284,7 +293,18 @@ export async function driverPageAction(
         openProblems: problems.byDriver.get(ref) ?? 0,
         ...(problems.capped && { problemsCapped: true }),
         sessions: sessions.map((s) => sessionRow(s, labels)),
-        payments: payments.map(paymentLine),
+        payments: await Promise.all(
+          payments.map(async (p) => {
+            // A failed read shows "not found" rather than failing the whole page.
+            const c = await commandStore()
+              .get(p.commandId)
+              .catch(() => null);
+            return paymentLine(
+              p,
+              c ? commandOutcome(c, labels.get(c.peerId) ?? c.peerId) : null,
+            );
+          }),
+        ),
         problems: reports.map((r) => ({
           id: r.id,
           createdAt: r.createdAt,

@@ -49,6 +49,8 @@ import {
   OcpiTransportError,
   OcpiUnauthorizedError,
 } from "@/lib/ocpi/errors";
+import { setCommandStoreForTests } from "@/lib/commands/registry";
+import { MemoryCommandStore } from "@/lib/commands/store";
 import { setPeerStoreForTests } from "@/lib/ocpi/registry";
 import { MemoryPeerStore } from "@/lib/ocpi/store";
 import { DatabaseRequestError } from "@/lib/server/supabase-rest";
@@ -98,6 +100,8 @@ beforeEach(() => {
   signInWithSecret();
   peers = new MemoryPeerStore();
   setPeerStoreForTests(peers);
+  // The payment page reads each charge's command; never from the network here.
+  setCommandStoreForTests(new MemoryCommandStore());
   fetchSpy = vi.fn(() => {
     throw new Error("no network in tests");
   });
@@ -106,6 +110,7 @@ beforeEach(() => {
 
 afterEach(() => {
   setPeerStoreForTests(undefined);
+  setCommandStoreForTests(undefined);
   setLocationStoreForTests(undefined);
   setSessionStoreForTests(undefined);
   setPaymentStoreForTests(undefined);

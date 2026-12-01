@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { listMigrations } from "../scripts/migrate.mjs";
+import { SUPABASE_STUB as STUB } from "./support/supabase-stub.mjs";
 
 // The party-claims trigger (202611270001_ocpi_party_claims) against a real Postgres,
 // with two connections whose transactions overlap. The PGlite tests in
@@ -27,22 +28,6 @@ const local = (() => {
 
 const MIGRATIONS = new URL("../supabase/migrations/", import.meta.url);
 const CLAIMS_MIGRATION = "202611270001_ocpi_party_claims.sql";
-
-// Supabase's roles are cluster-wide, so they are created only when missing.
-const STUB = `
-do $$ begin
-  if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if;
-  if not exists (select 1 from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
-  if not exists (select 1 from pg_roles where rolname = 'service_role') then create role service_role nologin bypassrls; end if;
-end $$;
-create schema if not exists auth;
-create table auth.users (id uuid primary key, email text);
-create function auth.uid() returns uuid language sql stable as
-  $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
-grant usage on schema public to anon, authenticated, service_role;
-grant usage on schema auth to authenticated, service_role;
-grant execute on function auth.uid() to authenticated, service_role;
-`;
 
 type Sql = postgres.Sql;
 type Tx = postgres.TransactionSql;
@@ -83,12 +68,10 @@ describe.skipIf(!URL_ || !local)(
       expect(row).toEqual({ db, peers: true });
     }
 
-    // Each file runs as written, with its own begin; ... commit;. Not through
-    // stripTransaction: the files open with a comment header, so its ^begin; never
-    // matches while its commit;$ does, and every file would join one transaction that
-    // is never committed and is rolled back without an error when the connection
-    // closes. (applyPending runs them inside its own transaction, where the leftover
-    // begin; is only a warning.)
+    // Each file runs as written, with its own begin; ... commit;, as in the SQL editor,
+    // so each file commits before the next one runs. Not through stripTransaction: that
+    // is for applyPending, which runs all pending files inside one transaction of its
+    // own; here no transaction wraps them.
     async function migrate(db: string, { before }: { before?: string } = {}) {
       const sql = postgres(urlFor(db), { max: 1, ...quiet });
       try {
@@ -164,6 +147,18 @@ describe.skipIf(!URL_ || !local)(
         select status, roles, rev::int as rev from public.emsp_ocpi_peers where id = ${id}`
       )[0];
 
+    /** Polls until a session of the race database waits on a lock; false after ~5 s. */
+    async function lockWaiter(): Promise<boolean> {
+      for (let i = 0; i < 100; i++) {
+        const [{ n }] = await admin<{ n: number }[]>`
+        select count(*)::int as n from pg_stat_activity
+        where datname = ${raceDb} and wait_event_type = 'Lock'`;
+        if (n > 0) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return false;
+    }
+
     /**
      * `first` runs in a transaction on connection a and stays open. `second` then runs
      * on connection b: the test waits until the server shows b blocked on a lock (it is
@@ -193,14 +188,11 @@ describe.skipIf(!URL_ || !local)(
           (e: { code?: string }) => ({ code: e.code }),
         );
       let waited = false;
-      for (let i = 0; i < 100 && !waited; i++) {
-        const [{ n }] = await admin<{ n: number }[]>`
-        select count(*)::int as n from pg_stat_activity
-        where datname = ${raceDb} and wait_event_type = 'Lock'`;
-        waited = n > 0;
-        if (!waited) await new Promise((r) => setTimeout(r, 50));
+      try {
+        waited = await lockWaiter();
+      } finally {
+        release();
       }
-      release();
       await winner;
       return { ...(await loser), waited };
     }
@@ -293,10 +285,15 @@ describe.skipIf(!URL_ || !local)(
         .catch(() => undefined);
       await first;
       const second = b.begin((tx) => register(tx, two, [role("ZZ", "RB")]));
-      await new Promise((r) => setTimeout(r, 300));
-      release();
+      let waited = false;
+      try {
+        waited = await lockWaiter();
+      } finally {
+        release();
+      }
       await abandoned;
       await second;
+      expect(waited).toBe(true);
       expect(await claimsOf(two)).toEqual(["ZZ-RB"]);
       expect(await claimsOf(one)).toEqual([]);
     });

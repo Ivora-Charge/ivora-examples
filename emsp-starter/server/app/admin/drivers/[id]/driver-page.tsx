@@ -6,6 +6,7 @@ import { formatMinorAmount } from "@/lib/locations/pricing";
 import type { SessionRow } from "../../sessions/rows";
 import { SESSION_STATE } from "../../sessions/session-admin";
 import { sessionSearchTerm } from "@/lib/sessions/statuses";
+import { commandSummary } from "../../payments/command-outcome";
 import { CATEGORY_TEXT } from "../../problems/problem-admin";
 import { driverAccountAction } from "../../tokens/actions";
 import { DriverTokens } from "../../tokens/token-admin";
@@ -252,6 +253,7 @@ export function RecentPayments({
                 <th scope="col" className="num">
                   Captured
                 </th>
+                <th scope="col">Charge command</th>
                 <th scope="col">State</th>
               </tr>
             </thead>
@@ -277,6 +279,16 @@ export function RecentPayments({
                   </td>
                   <td className="c-big num">
                     {formatMinorAmount(p.capturedAmount, p.currency)}
+                  </td>
+                  <td className="c-kv" data-l="Charge command">
+                    {p.command ? (
+                      <>
+                        {p.command.status}
+                        <span className="sub">{commandSummary(p.command)}</span>
+                      </>
+                    ) : (
+                      <span className="muted">not found</span>
+                    )}
                   </td>
                   <td className="c-state">
                     {p.review && !p.reviewedAt ? (
