@@ -38,8 +38,8 @@ export const FAILED_SAMPLE_MS = 10 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 /**
  * The most entries the three kinds together add to the audit log in a day, when the
- * job fails or flaps all day, every signed event fails and unsigned requests never
- * stop: 144 of each, 432. (Per kind, counted from one entry to the next. Two server
+ * job fails or flaps all day, every signed event fails and wrongly signed requests
+ * never stop: 144 of each, 432. (Per kind, counted from one entry to the next. Two server
  * processes that check in the same instant can each write one.)
  */
 export const MAX_SETUP_ROWS_PER_DAY =
@@ -139,7 +139,8 @@ export async function listJobRuns(deps: Deps, limit = 5): Promise<JobRun[]> {
 }
 
 // When this server process last recorded each kind: the first, cheap limit, so a
-// flood of unsigned requests costs no database read either.
+// flood of wrongly signed requests costs no database read either. (Requests with no
+// Stripe-Signature header are not noted at all: lib/payments/routes.ts.)
 const holder = globalThis as unknown as {
   __emspWebhookNoted?: Record<string, number>;
   __emspWebhookPending?: Set<Promise<unknown>>;
@@ -186,7 +187,8 @@ async function writeNote(
 }
 
 /**
- * Records that a payment webhook request was refused for its signature
+ * Records that a payment webhook request signed for Stripe (it carries a
+ * Stripe-Signature header) was refused for its signature
  * (WEBHOOK_REFUSED), or was signed but could not be handled (WEBHOOK_FAILED): the
  * first, then at most one per window while it goes on. A handled event writes nothing
  * here (it is in the payment events already). Limited per server process and, across

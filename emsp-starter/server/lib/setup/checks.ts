@@ -60,7 +60,10 @@ export type SetupStatus = {
   webhook: {
     /** The newest signed payment event: handled, or signed but failed here. */
     lastSigned: { at: string; result: "handled" | "failed" } | null;
-    /** The newest request refused for its signature. */
+    /**
+     * The newest request signed for Stripe (with a Stripe-Signature header) that was
+     * refused for its signature. Requests with no such header are not recorded.
+     */
     lastRefused: { at: string } | null;
   } | null;
   /** Null: could not be read. */

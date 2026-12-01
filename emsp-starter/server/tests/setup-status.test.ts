@@ -11,6 +11,7 @@ vi.mock(
 );
 
 import { setupStatusAction } from "@/app/admin/setup/actions";
+import { buildStops } from "@/app/admin/setup/setup";
 import * as cronRoute from "@/app/api/cron/ocpi-sync/route";
 import { POST as webhookPOST } from "@/app/api/webhooks/stripe/route";
 import { ADMIN_COOKIE } from "@/lib/accounts/admin-session";
@@ -829,12 +830,12 @@ describe("recording refused webhook requests", () => {
     const t = Math.floor(Date.now() / 1000);
     return `t=${t},v1=${createHmac("sha256", secret).update(`${t}.${payload}`).digest("hex")}`;
   };
-  const post = (payload: string, signature: string) =>
+  const post = (payload: string, signature: string | null) =>
     webhookPOST(
       new Request("https://emsp.example.test/api/webhooks/stripe", {
         method: "POST",
         body: payload,
-        headers: { "Stripe-Signature": signature },
+        headers: signature === null ? {} : { "Stripe-Signature": signature },
       }),
     );
   const payload = JSON.stringify({
@@ -843,7 +844,81 @@ describe("recording refused webhook requests", () => {
     data: { object: { object: "customer" } },
   });
 
-  it("a flood of unsigned requests leaves one entry, with nothing of the request in it", async () => {
+  /** Stop 3 as the Setup page shows it for the status read now. */
+  const webhookStop = async () => {
+    const status = await readSetupStatus(deps());
+    const stop = buildStops(
+      status,
+      {
+        demo: false,
+        codesPerHour: 5,
+        version: "2.2.1",
+        party: null,
+        settings: null,
+        publicView: null,
+      },
+      {
+        admin: { email: "ana@example.com", role: "admin" },
+        lastEmail: null,
+        hasSecret: false,
+      },
+    )[2];
+    return { status, stop, pass: passes(status, now)[2] };
+  };
+
+  it("a request without a Stripe-Signature header is answered 400 and leaves stop 3 as it was", async () => {
+    const before = await webhookStop();
+    expect(before.stop.kind).toBe("todo");
+    for (const signature of [null, "", "  "])
+      expect((await post(payload, signature)).status).toBe(400);
+    await flushWebhookNotesForTests();
+    expect(peers.auditLog).toEqual([]);
+    const after = await webhookStop();
+    expect(after.status.webhook).toEqual({
+      lastSigned: null,
+      lastRefused: null,
+    });
+    expect(after.stop.kind).toBe("todo");
+    expect(after.stop.title).toBe(before.stop.title);
+    // And on a working deployment too: still done, with no note of a refusal.
+    await post(payload, sign(payload, SECRETS.STRIPE_WEBHOOK_SECRET));
+    await post(payload, null);
+    await flushWebhookNotesForTests();
+    expect(peers.auditLog).toEqual([]);
+    expect((await webhookStop()).stop.kind).toBe("ok");
+  });
+
+  it("a request signed with a wrong secret marks stop 3 Broken; a later verified delivery clears it", async () => {
+    expect((await post(payload, sign(payload, "whsec_wrong"))).status).toBe(
+      400,
+    );
+    await flushWebhookNotesForTests();
+    const broken = await webhookStop();
+    const at = peers.auditLog[0].at;
+    expect(broken.status.webhook).toEqual({
+      lastSigned: null,
+      lastRefused: { at },
+    });
+    expect(broken.pass).toBe(false);
+    expect(broken.stop.kind).toBe("bad");
+    expect(broken.stop.title).toBe(
+      `A request signed for Stripe was refused at ${at.slice(0, 10)} ${at.slice(11, 16)} UTC`,
+    );
+    expect(broken.stop.text).toContain(
+      "Check that STRIPE_WEBHOOK_SECRET matches this endpoint's signing secret in Stripe.",
+    );
+    // Stripe's next delivery, signed with the right secret.
+    expect(
+      (await post(payload, sign(payload, SECRETS.STRIPE_WEBHOOK_SECRET)))
+        .status,
+    ).toBe(200);
+    const cleared = await webhookStop();
+    expect(cleared.status.webhook?.lastSigned?.result).toBe("handled");
+    expect(cleared.pass).toBe(true);
+    expect(cleared.stop.kind).toBe("ok");
+  });
+
+  it("a flood of wrongly signed requests leaves one entry, with nothing of the request in it", async () => {
     const reads = vi.spyOn(peers, "listAudit");
     for (let i = 0; i < 50; i++)
       expect((await post(payload, sign(payload, "whsec_wrong"))).status).toBe(

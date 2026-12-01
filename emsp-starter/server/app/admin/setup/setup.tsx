@@ -525,7 +525,7 @@ function webhook(s: SetupStatus, f: SetupFacts): Stop {
           {refused && Date.parse(refused.at) > Date.parse(signed.at) && (
             <>
               {" "}
-              Since then a request with a wrong signature was refused,{" "}
+              Since then a request signed for Stripe was refused,{" "}
               {when(refused.at, now)}. Anyone can send one; if Stripe&apos;s
               Dashboard shows failed deliveries, the signing secret is wrong.
             </>
@@ -545,8 +545,8 @@ function webhook(s: SetupStatus, f: SetupFacts): Stop {
       kind: "bad",
       big: "0",
       small: "signed",
-      title: "Events arrive, but the signature does not match",
-      text: `No signed payment event has arrived, and a request was refused for its signature ${when(refused.at, now)}. Do not take card payments until one signed event has arrived.`,
+      title: `A request signed for Stripe was refused at ${utc(refused.at)}`,
+      text: `Check that STRIPE_WEBHOOK_SECRET matches this endpoint's signing secret in Stripe. The refusal was ${when(refused.at, now)}, and no signed payment event has been handled yet. Do not take card payments until one has.`,
       fix,
     };
   return {
