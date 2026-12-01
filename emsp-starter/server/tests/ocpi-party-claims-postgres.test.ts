@@ -83,12 +83,10 @@ describe.skipIf(!URL_ || !local)(
       expect(row).toEqual({ db, peers: true });
     }
 
-    // Each file runs as written, with its own begin; ... commit;. Not through
-    // stripTransaction: the files open with a comment header, so its ^begin; never
-    // matches while its commit;$ does, and every file would join one transaction that
-    // is never committed and is rolled back without an error when the connection
-    // closes. (applyPending runs them inside its own transaction, where the leftover
-    // begin; is only a warning.)
+    // Each file runs as written, with its own begin; ... commit;, as in the SQL editor,
+    // so each file commits before the next one runs. Not through stripTransaction: that
+    // is for applyPending, which runs all pending files inside one transaction of its
+    // own; here no transaction wraps them.
     async function migrate(db: string, { before }: { before?: string } = {}) {
       const sql = postgres(urlFor(db), { max: 1, ...quiet });
       try {

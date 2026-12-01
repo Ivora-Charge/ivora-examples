@@ -374,7 +374,7 @@ describe("the runner's bounded waits", () => {
       `Migration failed in a.sql: 55P03 (lock timeout: a table it changes stayed locked by other sessions for ${LOCK_WAIT_SECONDS} s). Nothing was applied.`,
     );
     expect(new MigrationError("a.sql", "57014").message).toBe(
-      `Migration failed in a.sql: 57014 (statement timeout: the file ran longer than ${STATEMENT_TIMEOUT_SECONDS} s). Nothing was applied.`,
+      `Migration failed in a.sql: 57014 (statement timeout: a statement in the file ran longer than ${STATEMENT_TIMEOUT_SECONDS} s). Nothing was applied.`,
     );
     expect(new MigrationError("a.sql", "42P07").message).toBe(
       "Migration failed in a.sql: 42P07.",
