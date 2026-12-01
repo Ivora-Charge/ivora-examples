@@ -92,6 +92,24 @@ const hubSite = () => [
   }),
 ];
 
+describe("the state or province of a location", () => {
+  it("is passed through on a location and on a place, and absent when the CPO sent none", async () => {
+    const withState = { ...loc("S1"), state: "IL" } as Location;
+    await seed([withState]);
+    const [l] = (await searchLocations(store, [HUB], q())).items;
+    expect(l.state).toBe("IL");
+    const [p] = (await searchPlaces(store, [HUB], q(), NOW)).items;
+    expect(p.state).toBe("IL");
+
+    store = new MemoryLocationStore();
+    await seed([loc("S2")]);
+    const [l2] = (await searchLocations(store, [HUB], q())).items;
+    expect(l2).not.toHaveProperty("state");
+    const [p2] = (await searchPlaces(store, [HUB], q(), NOW)).items;
+    expect(p2).not.toHaveProperty("state");
+  });
+});
+
 describe("grouping co-located locations", () => {
   it("shows 17 locations as two places, counting places, with the legacy list unchanged", async () => {
     await seed(hubSite());

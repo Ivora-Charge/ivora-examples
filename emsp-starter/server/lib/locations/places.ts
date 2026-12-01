@@ -331,6 +331,7 @@ function placeOf(
     members: memberItems,
   };
   if (rep.location.postal_code) place.postal_code = rep.location.postal_code;
+  if (rep.location.state) place.state = rep.location.state;
   if (distances.length) place.distance_m = Math.min(...distances);
   if (rep.location.operator) place.operator = rep.location.operator.name;
   if (rep.location.parking_type) place.parking_type = rep.location.parking_type;

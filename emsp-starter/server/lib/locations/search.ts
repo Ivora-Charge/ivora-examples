@@ -291,6 +291,8 @@ export type LocationSummary = {
   name: string;
   address: string;
   postal_code?: string;
+  /** OCPI `state`: state or province, when the CPO sent one. Display only. */
+  state?: string;
   city: string;
   country: string;
   coordinates: { lat: number; lng: number };
@@ -482,6 +484,7 @@ export function summarise(
     last_updated: l.last_updated,
   };
   if (l.postal_code) summary.postal_code = l.postal_code;
+  if (l.state) summary.state = l.state;
   if (from) summary.distance_m = Math.round(distanceM(from, coords(l)));
   if (l.operator) summary.operator = l.operator.name;
   if (l.parking_type) summary.parking_type = l.parking_type;

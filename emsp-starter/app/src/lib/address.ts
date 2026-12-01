@@ -9,11 +9,8 @@ import type { LocationSummary } from "./types";
  * accepts it before the town only when printed, and which needs a state we do not have;
  * SAU, whose postcode sits on the line above the city.
  *
- * State or province is not shown: OCPI's Location has an optional `state` and the server
- * validates and stores it, but the search and detail responses (server/lib/locations/
- * search.ts, `LocationSummary`) do not send it, so the app has nothing to show. To get
- * "Springfield, IL 62701" the server would have to pass `state` through; that is a
- * server change, left for a follow-up.
+ * State or province (OCPI `state`) is shown only for the countries in STATE_STYLE, in
+ * the position that country writes it. Elsewhere it is left out.
  */
 const CITY_FIRST = new Set([
   // The United States and the territories its postal service covers.
@@ -30,14 +27,32 @@ const CITY_FIRST = new Set([
 ]);
 
 /**
+ * Countries whose addresses carry the state or province between the city and the postal
+ * code, and the separator after the city: the USPS and Australia Post write
+ * "Springfield, IL 62701" / "Sydney NSW 2000" and Canada Post "Toronto ON M5V 2T6".
+ */
+const STATE_STYLE: Record<string, string> = { USA: ", ", CAN: " ", AUS: " " };
+
+/**
  * The postal code and city in the order the place's country writes them ("1000 AA City",
  * "London SW1A 1AA"), leaving out what the CPO did not send.
  */
 export function cityLine(
-  place: Pick<LocationSummary, "postal_code" | "city" | "country">,
+  place: Pick<LocationSummary, "postal_code" | "city" | "country"> & {
+    state?: string;
+  },
 ): string {
-  const parts = [place.postal_code?.trim(), place.city?.trim()];
-  if (CITY_FIRST.has((place.country ?? "").trim().toUpperCase()))
-    parts.reverse();
+  const country = (place.country ?? "").trim().toUpperCase();
+  const city = place.city?.trim();
+  const postal = place.postal_code?.trim();
+  const style = STATE_STYLE[country];
+  const state = style === undefined ? undefined : place.state?.trim();
+  if (state) {
+    // "Springfield, IL 62701": the city, then the state and postal code.
+    const tail = [state, postal].filter(Boolean).join(" ");
+    return city ? `${city}${style}${tail}` : tail;
+  }
+  const parts = [postal, city];
+  if (CITY_FIRST.has(country)) parts.reverse();
   return parts.filter(Boolean).join(" ");
 }
