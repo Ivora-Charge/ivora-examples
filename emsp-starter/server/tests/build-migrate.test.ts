@@ -13,8 +13,10 @@ import {
 } from "../scripts/build-migrate.mjs";
 import {
   applyPending,
+  LOCK_WAIT_SECONDS,
   MigrationError,
   MIGRATIONS_DIRECTORY,
+  STATEMENT_TIMEOUT_SECONDS,
 } from "../scripts/migrate.mjs";
 import { SUPABASE_STUB } from "./support/pglite";
 
@@ -202,6 +204,23 @@ describe("the build step", () => {
     expect(text).not.toContain("db.example.test");
   });
 
+  it("says another run holds the lock when the lock wait ran out", async () => {
+    const apply = vi.fn(async () => {
+      throw new MigrationError(undefined, "55P03");
+    });
+    const out = output();
+    const code = await runBuildMigrations(
+      { ...PRODUCTION, SUPABASE_DB_URL: URL_VALUE },
+      { apply, ...out },
+    );
+    expect(code).toBe(1);
+    const text = out.lines.join("\n");
+    expect(text).toContain(
+      `Migration failed: 55P03 (lock timeout: another migration run, a build or npm run db:migrate, held the migration lock for ${LOCK_WAIT_SECONDS} s). Nothing was applied; run again once it has finished.`,
+    );
+    expect(text).toContain("previous deployment stays live");
+  });
+
   it("does not repeat another error's message, which may hold the URL", async () => {
     const apply = vi.fn(async () => {
       throw new Error(`could not connect to ${URL_VALUE}`);
@@ -241,6 +260,11 @@ describe("the build scripts", () => {
       );
     },
   );
+
+  it("installs the database driver with --omit=dev too", () => {
+    expect(pkg.dependencies.postgres).toBeDefined();
+    expect(pkg.devDependencies.postgres).toBeUndefined();
+  });
 
   // The script as `npm run build` runs it, in a clean environment.
   const run = (env: Record<string, string>) =>
@@ -289,6 +313,74 @@ function pgliteClient(db: PGlite) {
       db.transaction((tx) => fn(wrap(tx))),
   };
 }
+
+/** A client that records every statement; the advisory lock answers with `lock`. */
+function scriptedClient(lock: () => unknown) {
+  const statements: string[] = [];
+  const tx = Object.assign(
+    async (strings: TemplateStringsArray, ...values: unknown[]) => {
+      void values;
+      const text = strings.join("?");
+      statements.push(text);
+      if (text.includes("pg_advisory_xact_lock")) return lock();
+      return [];
+    },
+    {
+      unsafe: async (sql: string) => {
+        statements.push(sql);
+        return [];
+      },
+    },
+  );
+  return {
+    statements,
+    client: { begin: <T>(fn: (t: typeof tx) => Promise<T>) => fn(tx) },
+  };
+}
+
+describe("the runner's bounded waits", () => {
+  it("sets a lock and a statement timeout for its transaction before taking the lock", async () => {
+    const { statements, client } = scriptedClient(() => []);
+    await applyPending(client, MIGRATIONS_DIRECTORY);
+    expect(statements[0]).toBe(
+      `set local lock_timeout = '${LOCK_WAIT_SECONDS}s'; set local statement_timeout = '${STATEMENT_TIMEOUT_SECONDS}s'`,
+    );
+    expect(statements[1]).toContain("pg_advisory_xact_lock");
+  });
+
+  it("stops with a clear message when another run holds the lock past the wait", async () => {
+    const { statements, client } = scriptedClient(() => {
+      throw Object.assign(
+        new Error("canceling statement due to lock timeout"),
+        {
+          code: "55P03",
+        },
+      );
+    });
+    const error = await applyPending(client, MIGRATIONS_DIRECTORY).catch(
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(MigrationError);
+    expect((error as MigrationError).file).toBeUndefined();
+    expect((error as MigrationError).message).toBe(
+      `Migration failed: 55P03 (lock timeout: another migration run, a build or npm run db:migrate, held the migration lock for ${LOCK_WAIT_SECONDS} s). Nothing was applied; run again once it has finished.`,
+    );
+    // Nothing ran after the lock.
+    expect(statements).toHaveLength(2);
+  });
+
+  it("names a table lock wait or a long file in a file's failure", () => {
+    expect(new MigrationError("a.sql", "55P03").message).toBe(
+      `Migration failed in a.sql: 55P03 (lock timeout: a table it changes stayed locked by other sessions for ${LOCK_WAIT_SECONDS} s). Nothing was applied.`,
+    );
+    expect(new MigrationError("a.sql", "57014").message).toBe(
+      `Migration failed in a.sql: 57014 (statement timeout: the file ran longer than ${STATEMENT_TIMEOUT_SECONDS} s). Nothing was applied.`,
+    );
+    expect(new MigrationError("a.sql", "42P07").message).toBe(
+      "Migration failed in a.sql: 42P07.",
+    );
+  });
+});
 
 describe("the runner (applyPending) on PGlite", () => {
   let dir: string | undefined;

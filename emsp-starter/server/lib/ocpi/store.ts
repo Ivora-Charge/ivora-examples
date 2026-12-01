@@ -280,8 +280,11 @@ export interface PeerStore {
    * row keeps its kind.
    */
   noteRefusal(note: RefusalNote): Promise<boolean>;
-  /** Forgets a party's refusals at a hub peer (it was accepted). */
-  forgetRefusal(peerId: string, party: Party): Promise<void>;
+  /**
+   * Forgets a party's refusals at a hub peer (it was accepted, or dismissed). Returns
+   * whether a row was deleted.
+   */
+  forgetRefusal(peerId: string, party: Party): Promise<boolean>;
   /** A hub peer's refused parties, seen most recently first. */
   listRefusals(peerId: string): Promise<HubRefusal[]>;
 }
@@ -522,7 +525,7 @@ export class MemoryPeerStore implements PeerStore {
   }
 
   async forgetRefusal(peerId: string, party: Party) {
-    this.refusals.delete(
+    return this.refusals.delete(
       `${peerId}|${party.countryCode.toUpperCase()}-${party.partyId.toUpperCase()}`,
     );
   }

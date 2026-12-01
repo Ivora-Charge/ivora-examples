@@ -150,6 +150,13 @@ export class SupabaseTokenStore implements TokenStore {
     return rows.map(token);
   }
 
+  // Lock strength (SQD-123): the PATCH sets status, whitelist, expires_at, last_updated
+  // and revision only. None is in a unique index or an FK target, so the UPDATE takes
+  // FOR NO KEY UPDATE, which does not conflict with the FOR KEY SHARE that the hub
+  // push-mode switch's catch-up rows (emsp_token_pushes -> emsp_tokens) take. uid, type,
+  // driver_ref and contract_id (the unique keys) are written by insertToken only. If a
+  // path ever changes one of them, the UPDATE takes FOR UPDATE and waits for a running
+  // switch (lock order: peer, outbox rows, token): make them immutable or re-check it.
   async updateToken(id: string, patch: TokenPatch, expectedRevision: string) {
     const body: Record<string, unknown> = {
       last_updated: patch.lastUpdated,

@@ -221,23 +221,26 @@ export async function removeParty(
 /**
  * The operator dismisses a refused party from a hub's list (the row only: the party
  * stays untrusted and its pushes are refused as before, and a later refusal adds it
- * again). Same gate as accepting; audited. Makes room on a full list.
+ * again). Same gate as accepting. Makes room on a full list. Audited only when a row
+ * was deleted: dismissing a party that is not listed (already dismissed, or accepted
+ * meanwhile) changes nothing and writes nothing. `dismissed` says which it was.
  */
 export async function dismissRefusal(
   peerId: string,
   input: { countryCode: string; partyId: string },
   deps: HubDeps,
-): Promise<Peer> {
+): Promise<{ peer: Peer; dismissed: boolean }> {
   const peer = await hubPeer(deps.store, peerId);
   const party = partyInput(input);
-  await deps.store.forgetRefusal(peerId, party);
+  if (!(await deps.store.forgetRefusal(peerId, party)))
+    return { peer, dismissed: false };
   await deps.store.audit({
     actor: deps.actor ?? "admin",
     action: "ocpi.hub.refusal_dismissed",
     subjectId: peerId,
     details: { party: idOf(party) },
   });
-  return peer;
+  return { peer, dismissed: true };
 }
 
 const CLIENT_STATUS = ["CONNECTED", "OFFLINE", "PLANNED", "SUSPENDED"];

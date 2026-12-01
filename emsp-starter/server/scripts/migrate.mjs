@@ -1,7 +1,9 @@
 // Applies supabase/migrations/*.sql in filename order, each once, recorded in
 // public.emsp_schema_migrations. All pending files run in one transaction under an
 // advisory lock, so a failure leaves the database unchanged and two runs cannot
-// interleave.
+// interleave. Waits are bounded: a run waits at most LOCK_WAIT_SECONDS for the lock
+// (another build or db:migrate holding it) or for a table lock, and a file may run
+// for at most STATEMENT_TIMEOUT_SECONDS; past either it stops, applying nothing.
 //
 // Usage: npm run db:migrate (reads SUPABASE_DB_URL from .env.local, else
 // POSTGRES_URL_NON_POOLING, else POSTGRES_URL: the names the Supabase integration of
@@ -65,13 +67,35 @@ export function stripTransaction(sql) {
   return sql.replace(/^\s*begin;\s*/i, "").replace(/\s*commit;\s*$/i, "");
 }
 
-/** A failed migration: the file it failed in (none when it failed before any) and the error code. */
+/** How long a run waits for the migration lock, or for a lock on a table it changes. */
+export const LOCK_WAIT_SECONDS = 60;
+/** How long one migration file may run. */
+export const STATEMENT_TIMEOUT_SECONDS = 600;
+
+const LOCK_NOT_AVAILABLE = "55P03";
+const QUERY_CANCELED = "57014";
+
+/** What a timeout's code means, for the message. */
+function explainCode(file, code) {
+  if (code === LOCK_NOT_AVAILABLE)
+    return file
+      ? ` (lock timeout: a table it changes stayed locked by other sessions for ${LOCK_WAIT_SECONDS} s). Nothing was applied`
+      : ` (lock timeout: another migration run, a build or npm run db:migrate, held the migration lock for ${LOCK_WAIT_SECONDS} s). Nothing was applied; run again once it has finished`;
+  if (code === QUERY_CANCELED)
+    return ` (statement timeout: the file ran longer than ${STATEMENT_TIMEOUT_SECONDS} s). Nothing was applied`;
+  return "";
+}
+
+/**
+ * A failed migration: the file it failed in (none when it failed before any) and the
+ * error code, with what a timeout's code means.
+ */
 export class MigrationError extends Error {
   constructor(file, code) {
     super(
-      file
-        ? `Migration failed in ${file}: ${code}.`
-        : `Migration failed: ${code}.`,
+      (file
+        ? `Migration failed in ${file}: ${code}`
+        : `Migration failed: ${code}`) + `${explainCode(file, code)}.`,
     );
     this.name = "MigrationError";
     this.file = file;
@@ -90,6 +114,10 @@ export async function applyPending(sql, directory) {
   let current;
   try {
     return await sql.begin(async (tx) => {
+      // For this transaction only: bounded waits, the lock below included.
+      await tx.unsafe(
+        `set local lock_timeout = '${LOCK_WAIT_SECONDS}s'; set local statement_timeout = '${STATEMENT_TIMEOUT_SECONDS}s'`,
+      );
       await tx`select pg_advisory_xact_lock(hashtext('emsp-starter:migrations'))`;
       await tx.unsafe(LEDGER_SQL);
       const recorded =
