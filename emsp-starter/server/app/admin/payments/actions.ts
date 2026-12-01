@@ -9,9 +9,12 @@ import {
   releaseForReview,
 } from "@/lib/payments/settle";
 import type { Payment, Refund } from "@/lib/payments/store";
+import { commandStore } from "@/lib/commands/registry";
+import { commandOutcome, type CommandOutcome } from "@/lib/commands/outcome";
 import { formatMinorAmount } from "@/lib/locations/pricing";
 import { asAdmin as gate, field } from "@/lib/server/admin-action";
 import { isDriverReference } from "../drivers/reference";
+import { peerLabels } from "../sessions/rows";
 
 /** A payment as the admin web shows it. Amounts in minor units; never card data. */
 export type PaymentSummary = Pick<
@@ -38,7 +41,30 @@ export type PaymentSummary = Pick<
     Refund,
     "id" | "amount" | "status" | "reason" | "actor" | "createdAt"
   >[];
+  /** The charge's START_SESSION command, read-only; null when it cannot be found. */
+  command?: CommandOutcome | null;
 };
+
+/**
+ * The charge's command outcome, read from the command store (never changed). Not
+ * exported: every export of this file is a server action. A failed read gives null, so
+ * it never hides the outcome of a refund or capture that already happened.
+ */
+async function chargeOutcome(
+  commandId: string,
+): Promise<CommandOutcome | null> {
+  try {
+    const c = await commandStore().get(commandId);
+    if (!c) return null;
+    const labels = await peerLabels();
+    return commandOutcome(c, labels.get(c.peerId) ?? c.peerId);
+  } catch (e) {
+    console.error(
+      `Admin: reading command ${commandId} failed: ${e instanceof Error ? e.name : "error"}`,
+    );
+    return null;
+  }
+}
 
 /** One audit log entry of a payment, newest first. */
 export type AuditLine = {
@@ -137,7 +163,12 @@ export async function lookupPaymentAction(
     return {
       ok: true,
       message: "Payment found.",
-      payments: [summary(p, await d.payments.listRefunds(p.id))],
+      payments: [
+        {
+          ...summary(p, await d.payments.listRefunds(p.id)),
+          command: await chargeOutcome(p.commandId),
+        },
+      ],
     };
   });
 }
@@ -240,7 +271,12 @@ export async function refundAction(
         nextStep:
           "Wait for the webhook, then look the payment up. Sending the same form again never refunds twice.",
       }),
-      payments: [summary(p, await d.payments.listRefunds(p.id))],
+      payments: [
+        {
+          ...summary(p, await d.payments.listRefunds(p.id)),
+          command: await chargeOutcome(p.commandId),
+        },
+      ],
     };
   });
 }
@@ -277,7 +313,12 @@ export async function paymentAuditAction(
       message: audit.length
         ? `${audit.length} audit log entr${audit.length === 1 ? "y" : "ies"}, newest first.`
         : "No audit log entries for this payment.",
-      payments: [summary(p, await d.payments.listRefunds(p.id))],
+      payments: [
+        {
+          ...summary(p, await d.payments.listRefunds(p.id)),
+          command: await chargeOutcome(p.commandId),
+        },
+      ],
       audit,
     };
   });
@@ -306,7 +347,7 @@ export async function decideAction(
           : intent === "release"
             ? "Hold released."
             : "Marked as reviewed.",
-      payments: [summary(p)],
+      payments: [{ ...summary(p), command: await chargeOutcome(p.commandId) }],
     };
   });
 }
