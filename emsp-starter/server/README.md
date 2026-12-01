@@ -784,8 +784,9 @@ For a Supabase project you already have or make yourself, or to import the repos
 ### After the first deploy
 
 1. For the scheduled pulls, token push retries and the payment sweep, set `CRON_SECRET` ([make it on the Setup page](#make-the-two-secrets); at least 32 characters; Vercel Cron then sends it as `Authorization: Bearer <CRON_SECRET>` itself). `vercel.json` declares `/api/cron/ocpi-sync` once a day (`0 4 * * *`), because Vercel's free plan runs crons at most once a day and refuses a more frequent schedule. **Live payments need it every minute** (`* * * * *` on a paid plan, or any scheduler that sends the header): card holds are refused while the payment sweep has not run for 5 minutes. Without payments, every 15 minutes (`*/15 * * * *`) is enough. Without `CRON_SECRET` the route answers 503.
-2. For payments, add the Stripe variables and the webhook; see [Go live with payments](#go-live-with-payments). For receipts and push, add `RESEND_API_KEY`, `RECEIPT_FROM` and `EXPO_ACCESS_TOKEN`. For a web build of the app on its own origin, add that origin to `APP_ORIGINS`.
-3. Give your CPOs the versions URL from **Peers** (`PUBLIC_BASE_URL` followed by `/ocpi/versions`), or connect to theirs (**Connect a peer**).
+2. **Function time limit.** Starting a charge runs the card hold and the START_SESSION request inside one request. `POST /api/v1/charges` (start) and `POST /api/v1/charges/{id}/stop` set `export const maxDuration = 300` (seconds) in their `route.ts`, the same as the cron route. On a Vercel project with Fluid compute (on by default for new projects since April 2025), 300 s is the default on every plan, and the export in `route.ts` sets the limit for that route (`vercel.json` does not override it). Paid plans allow a higher limit, and the limits differ when Fluid compute is off: see [Vercel's function duration docs](https://vercel.com/docs/functions/configuring-functions/duration) before you change it. A start normally takes a few seconds; its slowest answering case is a Stripe hold that times out and is retried, then a CPO that takes its whole 15 s timeout, about a minute in all. See [A start stopped by the time limit](#a-start-stopped-by-the-time-limit).
+3. For payments, add the Stripe variables and the webhook; see [Go live with payments](#go-live-with-payments). For receipts and push, add `RESEND_API_KEY`, `RECEIPT_FROM` and `EXPO_ACCESS_TOKEN`. For a web build of the app on its own origin, add that origin to `APP_ORIGINS`.
+4. Give your CPOs the versions URL from **Peers** (`PUBLIC_BASE_URL` followed by `/ocpi/versions`), or connect to theirs (**Connect a peer**).
 
 ### The server's address on Vercel
 
@@ -817,6 +818,19 @@ The server logs the table or endpoint and the HTTP status of a refused Supabase 
 - **`ENETUNREACH` from `npm run db:migrate` or the build**: your machine (or the build machine) has no IPv6 and the direct database host is IPv6-only. Use the Session pooler connection string (port 5432) from the Supabase dashboard as `SUPABASE_DB_URL`, which wins over the integration's `POSTGRES_URL_NON_POOLING` and `POSTGRES_URL`.
 - **A path under `/ocpi` with a malformed segment** (a percent-escape that does not decode, a control character, or a `.` or `..` segment) answers 404 in the OCPI envelope. Any other printable ASCII, an encoded backslash included, reaches the handler, since OCPI IDs may contain it.
 - **A bare `/ocpi/2.2.1/tokens%5C` on Vercel answers Vercel's own 500 page.** Vercel's edge answers it with a static 500 page before any function or `proxy.ts` runs, even on Node 22. This is harmless: no handler runs and nothing is logged. With `next start` on Node 22 the same path answers 404. A path with a segment after the slash, such as `tokens/a%5Cb`, reaches the app normally.
+
+#### A start stopped by the time limit
+
+When the function is stopped after the card hold and before START_SESSION goes out (for example a project with a shorter limit than the routes ask for), nothing reaches the CPO. What is left depends on where it stopped:
+
+- **After the card hold is recorded, before START_SESSION is sent.** The start ends by itself:
+  - **Driver:** the app shows "Waiting for the charger…" for up to 2 minutes (the claim's deadline), then "The charging network refused the request. Try again later." The driver can tap again once the 2 minutes are over.
+  - **Admin:** the payment's page (Command status, Delivery, Error) shows `failed`, "Not sent: no request left this server" and "Not sent: it stopped before the request went out", and the payment ends `released`.
+  - **How long:** the app's own polling or a tap ends an overdue start; otherwise the next run of the sweep (`/api/cron/ocpi-sync`, every minute for live payments).
+- **After the command was marked `sending`.** The start ends `timed_out` 3 minutes later as "Sent, outcome uncertain" even though nothing was sent (the server cannot tell the two apart), and its hold is released 30 minutes after that.
+- **During or right after the Stripe hold call**, before the payment is marked `held`. The command ends `failed` as above, but the payment stays `pending` and the sweep does not cancel it: the card hold can stay on the driver's card, uncancelled, until it expires (usually about 7 days). Cancel it by hand in the Stripe dashboard (the driver's customer, an uncaptured payment). The same can happen when the function stops after the command has ended but before its hold is released.
+
+**Fix:** look for `Task timed out` or a 504 on `POST /api/v1/charges` in the function logs. Check the route's `maxDuration` against your plan in [Vercel's function duration docs](https://vercel.com/docs/functions/configuring-functions/duration), raise it in the route's `route.ts` if your plan allows (see [After the first deploy](#after-the-first-deploy)), redeploy, and make sure the sweep runs every minute.
 
 ## One domain
 
