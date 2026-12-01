@@ -328,6 +328,10 @@ export function liveBackend(client: IvoraClient): Backend {
     async setPassword(stationId, password, key) {
       // A new station is offline, so Ivora stores the password for its first
       // connection. The password is never returned or logged by the API.
+      // Later: the platform's credentials answer is expected to state an
+      // explicit outcome (still pending with a 202, applied, rejected or
+      // unconfirmed). Once it does, read that outcome and poll while it is
+      // pending here, instead of trusting any 2xx answer.
       const op = await client.operation(
         "PUT",
         `stations/${stationId}/credentials`,

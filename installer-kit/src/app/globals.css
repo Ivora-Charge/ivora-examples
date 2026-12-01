@@ -229,6 +229,25 @@ dd {
   border-radius: var(--radius);
   background: var(--bg);
 }
+/*
+ * The one-time password is never cut off: it wraps between 4-character
+ * groups, so a 40-character password stays readable on a 360 px phone.
+ */
+.value:has(> code.password) {
+  flex-wrap: wrap;
+}
+.value code.password {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 0.6ch;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  min-width: min(100%, 22ch);
+}
+.value code.password span {
+  white-space: nowrap;
+}
 @media (max-width: 30rem) {
   /* Stack labels above values so the copy buttons fit. */
   dl {
@@ -238,6 +257,10 @@ dd {
     font-size: var(--text-label);
     text-transform: uppercase;
     color: var(--muted);
+  }
+  /* The password gets the full width; its buttons line up below it. */
+  .value code.password {
+    flex-basis: 100%;
   }
 }
 .banner {

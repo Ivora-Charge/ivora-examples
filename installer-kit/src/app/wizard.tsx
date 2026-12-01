@@ -17,7 +17,8 @@ import {
   type Site,
 } from "@/lib/types";
 import { formatKwh } from "@/lib/units";
-import { nextStep } from "@/lib/next-step";
+import { nextStep, type ErrorPath } from "@/lib/next-step";
+import { passwordGroups } from "@/lib/password-groups";
 
 const GENERIC_NOTES = `- Open the charger's installer app or web UI and find the OCPP / backend settings.
 - Set the protocol to OCPP 1.6J (JSON over WebSocket).
@@ -36,6 +37,8 @@ type Created = {
   charger: Charger;
   password: string | null;
   passwordError?: ApiError;
+  /** Set by the wizard when the error came from "Set a new password". */
+  passwordErrorOnRotate?: boolean;
   qr: { url: string; password: string | null };
 };
 
@@ -67,11 +70,11 @@ async function api<T>(url: string, body?: unknown): Promise<T> {
   return json as T;
 }
 
-function ErrorNote({ e }: { e: ApiError }) {
+function ErrorNote({ e, path }: { e: ApiError; path?: ErrorPath }) {
   return (
     <p role="alert" className="error">
       <strong>{e.error}</strong>: {e.message}
-      {e.request_id && <> (request {e.request_id})</>} {nextStep(e)}{" "}
+      {e.request_id && <> (request {e.request_id})</>} {nextStep(e, path)}{" "}
       {e.docs && (
         <a href={e.docs} target="_blank" rel="noreferrer">
           Errors and statuses
@@ -410,12 +413,23 @@ export default function Wizard({
               }
               onRotate={() =>
                 run(async () => {
-                  const c = await api<Created>(
-                    `/api/chargers/${created.charger.id}/credentials`,
-                    {},
-                  );
-                  setCreated(c);
-                  setCharger(c.charger);
+                  try {
+                    const c = await api<Created>(
+                      `/api/chargers/${created.charger.id}/credentials`,
+                      {},
+                    );
+                    setCreated(c);
+                    setCharger(c.charger);
+                  } catch (e) {
+                    // Show a refused or unconfirmed change next to the password,
+                    // with the password path's next step.
+                    if (!(e instanceof RequestError)) throw e;
+                    setCreated({
+                      ...created,
+                      passwordError: e.detail,
+                      passwordErrorOnRotate: true,
+                    });
+                  }
                 })
               }
             />
@@ -871,9 +885,11 @@ function Credentials({
             <>
               <code
                 data-testid="password"
-                className={shown ? undefined : "masked"}
+                className={shown ? "password" : "password masked"}
               >
-                {created.password}
+                {passwordGroups(created.password).map((g, i) => (
+                  <span key={i}>{g}</span>
+                ))}
               </code>
               <button
                 type="button"
@@ -903,7 +919,12 @@ function Credentials({
           )}
         </dd>
       </dl>
-      {created.passwordError && <ErrorNote e={created.passwordError} />}
+      {created.passwordError && (
+        <ErrorNote
+          e={created.passwordError}
+          path={created.passwordErrorOnRotate ? "password" : "new-charger"}
+        />
+      )}
       {created.password && (
         <p className="muted">
           Shown once: copy it into the charger now. It cannot be displayed
