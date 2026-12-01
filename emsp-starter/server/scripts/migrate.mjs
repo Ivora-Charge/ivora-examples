@@ -301,10 +301,14 @@ export const MIGRATIONS_DIRECTORY = new URL(
 );
 
 /**
- * Connects with `database` (from databaseUrl) and applies the pending migrations.
+ * Connects with `database` (from databaseUrl) and applies the pending migrations in
+ * `directory` (supabase/migrations unless a test passes a fixture folder).
  * Logs names only, never the connection string: it holds the database password.
  */
-export async function migrate(database, { log = console.log } = {}) {
+export async function migrate(
+  database,
+  { log = console.log, directory = MIGRATIONS_DIRECTORY } = {},
+) {
   log(`Connecting with ${database.name}.`);
   const { default: postgres } = await import("postgres");
   const sql = postgres(database.url, {
@@ -316,7 +320,7 @@ export async function migrate(database, { log = console.log } = {}) {
     onnotice: () => {},
   });
   try {
-    const applied = await applyPending(sql, MIGRATIONS_DIRECTORY);
+    const applied = await applyPending(sql, directory);
     log(
       applied.length
         ? `Migrations applied: ${applied.join(", ")}`
@@ -328,7 +332,11 @@ export async function migrate(database, { log = console.log } = {}) {
   }
 }
 
-async function main() {
+/**
+ * `npm run db:migrate`. `directory` is for tests/migrate-postgres.mjs, which runs this
+ * entry on a fixture folder; the command itself always uses supabase/migrations.
+ */
+export async function main(directory = MIGRATIONS_DIRECTORY) {
   const database = databaseUrl(process.env);
   if (!database) {
     console.error(
@@ -337,7 +345,7 @@ async function main() {
     process.exit(1);
   }
   try {
-    await migrate(database);
+    await migrate(database, { directory });
   } catch (error) {
     console.error(
       error instanceof MigrationError
