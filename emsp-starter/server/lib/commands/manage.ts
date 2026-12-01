@@ -31,7 +31,14 @@ import { logText } from "@/lib/server/log-error";
 import { toOcpiToken, tokenValid } from "@/lib/tokens/push";
 import type { TokenStore } from "@/lib/tokens/store";
 import { emitCommandEvent } from "./events";
-import { preAuth, type HoldResult, type PreAuth } from "./pre-auth";
+import {
+  holdError,
+  parseHoldError,
+  preAuth,
+  type HoldCode,
+  type HoldResult,
+  type PreAuth,
+} from "./pre-auth";
 import {
   FINAL_STATUSES,
   OPEN_STATUSES,
@@ -118,6 +125,12 @@ export type CommandView = {
   result: CommandResultType | CommandResponseType | null;
   /** For the driver, in English. */
   message: string;
+  /**
+   * Why a start's hold was refused (status hold_failed): a stable code for the app to
+   * word, see HOLD_CODES. Null for any other command, and for a refusal stored before
+   * the code existed.
+   */
+  holdCode: HoldCode | null;
   /** The CPO's own message, when it gave one. */
   peerMessage: string | null;
   /** For a start the charger refuses from the app: other ways to start there. */
@@ -269,7 +282,10 @@ function message(c: Command): string {
         ? "This charger doesn't accept app starts."
         : "This charger doesn't accept app stops. Stop at the charger, or unplug if your car allows it.";
     case "hold_failed":
-      return c.error || "Your payment method could not be authorised.";
+      return (
+        parseHoldError(c.error).text ||
+        "Your payment method could not be authorised."
+      );
     case "timed_out":
       return start
         ? "No answer from the charger. Check the charger before you try again."
@@ -315,6 +331,7 @@ export async function viewCommand(
     pending: (OPEN_STATUSES as readonly string[]).includes(c.status),
     result: c.result ?? c.responseResult,
     message: message(c),
+    holdCode: c.status === "hold_failed" ? parseHoldError(c.error).code : null,
     peerMessage: c.peerMessage || null,
     alternatives: await alternatives(c, deps),
     sessionId: c.sessionId,
@@ -751,7 +768,11 @@ export async function startSession(
     hold = await (deps.preAuth ?? preAuth()).hold(c);
   } catch (e) {
     console.error(`Payment hold for command ${c.id} failed: ${logText(e)}`);
-    hold = { ok: false, reason: "The payment check failed. Try again." };
+    hold = {
+      ok: false,
+      code: "error",
+      reason: "The payment check failed. Try again.",
+    };
   }
   if (!hold.ok)
     return done(
@@ -759,7 +780,7 @@ export async function startSession(
         c,
         ["claimed"],
         "hold_failed",
-        { error: hold.reason.slice(0, 300) },
+        { error: holdError(hold.code, hold.reason) },
         deps,
       )) ?? (await reread(c.id, deps)),
     );

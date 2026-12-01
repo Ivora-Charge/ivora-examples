@@ -16,8 +16,10 @@ import {
   type PaymentStore,
   type Refund,
   type RefundStatus,
+  type ReleaseReason,
   type ReserveOutcome,
   type ReviewReason,
+  type TransitionOptions,
 } from "./store";
 
 type PaymentRow = {
@@ -36,6 +38,8 @@ type PaymentRow = {
   incremental_available: boolean;
   increments: number;
   release_after: string | null;
+  /** Absent before the migration that adds it. */
+  release_reason?: ReleaseReason | null;
   cdr_id: string | null;
   cdr_currency: string | null;
   cdr_amount: number | null;
@@ -99,6 +103,7 @@ const payment = (r: PaymentRow): Payment => ({
   incrementalAvailable: r.incremental_available,
   increments: r.increments,
   releaseAfter: isoOrNull(r.release_after),
+  releaseReason: r.release_reason ?? null,
   cdrId: r.cdr_id,
   cdrCurrency: r.cdr_currency,
   cdrAmount: numOrNull(r.cdr_amount),
@@ -137,6 +142,7 @@ const COLUMNS: Record<keyof PaymentPatch, keyof PaymentRow> = {
   incrementalAvailable: "incremental_available",
   increments: "increments",
   releaseAfter: "release_after",
+  releaseReason: "release_reason",
   cdrId: "cdr_id",
   cdrCurrency: "cdr_currency",
   cdrAmount: "cdr_amount",
@@ -210,7 +216,7 @@ export class SupabasePaymentStore implements PaymentStore {
     from: readonly PaymentStatus[],
     patch: PaymentPatch,
     now: string,
-    options: { ifIncrements?: number } = {},
+    options: TransitionOptions = {},
   ) {
     const body: Record<string, unknown> = { updated_at: now };
     for (const [k, v] of Object.entries(patch))
@@ -218,6 +224,9 @@ export class SupabasePaymentStore implements PaymentStore {
     let filter = `id=${eq(id)}&status=${inList([...from])}`;
     if (options.ifIncrements !== undefined)
       filter += `&increments=eq.${options.ifIncrements}`;
+    if (options.ifUnsettled) filter += "&cdr_id=is.null&release_after=is.null";
+    if (options.ifQueued) filter += "&release_after=not.is.null";
+    if (options.ifUnqueued) filter += "&release_after=is.null";
     const [row] = await this.rest<PaymentRow[]>(
       "PATCH",
       `emsp_payments?${filter}&select=*`,
@@ -239,6 +248,12 @@ export class SupabasePaymentStore implements PaymentStore {
 
   listHeld(limit: number) {
     return this.many(`status=eq.held&order=created_at.asc&limit=${limit}`);
+  }
+
+  listPending(before: string, limit: number) {
+    return this.many(
+      `status=eq.pending&created_at=lt.${encodeURIComponent(before)}&order=created_at.asc&limit=${limit}`,
+    );
   }
 
   listReview(limit: number) {

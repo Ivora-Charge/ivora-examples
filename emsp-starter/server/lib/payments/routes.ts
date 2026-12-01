@@ -28,7 +28,7 @@ import {
 import { commandDepsOf } from "./listen";
 import { paymentDeps, type PaymentDeps } from "./registry";
 import { PaymentError } from "./settle";
-import type { Payment } from "./store";
+import { underReviewForDriver, type Payment } from "./store";
 import { handleEvent, parseEvent, verifySignature } from "./webhook";
 
 /**
@@ -63,7 +63,7 @@ export function paymentView(p: Payment) {
     stopReason: p.stopReason,
     // The app's own words for why we stopped it (hold_increment_declined, other).
     stopCode: stopCodeOf(p.stopReason),
-    underReview: p.review !== null && !p.reviewedAt,
+    underReview: underReviewForDriver(p),
     demo: isDemo(),
     createdAt: p.createdAt,
   };

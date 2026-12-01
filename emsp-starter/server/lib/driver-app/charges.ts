@@ -6,7 +6,7 @@ import type { Cdr } from "@/lib/ocpi/session-objects";
 import { cdrAmount } from "@/lib/payments/money";
 import type { PaymentDeps } from "@/lib/payments/registry";
 import { INCREMENT_DECLINED_REASON } from "@/lib/payments/settle";
-import type { Payment } from "@/lib/payments/store";
+import { underReviewForDriver, type Payment } from "@/lib/payments/store";
 import { OPEN_SESSION_STATUSES } from "@/lib/sessions/statuses";
 import { isDemo } from "@/lib/server/demo";
 import type {
@@ -194,7 +194,7 @@ export function receiptView(
     refunded: p.refundedAmount,
     paymentStatus: p.status,
     shortfall: p.shortfallAmount,
-    underReview: p.review !== null && !p.reviewedAt,
+    underReview: underReviewForDriver(p),
     stopReason: p.stopReason,
     stopCode: stopCodeOf(p.stopReason),
     demo: isDemo(),

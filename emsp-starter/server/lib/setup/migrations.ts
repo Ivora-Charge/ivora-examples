@@ -100,4 +100,8 @@ export const MIGRATIONS: readonly ShippedMigration[] = [
     file: "202611270001_ocpi_party_claims.sql",
     probe: { table: "emsp_ocpi_party_claims", column: "peer_id" },
   },
+  {
+    file: "202612010001_payment_sweep_release.sql",
+    probe: { table: "emsp_payments", column: "release_reason" },
+  },
 ];
