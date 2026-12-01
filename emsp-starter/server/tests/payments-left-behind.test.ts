@@ -23,7 +23,8 @@ import { connectToCpo } from "@/lib/ocpi/handshake";
 import { setPeerStoreForTests } from "@/lib/ocpi/registry";
 import { MemoryPeerStore, type Peer } from "@/lib/ocpi/store";
 import { paymentsPreAuth, placeHold } from "@/lib/payments/hold";
-import { listLeftBehind } from "@/lib/payments/left-behind";
+import { onPaymentEvent, type PaymentEvent } from "@/lib/payments/events";
+import { LEFT_BEHIND_LIMIT, listLeftBehind } from "@/lib/payments/left-behind";
 import { installPaymentListeners } from "@/lib/payments/listen";
 import {
   paymentDeps,
@@ -34,9 +35,15 @@ import {
 import {
   ENDED_START_WAIT_MS,
   releaseForReview,
+  settleCdr,
   sweepPayments,
 } from "@/lib/payments/settle";
-import { MemoryPaymentStore, type PaymentStore } from "@/lib/payments/store";
+import { paymentView } from "@/lib/payments/routes";
+import {
+  MemoryPaymentStore,
+  underReviewForDriver,
+  type PaymentStore,
+} from "@/lib/payments/store";
 import {
   stripeClient,
   type PaymentIntent,
@@ -607,11 +614,155 @@ describe("a held payment whose start ended without a session", () => {
     const p = await paymentOf(c.id);
     await realStripe.capture(p.paymentIntentId!, 700, "dashboard-capture-0001");
     expect(await sweepAt(WAIT_MIN + 1)).toEqual(NOTHING);
+    // Captured with no CDR: for a person, as the webhook records it, and no longer a
+    // hold the sweep took.
     expect(await paymentOf(c.id)).toMatchObject({
       status: "captured",
       capturedAmount: 700,
+      review: "refund_outside",
+      reviewedAt: null,
+      releaseAfter: null,
+      releaseReason: null,
+      cdrId: null,
     });
     expect(stripe.intent(p.paymentIntentId!)!.status).toBe("succeeded");
+    expect(audited("payment.captured")[0].details).toMatchObject({
+      amount: 700,
+      source: "stripe",
+    });
+  });
+
+  /**
+   * The sweep looked for a CDR twice (before and after it queued the release) and
+   * found none: the CDR came right after. Later reads find it.
+   */
+  const sweepLookedBeforeTheCdr = () => {
+    let looks = 0;
+    return new Proxy(sessions, {
+      get(target, prop, receiver) {
+        if (prop !== "findCdrsByCommand")
+          return Reflect.get(target, prop, receiver);
+        return async (commandId: string) =>
+          ++looks <= 2 ? [] : target.findCdrsByCommand(commandId);
+      },
+    });
+  };
+
+  it("records the CDR when the sweep's cancel and the CDR's capture meet and the cancel wins", async () => {
+    const c = await leftBehind("failed");
+    const cdr = await storeCdr(c);
+    const events: PaymentEvent[] = [];
+    const off = onPaymentEvent((e) => void events.push(e));
+    // The CDR's capture is on its way to Stripe when the sweep cancels the hold and
+    // records the release: Stripe then refuses the capture.
+    let swept: unknown;
+    const meeting: StripeApi = {
+      ...realStripe,
+      capture: async (id, amount, key) => {
+        swept = await sweepAt(WAIT_MIN + 1, {
+          sessions: sweepLookedBeforeTheCdr(),
+        });
+        expect(await paymentOf(c.id)).toMatchObject({
+          status: "released",
+          review: "sweep_released",
+          cdrId: null,
+        });
+        return realStripe.capture(id, amount, key);
+      },
+    };
+    const settled = await settleCdr(
+      cdr,
+      deps({ stripe: meeting, now: inMinutes(WAIT_MIN + 1) }),
+    );
+    off();
+    expect(swept).toEqual(RELEASED);
+    // Nothing was charged, and the CDR is on the payment with what it asked: for a
+    // person, as for any CDR whose hold is gone.
+    const p = await paymentOf(c.id);
+    expect(settled).toEqual(p);
+    expect(p).toMatchObject({
+      status: "released",
+      capturedAmount: 0,
+      cdrId: cdr.id,
+      cdrAmount: 600,
+      cdrCurrency: "EUR",
+      shortfallAmount: 600,
+      review: "hold_expired",
+      reviewedAt: null,
+    });
+    expect(stripe.intent(p.paymentIntentId!)!.status).toBe("canceled");
+    expect(cancels()).toHaveLength(1);
+    // The driver hears of the review that concerns them, once.
+    expect(events.filter((e) => e.type === "payment.review")).toHaveLength(1);
+    expect(paymentView(p).underReview).toBe(true);
+    // Settling the same CDR again changes nothing.
+    expect(await settleCdr(cdr, deps())).toEqual(p);
+    expect(await sweepAt(WAIT_MIN + 2)).toEqual(NOTHING);
+    expect(await paymentOf(c.id)).toEqual(p);
+  });
+
+  it("records the capture from the CDR when they meet and the capture wins", async () => {
+    const c = await leftBehind("failed");
+    const cdr = await storeCdr(c);
+    // Stripe has captured, and the answer is not written yet when the sweep's cancel
+    // is refused: the sweep records the capture from the CDR, not as one made outside.
+    let swept: unknown;
+    const meeting: StripeApi = {
+      ...realStripe,
+      capture: async (id, amount, key) => {
+        const pi = await realStripe.capture(id, amount, key);
+        swept = await sweepAt(WAIT_MIN + 1, {
+          sessions: sweepLookedBeforeTheCdr(),
+        });
+        return pi;
+      },
+    };
+    const settled = await settleCdr(
+      cdr,
+      deps({ stripe: meeting, now: inMinutes(WAIT_MIN + 1) }),
+    );
+    const p = await paymentOf(c.id);
+    expect(settled).toEqual(p);
+    expect(p).toMatchObject({
+      status: "captured",
+      capturedAmount: 600,
+      cdrId: cdr.id,
+      cdrAmount: 600,
+      review: null,
+      releaseAfter: null,
+      releaseReason: null,
+      shortfallAmount: null,
+    });
+    expect(swept).toEqual(NOTHING);
+    expect(stripe.intent(p.paymentIntentId!)!.status).toBe("succeeded");
+    expect(audited("payment.captured")).toHaveLength(1);
+    expect(audited("payment.released")).toHaveLength(0);
+  });
+
+  it("is the admin's to review, not the driver's: no underReview, no payment.review event", async () => {
+    const c = await leftBehind("not_supported");
+    const events: PaymentEvent[] = [];
+    const off = onPaymentEvent((e) => void events.push(e));
+    expect(await sweepAt(WAIT_MIN + 1)).toEqual(RELEASED);
+    off();
+    const p = await paymentOf(c.id);
+    expect(p).toMatchObject({ review: "sweep_released", reviewedAt: null });
+    // In the admin's To review list.
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+    // Not under review for the driver, and the app is only told of the release.
+    expect(paymentView(p).underReview).toBe(false);
+    expect(underReviewForDriver(p)).toBe(false);
+    expect(events.map((e) => e.type)).toEqual(["payment.released"]);
+    // Any other reason is the driver's business too, until it is reviewed.
+    expect(underReviewForDriver({ review: "dispute", reviewedAt: null })).toBe(
+      true,
+    );
+    expect(
+      underReviewForDriver({ review: "dispute", reviewedAt: p.updatedAt }),
+    ).toBe(false);
+    expect(underReviewForDriver({ review: null, reviewedAt: null })).toBe(
+      false,
+    );
   });
 
   it("releases once when an admin releases by hand and the sweep runs too", async () => {
@@ -954,5 +1105,41 @@ describe("the read-only report of holds left behind", () => {
     expect(await listLeftBehind(deps({ now: inMinutes(5) }))).toHaveLength(1);
     await storeCdr(withCdr);
     expect(await listLeftBehind(deps({ now: inMinutes(5) }))).toEqual([]);
+  });
+
+  it("leaves out a hold past its expiry, which the sweep marks expired", async () => {
+    const c = await leftBehind("failed");
+    const p = await paymentOf(c.id);
+    const expiry = (Date.parse(p.holdExpiresAt!) - Date.now()) / MINUTE;
+    expect(expiry).toBeGreaterThan(WAIT_MIN);
+    expect(
+      await listLeftBehind(deps({ now: inMinutes(expiry - 1) })),
+    ).toHaveLength(1);
+    expect(await listLeftBehind(deps({ now: inMinutes(expiry + 1) }))).toEqual(
+      [],
+    );
+  });
+
+  it("reads no more than one pass of the sweep does", async () => {
+    await leftBehind("failed");
+    expect(LEFT_BEHIND_LIMIT).toBe(100);
+    const asked: [string, unknown][] = [];
+    const counting = new Proxy(flaky(payments), {
+      get(target, prop, receiver) {
+        const v = Reflect.get(target, prop, receiver);
+        if (prop !== "listHeld" && prop !== "listPending") return v;
+        return async (...args: unknown[]) => {
+          asked.push([String(prop), args.at(-1)]);
+          return (v as (...a: unknown[]) => unknown)(...args);
+        };
+      },
+    });
+    expect(
+      await listLeftBehind(deps({ payments: counting, now: inMinutes(5) })),
+    ).toHaveLength(1);
+    expect(asked).toEqual([
+      ["listHeld", LEFT_BEHIND_LIMIT],
+      ["listPending", LEFT_BEHIND_LIMIT],
+    ]);
   });
 });

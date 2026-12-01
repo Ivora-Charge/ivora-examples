@@ -185,7 +185,15 @@ async function syncFromStripe(
   deps: PaymentDeps,
 ): Promise<Payment> {
   if (p.status !== "held") return p;
-  if (pi.status === "succeeded")
+  if (pi.status === "succeeded") {
+    // As the webhook records it (lib/payments/webhook.ts). With the start's CDR: a
+    // capture of ours that is not written yet, recorded from the CDR.
+    const cdrs = await deps.sessions.findCdrsByCommand(p.commandId);
+    const cdr = p.cdrId
+      ? cdrs.find((c) => c.id === p.cdrId)
+      : cdrs.find((c) => !c.cdr.credit);
+    if (cdr) return (await settleCdr(cdr, deps, pi)) ?? p;
+    // No CDR: captured outside the CDR flow (the Dashboard, say). For a person.
     return (
       await move(
         p,
@@ -194,18 +202,16 @@ async function syncFromStripe(
           status: "captured",
           capturedAmount: pi.amount_received,
           releaseAfter: null,
+          review: "refund_outside",
+          reviewedAt: null,
           ...unqueued(p),
-          // No CDR recorded: captured outside the CDR flow (the Dashboard, say), like
-          // the webhook's own record of it. For a person.
-          ...(p.cdrId
-            ? {}
-            : { review: "refund_outside" as const, reviewedAt: null }),
         },
         deps,
         "payment.captured",
         { amount: pi.amount_received, source: "stripe" },
       )
     ).payment;
+  }
   if (pi.status === "canceled")
     return (
       await move(
