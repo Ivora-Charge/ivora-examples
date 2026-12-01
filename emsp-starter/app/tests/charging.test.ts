@@ -21,6 +21,7 @@ import {
   requestId,
   startProblem,
   type CommandView,
+  type StartProblem,
 } from "../src/lib/charging";
 import {
   createDemoCharging,
@@ -425,6 +426,50 @@ describe("words and formats for charging", () => {
       startProblem(command({ pending: true, status: "accepted" })),
     ).toBeNull();
     expect(startProblem(command({}))).toBeNull();
+  });
+
+  it("words each refused hold by its code, and only a real refusal blames the card", () => {
+    const held = (holdCode?: CommandView["holdCode"]) =>
+      startProblem(command({ status: "hold_failed", result: null, holdCode }));
+    expect(held("paused")).toBe("paused");
+    expect(held("not_set_up")).toBe("notSetUp");
+    expect(held("no_card")).toBe("noCard");
+    expect(held("account_blocked")).toBe("blocked");
+    expect(held("currency")).toBe("currency");
+    expect(held("error")).toBe("payError");
+    expect(held("authentication_required")).toBe("cardAuth");
+    expect(held("expired_card")).toBe("cardExpired");
+    expect(held("card_declined")).toBe("card");
+    // An older server sends no code; a newer one may send a code this app lacks.
+    expect(held(undefined)).toBe("card");
+    expect(held(null)).toBe("card");
+    expect(held("brand_new" as never)).toBe("card");
+  });
+
+  it("gives each hold problem its own words: paused has no Wallet link, no card claim", () => {
+    const en = createI18n("en-IE");
+    const words = (p: StartProblem) => en.t(`start.problem.${p}`);
+    const all: StartProblem[] = [
+      "card",
+      "cardAuth",
+      "cardExpired",
+      "paused",
+      "notSetUp",
+      "noCard",
+      "blocked",
+      "currency",
+      "payError",
+    ];
+    expect(new Set(all.map(words)).size).toBe(all.length);
+    expect(words("paused")).toBe(
+      "Payments are paused on this network right now. Nothing was charged; try again later.",
+    );
+    for (const p of ["paused", "notSetUp", "currency", "payError"] as const) {
+      expect(words(p)).not.toMatch(/Wallet|card/i);
+    }
+    expect(words("card")).toMatch(/wasn't approved/);
+    for (const p of all.filter((x) => x !== "card"))
+      expect(words(p)).not.toMatch(/wasn't approved/);
   });
 
   it("follows a charge from starting to finished", () => {

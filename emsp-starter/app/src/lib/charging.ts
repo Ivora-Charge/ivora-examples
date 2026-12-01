@@ -16,6 +16,18 @@ export type CommandStatus =
   | "timed_out"
   | "hold_failed";
 
+/** The server's codes for a refused hold; an unknown (newer) code reads as the card's. */
+export type HoldCode =
+  | "paused"
+  | "not_set_up"
+  | "no_card"
+  | "account_blocked"
+  | "currency"
+  | "error"
+  | "authentication_required"
+  | "expired_card"
+  | "card_declined";
+
 export type CommandView = {
   id: string;
   type: "START_SESSION" | "STOP_SESSION";
@@ -27,6 +39,12 @@ export type CommandView = {
   result: string | null;
   /** The server's words, in English; the app shows its own (startProblem). */
   message: string;
+  /**
+   * Why a start's payment hold was refused (status hold_failed), as the server's stable
+   * code. Absent from an older server and null when there is none: the app then says
+   * the card was not approved.
+   */
+  holdCode?: HoldCode | null;
   peerMessage: string | null;
   /** Other ways to start at a charger that refuses app starts. */
   alternatives: "RFID"[];
@@ -224,11 +242,42 @@ export function phaseOf(
  * English only. A refused card is never told as a charger fault, nor the other way.
  */
 export type StartProblem =
-  "card" | "notSupported" | "occupied" | "inoperative" | "timedOut" | "failed";
+  | "card"
+  | "cardAuth"
+  | "cardExpired"
+  | "paused"
+  | "notSetUp"
+  | "noCard"
+  | "blocked"
+  | "currency"
+  | "payError"
+  | "notSupported"
+  | "occupied"
+  | "inoperative"
+  | "timedOut"
+  | "failed";
+
+/**
+ * Only a real refusal by the card network says the card was not approved; every other
+ * hold code was refused before the card was tried. No code, or one this app does not
+ * know, keeps the card wording.
+ */
+const HOLD_PROBLEM: Record<HoldCode, StartProblem> = {
+  paused: "paused",
+  not_set_up: "notSetUp",
+  no_card: "noCard",
+  account_blocked: "blocked",
+  currency: "currency",
+  error: "payError",
+  authentication_required: "cardAuth",
+  expired_card: "cardExpired",
+  card_declined: "card",
+};
 
 export function startProblem(c: CommandView): StartProblem | null {
   if (c.pending || c.status === "succeeded") return null;
-  if (c.status === "hold_failed") return "card";
+  if (c.status === "hold_failed")
+    return (c.holdCode && HOLD_PROBLEM[c.holdCode]) || "card";
   if (c.status === "not_supported") return "notSupported";
   if (c.status === "timed_out" || c.result === "TIMEOUT") return "timedOut";
   if (c.result === "EVSE_OCCUPIED") return "occupied";
