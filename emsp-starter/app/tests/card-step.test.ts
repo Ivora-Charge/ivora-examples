@@ -1,59 +1,70 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { cardStep } from "../src/lib/card-step";
-import { config } from "../src/lib/config";
+import { describe, expect, it } from "vitest";
+import { cardStep, returnPath, withReturnedCard } from "../src/lib/card-step";
 
 describe("what a driver's cards allow before a start", () => {
   const paying = { isDefault: true };
   const spare = { isDefault: false };
 
-  it("starts when a card pays for charging, on every build", () => {
-    for (const canAddCard of [true, false])
-      expect(cardStep([spare, paying], canAddCard)).toBe("ready");
+  it("starts when a card pays for charging", () => {
+    expect(cardStep([spare, paying])).toBe("ready");
   });
 
-  it("sends the phone apps to Wallet, which can add or choose a card", () => {
-    expect(cardStep([], true)).toBe("wallet");
-    expect(cardStep([spare], true)).toBe("wallet");
+  it("adds a card when there is none", () => {
+    expect(cardStep([])).toBe("add");
   });
 
-  it("never sends a web driver without a card to Wallet: it cannot add one", () => {
-    expect(cardStep([], false)).toBe("phoneApp");
-  });
-
-  it("sends a web driver to Wallet to choose among saved cards", () => {
-    expect(cardStep([spare, spare], false)).toBe("wallet");
+  it("chooses among saved cards when none pays", () => {
+    expect(cardStep([spare, spare])).toBe("choose");
   });
 });
 
-describe("the phone app links", () => {
-  afterEach(() => void vi.unstubAllEnvs());
+describe("where Stripe's page comes back to", () => {
+  it("is this page, with its own query and without an earlier return's", () => {
+    expect(returnPath({ pathname: "/wallet", search: "" })).toBe("/wallet");
+    expect(
+      returnPath({
+        pathname: "/wallet",
+        search: "?card=added&checkout=cs_test_1",
+      }),
+    ).toBe("/wallet");
+    expect(
+      returnPath({
+        pathname: "/charge/abc_-1",
+        search: "?evse=E1&card=cancelled&base=2&ids=ZZ*MCK*E1%2CZZ*MCK*E2",
+      }),
+    ).toBe("/charge/abc_-1?evse=E1&base=2&ids=ZZ*MCK*E1%2CZZ*MCK*E2");
+  });
+});
 
-  it("has none unless configured", () => {
-    vi.stubEnv("EXPO_PUBLIC_IOS_APP_URL", "");
-    vi.stubEnv("EXPO_PUBLIC_ANDROID_APP_URL", "  ");
-    expect(config.iosAppUrl).toBeUndefined();
-    expect(config.androidAppUrl).toBeUndefined();
+describe("the cards after a return from Stripe's page", () => {
+  const card = (id: string, isDefault = false) => ({
+    id,
+    brand: "visa",
+    last4: "4242",
+    expMonth: 12,
+    expYear: 2099,
+    isDefault,
   });
 
-  it("takes each store's https address on its own", () => {
-    vi.stubEnv("EXPO_PUBLIC_IOS_APP_URL", " https://apps.example/ios ");
-    vi.stubEnv("EXPO_PUBLIC_ANDROID_APP_URL", "");
-    expect(config.iosAppUrl).toBe("https://apps.example/ios");
-    expect(config.androidAppUrl).toBeUndefined();
-    vi.stubEnv("EXPO_PUBLIC_ANDROID_APP_URL", "HTTPS://apps.example/android");
-    expect(config.androidAppUrl).toBe("HTTPS://apps.example/android");
-  });
-
-  it("ignores anything that is not https", () => {
-    for (const url of [
-      "http://apps.example/ios",
-      "javascript:alert(1)",
-      "apps.example/ios",
-    ]) {
-      vi.stubEnv("EXPO_PUBLIC_IOS_APP_URL", url);
-      vi.stubEnv("EXPO_PUBLIC_ANDROID_APP_URL", url);
-      expect(config.iosAppUrl).toBeUndefined();
-      expect(config.androidAppUrl).toBeUndefined();
-    }
+  it("lists the saved card and the card that pays, over a list read before", () => {
+    const saved = card("pm_new", true);
+    const result = {
+      state: "saved" as const,
+      card: saved,
+      defaultPaymentMethodId: "pm_new",
+    };
+    expect(withReturnedCard([], result)).toEqual([saved]);
+    expect(withReturnedCard([card("pm_new")], result)).toEqual([saved]);
+    expect(withReturnedCard([card("pm_old", true)], null)).toEqual([
+      card("pm_old", true),
+    ]);
+    // The driver had a card that pays: it still does.
+    expect(
+      withReturnedCard([card("pm_old", true)], {
+        ...result,
+        card: card("pm_new"),
+        defaultPaymentMethodId: "pm_old",
+      }),
+    ).toEqual([card("pm_old", true), card("pm_new")]);
   });
 });

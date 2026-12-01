@@ -108,6 +108,16 @@ export type CardSetup = {
   publishableKey: string | null;
 };
 
+/** Stripe's hosted page that adds a card on the web (`url`); none in demo mode. */
+export type CardCheckout = { mode: "demo" | "live"; url: string | null };
+
+/** Back from Stripe's page: whether the card is saved, and which card pays. */
+export type CardCheckoutResult = {
+  state: "saved" | "open" | "expired";
+  card: Card | null;
+  defaultPaymentMethodId: string | null;
+};
+
 export type Quote = {
   currency: string;
   /** The hold before the start, or null when this network takes no app payments in it. */

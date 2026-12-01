@@ -107,3 +107,39 @@ for (const [code, status, expected] of [
     ).toBeEnabled();
   });
 }
+
+// Adding a charger whose first password fails: say the password wasn't set,
+// never that the charger (which was never asked) didn't confirm it.
+for (const [code, expected] of [
+  ["something_new", /The new password wasn't set\. Choose/],
+  ["password_unconfirmed", /Ivora didn't confirm the new password/],
+] as const) {
+  test(`a failed first password (${code}) while adding a charger`, async ({
+    page,
+  }) => {
+    await page.goto("/commission");
+    await page.getByLabel("Existing location").selectOption({ index: 1 });
+    await page.getByRole("button", { name: "Use this location" }).click();
+    await page.route("**/api/chargers", async (route) => {
+      const res = await route.fetch();
+      const body = await res.json();
+      await route.fulfill({
+        response: res,
+        json: {
+          ...body,
+          password: null,
+          qr: { ...body.qr, password: null },
+          passwordError: { error: code, message: `${code} message` },
+        },
+      });
+    });
+    await page.getByRole("button", { name: "Add charger" }).click();
+    const alert = page.getByRole("alert").filter({ hasText: code });
+    await expect(alert).toContainText(expected);
+    await expect(alert).not.toContainText("charger didn't confirm");
+    await expect(alert).not.toContainText("Check the value you entered");
+    await expect(
+      page.getByRole("button", { name: "Set a new password" }),
+    ).toBeEnabled();
+  });
+}

@@ -1,14 +1,13 @@
 import { router, useLocalSearchParams } from "expo-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
-import { canAddCard } from "../../components/AddCard";
+import { AddCard, addCardHere } from "../../components/AddCard";
 import { useAuth } from "../../components/AuthProvider";
 import { Choice, ChoiceGroup } from "../../components/Choice";
 import { EvseIdText } from "../../components/ChargerList";
 import { Button } from "../../components/Controls";
 import { StatusGlyph } from "../../components/Icon";
 import { Card, Fact, Notice, Page } from "../../components/Page";
-import { CardBeforeSignIn, PhoneAppLinks } from "../../components/PhoneApp";
 import { i18n, t } from "../../i18n";
 import {
   ApiError,
@@ -17,11 +16,13 @@ import {
   getQuote,
   startCharge,
 } from "../../lib/api";
-import { cardStep } from "../../lib/card-step";
+import { cardReturnNotice, useCardReturn } from "../../lib/card-return";
+import { cardStep, withReturnedCard } from "../../lib/card-step";
 import { cardLabel, problemText } from "../../lib/charge-words";
 import {
   oneRequest,
   startProblem,
+  type CardCheckoutResult,
   type Card as SavedCard,
   type Quote,
 } from "../../lib/charging";
@@ -77,18 +78,27 @@ export default function ConfirmCharge() {
   const [quote, setQuote] = useState<Quote | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  // "Check for my card", after saving one in the phone app.
-  const [checking, setChecking] = useState(false);
-  const [checked, setChecked] = useState<"" | "stillNone" | "failed">("");
+  // What "Add a card" said, in demo mode or when it failed.
+  const [cardNote, setCardNote] = useState<{
+    kind: "error" | "info";
+    text: string;
+  } | null>(null);
   // One request ID per start: a double tap or a retry returns the same start.
   const request = useState(oneRequest)[0];
+  // The card a return from Stripe's page saved, over any list read before it.
+  const returned = useRef<CardCheckoutResult | null>(null);
 
   useEffect(() => {
     if (!token) return;
     let live = true;
     Promise.all([getLocation(id), getCards(token)]).then(
       ([location, cards]) =>
-        live && setLoad({ state: "ready", location, cards }),
+        live &&
+        setLoad({
+          state: "ready",
+          location,
+          cards: withReturnedCard(cards, returned.current),
+        }),
       (e: unknown) =>
         live &&
         setLoad({
@@ -171,20 +181,23 @@ export default function ConfirmCharge() {
     };
   }, [token, id, choice?.evseUid, choice?.connectorId]);
 
-  const checkCards = async () => {
-    if (!token) return;
-    setChecking(true);
-    setChecked("");
-    try {
-      const cards = await getCards(token);
-      setLoad((l) => (l.state === "ready" ? { ...l, cards } : l));
-      if (!cards.length) setChecked("stillNone");
-    } catch {
-      setChecked("failed");
-    } finally {
-      setChecking(false);
-    }
-  };
+  // Back from Stripe's page (the web build): the cards again, with the new one.
+  const back = useCardReturn(token, (result) => {
+    returned.current = result;
+    const update = (cards: SavedCard[]) =>
+      setLoad((l) =>
+        l.state === "ready"
+          ? { ...l, cards: withReturnedCard(cards, result) }
+          : l,
+      );
+    setLoad((l) =>
+      l.state === "ready"
+        ? { ...l, cards: withReturnedCard(l.cards, result) }
+        : l,
+    );
+    if (token) getCards(token).then(update, () => {});
+  });
+  const backNotice = cardReturnNotice(back);
 
   const start = async (hasCard: boolean) => {
     if (!token || !choice) return;
@@ -234,7 +247,6 @@ export default function ConfirmCharge() {
     return (
       <Page title={t("confirm.title")}>
         <Notice kind="info">{t("confirm.signIn")}</Notice>
-        <CardBeforeSignIn />
         <Button
           label={t("detail.signInToCharge")}
           onPress={() => router.push("/account")}
@@ -259,8 +271,11 @@ export default function ConfirmCharge() {
     );
 
   const card = load.cards.find((x) => x.isDefault);
-  const step = cardStep(load.cards, canAddCard);
-  const walletLabel = canAddCard ? t("wallet.addOrChoose") : t("wallet.choose");
+  const step = cardStep(load.cards);
+  // On the web a driver with no card adds one here; the phone apps do it in Wallet.
+  const addHere = step === "add" && addCardHere;
+  const walletLabel =
+    step === "add" ? t("wallet.addOrChoose") : t("wallet.choose");
   const price = (() => {
     const e = load.location.evses.find((x) => x.uid === choice?.evseUid);
     const x = e?.connectors.find((y) => y.id === choice?.connectorId);
@@ -356,6 +371,11 @@ export default function ConfirmCharge() {
         </ChoiceGroup>
       </Card>
 
+      {backNotice && (
+        <Notice kind={backNotice.kind} testID="confirm-card-return">
+          {backNotice.text}
+        </Notice>
+      )}
       <Card title={t("confirm.payment")} icon="card">
         <Fact
           label={t("detail.price")}
@@ -432,7 +452,32 @@ export default function ConfirmCharge() {
             </Text>
           )}
         </View>
-        {step !== "phoneApp" && (
+        {addHere ? (
+          <>
+            {cardNote && (
+              <Notice kind={cardNote.kind} testID="confirm-add-card-note">
+                {cardNote.text}
+              </Notice>
+            )}
+            <AddCard
+              token={token!}
+              variant="primary"
+              onDone={() =>
+                setCardNote({ kind: "info", text: t("wallet.demoAdd") })
+              }
+              onError={(text) => setCardNote({ kind: "error", text })}
+            />
+            <Text
+              style={[
+                type.body,
+                { color: c.muted, fontSize: fs(fontSize.sm + 1) },
+              ]}
+              testID="confirm-add-card-where"
+            >
+              {t("card.onStripe")}
+            </Text>
+          </>
+        ) : (
           <Button
             label={card ? t("confirm.changeCard") : walletLabel}
             variant="secondary"
@@ -451,62 +496,12 @@ export default function ConfirmCharge() {
           {error}
         </Notice>
       ) : null}
-      {step === "phoneApp" ? (
-        // No Wallet button here: on the web it could not add a card either.
-        <>
-          <Notice
-            kind="info"
-            title={t("phoneApp.noCardTitle")}
-            testID="confirm-phone-app"
-          >
-            <Text
-              style={[
-                type.body,
-                { color: c.text, fontSize: fs(fontSize.sm + 1) },
-              ]}
-            >
-              {t("phoneApp.noCardBody", {
-                email: auth.state === "signedIn" ? auth.driver.email : "",
-              })}
-            </Text>
-            <PhoneAppLinks />
-            {/* Always on the page, even empty: screen readers announce what
-                changes in a live region, not a region that arrives with its words.
-                A View, because React Native maps aria-live on View (to
-                accessibilityLiveRegion), not on Text. */}
-            <View
-              aria-live="polite"
-              style={checked ? undefined : styles.empty}
-              testID="confirm-card-check-live"
-            >
-              {checked ? (
-                <Text
-                  style={[
-                    type.strong,
-                    { color: c.text, fontSize: fs(fontSize.sm + 1) },
-                  ]}
-                  testID="confirm-card-check"
-                >
-                  {checked === "stillNone"
-                    ? t("phoneApp.stillNone")
-                    : t("phoneApp.checkFailed")}
-                </Text>
-              ) : null}
-            </View>
-          </Notice>
-          <Button
-            label={t("phoneApp.check")}
-            icon="card"
-            busy={checking}
-            onPress={() => void checkCards()}
-            testID="confirm-check-card"
-          />
-        </>
-      ) : (
+      {/* No card yet on the web: "Add a card" above is the one way on. */}
+      {!addHere && (
         <>
           {!card && (
             <Notice kind="info">
-              {canAddCard ? t("confirm.needCard") : t("confirm.chooseCard")}
+              {step === "add" ? t("confirm.needCard") : t("confirm.chooseCard")}
             </Notice>
           )}
           <Button
@@ -524,6 +519,4 @@ export default function ConfirmCharge() {
 
 const styles = StyleSheet.create({
   gap: { gap: space.xs + 2 },
-  // Out of the flow, so the empty region adds no gap under the notice's words.
-  empty: { position: "absolute" },
 });
