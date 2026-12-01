@@ -69,6 +69,21 @@ export const isPartyOfPeer = (
       trustedParties(peer).some((c) => sameParty(c, p))
     : peer.roles.some((r) => sameParty(party(r), p));
 
+/**
+ * The parties a peer holds, so that no two peers hold one: nothing unless it is
+ * registered; then a direct peer's roles, or a hub's HUB role and trusted parties. The
+ * database keeps the same rule in emsp_ocpi_party_claims (a unique claim per party).
+ */
+export function claimedParties(
+  peer: Pick<Peer, "status" | "roles" | "hubParties">,
+): Party[] {
+  if (peer.status !== "registered") return [];
+  const roles = isHubPeer(peer)
+    ? peer.roles.filter((r) => r.role === "HUB")
+    : peer.roles;
+  return [...roles.map(party), ...trustedParties(peer)];
+}
+
 /** Most `offered` parties kept for one hub (trusted ones are not counted). */
 export const MAX_OFFERED = 500;
 

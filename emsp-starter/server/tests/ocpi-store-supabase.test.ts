@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { peerStore, setPeerStoreForTests } from "@/lib/ocpi/registry";
-import { MemoryPeerStore } from "@/lib/ocpi/store";
+import { MemoryPeerStore, PartyClaimedError } from "@/lib/ocpi/store";
 import { SupabasePeerStore } from "@/lib/ocpi/store-supabase";
 import { LIVE_ENV } from "./support/network";
 
@@ -40,6 +40,27 @@ describe("Supabase peer store (PostgREST)", () => {
     KEY,
     transport,
   );
+
+  it("turns the database's unique-claim refusal (23505) into PartyClaimedError", async () => {
+    replies.push(
+      Response.json(
+        {
+          code: "23505",
+          message: "party already claimed by another peer",
+        },
+        { status: 409 },
+      ),
+    );
+    await expect(
+      store.updatePeer(ROW.id, { roles: [] }, "registered"),
+    ).rejects.toBeInstanceOf(PartyClaimedError);
+    replies.push(
+      Response.json({ code: "XX000", message: "x" }, { status: 500 }),
+    );
+    await expect(
+      store.updatePeer(ROW.id, { roles: [] }, "registered"),
+    ).rejects.not.toBeInstanceOf(PartyClaimedError);
+  });
 
   it("authenticates as the service role, sending the key as apikey", async () => {
     replies.push(Response.json([ROW]));

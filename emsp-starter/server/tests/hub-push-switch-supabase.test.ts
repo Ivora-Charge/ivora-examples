@@ -55,7 +55,12 @@ afterEach(() => {
 async function addHub(
   on: PGlite,
   id: string,
-  { ciphertext = "v1:x", parties = [] as string[], roles = ["HUB"] } = {},
+  {
+    ciphertext = "v1:x",
+    parties = [] as string[],
+    roles = ["HUB"],
+    partyId = "HUB",
+  } = {},
 ) {
   await on.query(
     `insert into public.emsp_ocpi_peers
@@ -74,7 +79,7 @@ async function addHub(
         roles.map((role) => ({
           role,
           country_code: "ZZ",
-          party_id: "HUB",
+          party_id: partyId,
           business_details: { name: "Hub" },
         })),
       ),
@@ -354,7 +359,8 @@ describe("hub push mode switch on PGlite", () => {
 
   it("refuses a peer that is not a roaming hub, and writes nothing", async () => {
     const cpo = randomUUID();
-    await addHub(db, cpo, { roles: ["CPO"] });
+    // Its own party: one party belongs to one peer (202611270001_ocpi_party_claims).
+    await addHub(db, cpo, { roles: ["CPO"], partyId: "CPO" });
     await tokens.insertToken(token("0A0B0C01"));
     await db.query("delete from public.emsp_token_pushes");
     const peer = (await peers.getPeer(cpo))!;

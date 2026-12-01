@@ -96,4 +96,8 @@ export const MIGRATIONS: readonly ShippedMigration[] = [
     file: "202611260001_driver_last_sign_in.sql",
     probe: { table: "emsp_drivers", column: "last_sign_in_at" },
   },
+  {
+    file: "202611270001_ocpi_party_claims.sql",
+    probe: { table: "emsp_ocpi_party_claims", column: "peer_id" },
+  },
 ];

@@ -1,5 +1,6 @@
 import "server-only";
 import {
+  DatabaseRequestError,
   eq,
   supabaseRest,
   type SupabaseTransport,
@@ -17,7 +18,7 @@ import type {
   PeerStore,
   RefusalNote,
 } from "./store";
-import { MAX_REFUSED, tokenActive } from "./store";
+import { MAX_REFUSED, PartyClaimedError, tokenActive } from "./store";
 import type { Party } from "./types";
 
 type PeerRow = {
@@ -159,11 +160,19 @@ export class SupabasePeerStore implements PeerStore {
       `id=${eq(id)}` +
       (ifStatus ? `&status=${eq(ifStatus)}` : "") +
       (ifRev !== undefined ? `&rev=eq.${Math.trunc(ifRev)}` : "");
-    const rows = await this.rest<PeerRow[]>(
-      "PATCH",
-      `emsp_ocpi_peers?${filter}`,
-      body,
-    );
+    let rows: PeerRow[];
+    try {
+      rows = await this.rest<PeerRow[]>(
+        "PATCH",
+        `emsp_ocpi_peers?${filter}`,
+        body,
+      );
+    } catch (e) {
+      // The unique claim per party (202611270001): the whole write was rolled back.
+      if (e instanceof DatabaseRequestError && e.code === "23505")
+        throw new PartyClaimedError();
+      throw e;
+    }
     return rows[0] ? toPeer(rows[0]) : null;
   }
 
