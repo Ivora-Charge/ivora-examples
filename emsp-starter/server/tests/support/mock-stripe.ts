@@ -13,6 +13,7 @@
  * - `pm_card_noincrement`: authorises; incremental authorization unavailable.
  * - `pm_card_declined`: 402 card_declined.
  * - `pm_card_insufficient`: 402 card_declined, decline_code insufficient_funds.
+ * - `pm_card_expired`: 402 expired_card.
  * - `pm_card_sca`: 402 authentication_required (off-session 3-D Secure).
  */
 type Json = Record<string, unknown>;
@@ -278,7 +279,9 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
           ) === "if_available",
         refunded: 0,
       };
-      if (["declined", "insufficient", "sca"].includes(card.behaviour)) {
+      if (
+        ["declined", "insufficient", "sca", "expired"].includes(card.behaviour)
+      ) {
         pi.status =
           card.behaviour === "sca"
             ? "requires_action"
@@ -290,7 +293,9 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
           "card_error",
           card.behaviour === "sca"
             ? "authentication_required"
-            : "card_declined",
+            : card.behaviour === "expired"
+              ? "expired_card"
+              : "card_declined",
           {
             decline_code:
               card.behaviour === "insufficient"

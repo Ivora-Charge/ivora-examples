@@ -728,13 +728,19 @@ describe("the pre-authorization hook", () => {
   it("sends nothing when the hold is refused", async () => {
     nextHold = {
       ok: false,
+      code: "card_declined",
       reason: "Your card was declined. Use another card.",
     };
     const { command } = await start();
     expect(command).toMatchObject({
       status: "hold_failed",
       message: "Your card was declined. Use another card.",
+      holdCode: "card_declined",
     });
+    // The stored text carries the code; the view's words do not.
+    expect((await commands.get(command.id))!.error).toBe(
+      "[card_declined] Your card was declined. Use another card.",
+    );
     expect(cpo.state.commands).toEqual([]);
   });
 
@@ -744,6 +750,7 @@ describe("the pre-authorization hook", () => {
     expect(command).toMatchObject({
       status: "hold_failed",
       message: "The payment check failed. Try again.",
+      holdCode: "error",
     });
     expect(cpo.state.commands).toEqual([]);
     expect(releases).toEqual([{ id: command.id, uncertain: false }]);

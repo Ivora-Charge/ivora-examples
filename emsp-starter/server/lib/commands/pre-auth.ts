@@ -14,8 +14,53 @@ import type { Command } from "./store";
  */
 export type HoldResult =
   | { ok: true; reference: string | null }
-  /** `reason` is shown to the driver: say what to do, never card data. */
-  | { ok: false; reason: string };
+  /**
+   * `reason` is English for logs and the admin: say what to do, never card data. `code`
+   * is the stable machine code the app words itself (see HOLD_CODES).
+   */
+  | { ok: false; reason: string; code: HoldCode };
+
+/**
+ * Why a hold was refused, for the app to word. Only the last three mean the card was
+ * tried and refused (the card_declined family, split by Stripe's code): every other
+ * refusal came before Stripe was called.
+ */
+export const HOLD_CODES = [
+  "paused",
+  "not_set_up",
+  "no_card",
+  "account_blocked",
+  "currency",
+  "error",
+  "authentication_required",
+  "expired_card",
+  "card_declined",
+] as const;
+export type HoldCode = (typeof HOLD_CODES)[number];
+
+const CODE_PREFIX = /^\[([a-z_]+)\] /;
+
+/**
+ * A refused hold as stored in the command's `error` (300 characters): `[code] reason`.
+ * The code rides in the text so no new column is needed and an older database keeps
+ * working.
+ */
+export function holdError(code: HoldCode, reason: string): string {
+  return `[${code}] ${reason}`.slice(0, 300);
+}
+
+/** Reads what holdError wrote; a text without a known code gives code null. */
+export function parseHoldError(error: string): {
+  code: HoldCode | null;
+  text: string;
+} {
+  const m = CODE_PREFIX.exec(error);
+  const code =
+    m && (HOLD_CODES as readonly string[]).includes(m[1]) ? m[1] : null;
+  return code
+    ? { code: code as HoldCode, text: error.slice(m![0].length) }
+    : { code: null, text: error };
+}
 
 export type PreAuth = {
   hold(command: Command): Promise<HoldResult>;

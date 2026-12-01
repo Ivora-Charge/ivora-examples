@@ -348,37 +348,65 @@ describe("the hold before START_SESSION", () => {
   });
 
   it("refuses the start, sending nothing, without an account, a card or Stripe", async () => {
-    const refused = async (driverRef: string, reason: string) => {
+    const refused = async (
+      driverRef: string,
+      reason: string,
+      holdCode: string,
+    ) => {
       const { command } = await tapStart(driverRef);
-      expect(command).toMatchObject({ status: "hold_failed", message: reason });
+      expect(command).toMatchObject({
+        status: "hold_failed",
+        message: reason,
+        holdCode,
+      });
     };
-    await refused("driver-2", "Sign in to the app to charge.");
+    await refused("driver-2", "Sign in to the app to charge.", "error");
     const now = new Date().toISOString();
     await accounts.ensureDriver("driver-2", "d2@example.com", now);
     await refused(
       "driver-2",
       "Add a payment card in the app before you charge.",
+      "no_card",
     );
     await accounts.updateDriver(DRIVER, { status: "restricted" }, now);
-    await refused(DRIVER, "This account may not charge. Contact support.");
+    await refused(
+      DRIVER,
+      "This account may not charge. Contact support.",
+      "account_blocked",
+    );
     await accounts.updateDriver(DRIVER, { status: "active" }, now);
     setStripeForTests(null);
-    await refused(DRIVER, "Payments are not set up on this network yet.");
+    await refused(
+      DRIVER,
+      "Payments are not set up on this network yet.",
+      "not_set_up",
+    );
     expect(cpo.state.commands).toHaveLength(0);
     expect(stripe.state.calls).toHaveLength(0);
   });
 
   it("fails the hold of a declined card with words for the driver, and sends nothing", async () => {
     const customer = (await accounts.getDriver(DRIVER))!.stripeCustomerId!;
-    for (const [behaviour, words] of [
-      ["declined", "Your card was declined. Choose another card in the app."],
+    for (const [behaviour, words, code] of [
+      [
+        "declined",
+        "Your card was declined. Choose another card in the app.",
+        "card_declined",
+      ],
       [
         "insufficient",
         "Your card was declined (insufficient funds). Choose another card in the app.",
+        "card_declined",
+      ],
+      [
+        "expired",
+        "Your card has expired. Add another card in the app.",
+        "expired_card",
       ],
       [
         "sca",
         "Your bank wants to confirm this card. Add it again in the app, or choose another card.",
+        "authentication_required",
       ],
     ]) {
       const pm = stripe.attachCard(customer, behaviour);
@@ -388,10 +416,32 @@ describe("the hold before START_SESSION", () => {
         new Date().toISOString(),
       );
       const { command } = await tapStart();
-      expect(command).toMatchObject({ status: "hold_failed", message: words });
+      expect(command).toMatchObject({
+        status: "hold_failed",
+        message: words,
+        holdCode: code,
+      });
       expect((await paymentOf(command.id)).status).toBe("failed");
     }
     expect(cpo.state.commands).toHaveLength(0);
+  });
+
+  it("gives a charger billing in a currency without a hold amount the currency code, before Stripe is called", async () => {
+    const tariff = cpo.state.tariffs.find((t) =>
+      cpo.state.locations[0].evses![0].connectors[0].tariff_ids?.includes(t.id),
+    )!;
+    await locations.saveTariffs(
+      one.id,
+      [{ ...tariff, currency: "CHF", last_updated: "2026-10-21T11:00:00Z" }],
+      T0.toISOString(),
+    );
+    const { command } = await tapStart();
+    expect(command).toMatchObject({
+      status: "hold_failed",
+      message: "This network takes no app payments in CHF.",
+      holdCode: "currency",
+    });
+    expect(stripe.callsTo(/^\/v1\/payment_intents$/)).toHaveLength(0);
   });
 
   it("retries an unanswered hold once with the same key, then flags it and sends nothing", async () => {
@@ -401,7 +451,7 @@ describe("the hold before START_SESSION", () => {
       times: 2,
     });
     const { command } = await tapStart();
-    expect(command.status).toBe("hold_failed");
+    expect(command).toMatchObject({ status: "hold_failed", holdCode: "error" });
     const calls = stripe.callsTo(/^\/v1\/payment_intents$/);
     expect(calls.map((c) => c.key)).toEqual([
       `emsp:${command.id}:hold`,
@@ -902,6 +952,7 @@ describe("payment safety", () => {
       status: "hold_failed",
       message:
         "Payments are paused on this network right now. Try again later.",
+      holdCode: "paused",
     });
     // A pass more than 5 minutes ago is not recent either.
     await payments.markSwept(new Date(Date.now() - 6 * 60_000).toISOString());
