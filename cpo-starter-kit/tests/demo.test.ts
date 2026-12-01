@@ -416,8 +416,7 @@ describe("demo mode", () => {
   });
 
   it("runs Cards end to end (list, usage, add, import, block, expiry) without any network call", async () => {
-    process.env.FLEET_MODULE = "1";
-    const d = getFleet();
+    const d = getFleet(true);
     expect(d.ivora.mode).toBe("demo");
     expect(d.ledger.mode).toBe("demo");
     const owner = {

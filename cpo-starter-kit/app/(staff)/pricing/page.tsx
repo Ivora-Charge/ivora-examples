@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import { HOST_ROLE } from "@/lib/roles";
 import { requireNetworkReader, requireRole } from "@/lib/server/auth";
 import type { Staff } from "@/lib/server/team";
-import { config } from "@/lib/server/env";
+import { moduleOn } from "@/lib/server/modules";
 import { MAX_LIST_PAGES } from "@/lib/server/ivora/live";
 import { getPricing, loadPricing } from "@/lib/server/pricing";
 import { resetDemoPricingAction } from "./actions";
@@ -37,6 +37,7 @@ async function pricingUser(): Promise<Staff> {
 async function Content() {
   const me = await pricingUser();
   const hostView = me.role === HOST_ROLE;
+  const fleetOn = await moduleOn("fleet");
   const r = await loadPricing(getPricing(), me);
   const assignable = r.tariffs
     .filter((t) => t.current)
@@ -137,7 +138,7 @@ async function Content() {
           kit&apos;s driver checkout (a later part) bills each connector with
           its tariff; a connector without one is not for sale. Private chargers
           have no public QR checkout: staff and RFID only.
-          {config.fleetModule && (
+          {fleetOn && (
             <>
               {" "}
               Your RFID cards are in <Link href="/cards">Cards</Link>.

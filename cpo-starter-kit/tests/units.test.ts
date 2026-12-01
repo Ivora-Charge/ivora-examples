@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { formatKwh, whToKwh } from "@/lib/units";
-import { MODULES, visibleModules } from "@/lib/modules";
+import { MODULES, resolveSwitches, visibleModules } from "@/lib/modules";
 
 describe("units", () => {
   it("converts Wh to kWh in one place", () => {
@@ -32,12 +32,14 @@ describe("modules", () => {
     expect(new Set(MODULES.map((m) => m.href)).size).toBe(MODULES.length);
   });
 
-  it("shows the optional Cards module only when FLEET_MODULE is on", () => {
-    const off = visibleModules({ fleet: false }).map((m) => m.slug);
+  it("shows the optional Cards module only when the Fleet switch is on", () => {
+    const off = visibleModules(resolveSwitches({ fleet: false }, {})).map(
+      (m) => m.slug,
+    );
     expect(off).not.toContain("cards");
     expect(off).toHaveLength(MODULES.length - 1);
-    expect(visibleModules({ fleet: true }).map((m) => m.slug)).toContain(
-      "cards",
-    );
+    expect(
+      visibleModules(resolveSwitches({ fleet: true }, {})).map((m) => m.slug),
+    ).toContain("cards");
   });
 });

@@ -9,7 +9,7 @@ let demo = false;
 
 vi.mock("@/lib/server/env", () => ({
   isDemo: () => demo,
-  config: { operatorName: "Harbour Charging Co", fleetModule: false },
+  config: { operatorName: "Harbour Charging Co" },
 }));
 const touched = vi.fn();
 vi.mock("@/lib/server/auth", () => ({

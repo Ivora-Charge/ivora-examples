@@ -459,7 +459,7 @@ describe("cards against the live API", () => {
     expect((await loadCards(d, viewer)).cards).toHaveLength(4);
   });
 
-  it("does nothing while FLEET_MODULE is off", async () => {
+  it("does nothing while the Cards module is off", async () => {
     const api = fakeApi({});
     const d = deps(api.ivora, { enabled: false });
     await expect(loadCards(d, owner)).rejects.toMatchObject({ code: "off" });
