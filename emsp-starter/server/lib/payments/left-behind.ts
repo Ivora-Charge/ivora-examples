@@ -15,7 +15,8 @@ import type { Payment } from "./store";
  * - `held` with no release queued (the release write was lost), or
  * - `held` and queued by the sweep with a reason, not released yet (Stripe has not
  *   answered the cancellation), or
- * - still `pending` (the hold was never recorded; one may be on the card).
+ * - still `pending` (the hold was never recorded; one may be on the card), marked by
+ *   the sweep with a reason or not yet.
  *
  * A held payment past its hold's expiry is left out: the card network has dropped the
  * hold by then, and the sweep marks the payment expired instead of releasing it.
@@ -43,7 +44,8 @@ export type LeftBehindRow = {
   /**
    * - `waiting`: the sweep takes it once the start ended ENDED_START_WAIT_MS ago.
    * - `due`: the next pass of the sweep takes it.
-   * - `queued`: the sweep queued its release; Stripe has not confirmed it yet.
+   * - `queued`: the sweep marked it with its reason (a held payment's release is
+   *   queued); Stripe has not confirmed the cancellation yet.
    */
   sweep: "waiting" | "due" | "queued";
 };
@@ -56,7 +58,9 @@ export async function listLeftBehind(
   const rows: LeftBehindRow[] = [];
   const add = async (p: Payment) => {
     if (p.cdrId) return;
-    const queued = p.status === "held" && !!p.releaseReason;
+    // Marked by the sweep with its reason: held and queued for release, or pending
+    // with its cancellation not confirmed by Stripe yet.
+    const queued = !!p.releaseReason;
     if (p.status === "held" && p.releaseAfter && !queued) return;
     if (
       p.status === "held" &&

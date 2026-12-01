@@ -31,7 +31,7 @@ export const RELEASE_TEXT: Record<string, string> = {
   start_ended_no_session:
     "The start ended and no session, CDR or release followed within 30 minutes: the sweep released the hold",
   hold_not_recorded:
-    "The start ended before its hold was recorded: the sweep ended the payment and cancelled any hold it knew of",
+    "The start ended before its hold was recorded: the sweep ends the payment and cancels any hold it knows of",
 };
 
 export function PaymentFacts({ p }: { p: PaymentSummary }) {

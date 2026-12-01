@@ -1053,6 +1053,10 @@ describe("a payment still pending after its start ended", () => {
       review: null,
     });
     expect(stripe.intent(pi.id)!.status).toBe("requires_capture");
+    // The report shows it as marked, with Stripe's confirmation outstanding.
+    expect(
+      await listLeftBehind(deps({ now: inMinutes(ended + WAIT_MIN + 1) })),
+    ).toMatchObject([{ status: "pending", sweep: "queued" }]);
     await sweepAt(ended + WAIT_MIN + 2);
     // Marked once, however many passes it took.
     expect(audited("payment.release_queued")).toHaveLength(1);
