@@ -1,6 +1,6 @@
 import { button, card, facts, head, notice, when } from "./parts.mjs";
 
-const trip = (energy, duration, ended) =>
+export const trip = (energy, duration, ended) =>
   card(
     facts([
       ["Where", "Station Square, 1 Station Square, Sample City"],
@@ -14,7 +14,7 @@ const trip = (energy, duration, ended) =>
     { title: "Charging session", icon: "bolt" },
   );
 
-const payment = (rows, after) =>
+export const payment = (rows, after) =>
   card(`${facts(rows)}${after}`, { title: "Payment", icon: "card" });
 
 const actions = card(
@@ -26,7 +26,7 @@ const actions = card(
   { title: "Keep your receipt" },
 );
 
-const receiptOf = (session, pay) =>
+export const receiptOf = (session, pay) =>
   `<div class="cols"><div class="stack">${pay}${session}</div><div class="stack">${actions}</div></div>`;
 
 export const receipt = {

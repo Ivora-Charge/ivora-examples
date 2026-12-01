@@ -14,6 +14,10 @@ const ABOUT = {
     "The Charging tab without an account, and what rescanning a charger shows.",
   account:
     "A side effect for signed-in web drivers: add a card in the browser, which ends today's phone-app dead end.",
+  modes:
+    "Amendment 1. What a guest sees in the two new settlement modes: the agreement to a later charge and a saved card, the card page, a charge above the hold, the stop at the session limit, and the three receipts.",
+  settings:
+    "Amendment 1. The operator's setting in the admin: the three settlement modes, the session limit, which modes the hub's data allows, and what a change does to charges already running.",
 };
 
 export function index(screens, brand) {
@@ -33,7 +37,7 @@ export function index(screens, brand) {
 ${mockStrip("<span>Sample data. Nothing here is connected to a server.</span>")}
 <main><div class="page">
   <header class="head"><h1>Guest charging: mockups</h1>${logo(brand)}</header>
-  <p class="muted">A design only: none of this is built. Seven screens, each with its states in the dark strip at the top. Use Light and Dark there to switch theme. The brief, the decisions to make and the proposed builds are in this folder's README.</p>
+  <p class="muted">A design only: none of this is built. Nine screens, each with its states in the dark strip at the top. Use Light and Dark there to switch theme. The brief, the decisions to make and the proposed builds are in this folder's README; the last two screens belong to its Amendment 1 (AMENDMENT-1.md), on settlement modes.</p>
   <ul class="stack">${cards}</ul>
 </div></main>`,
   };

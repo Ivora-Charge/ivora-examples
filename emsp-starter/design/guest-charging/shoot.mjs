@@ -1,6 +1,6 @@
 // Takes the screenshots in screens/: node shoot.mjs (after `npm ci` in ../../server,
 // whose Playwright it borrows). Reads the built HTML files from disk; no server, no network.
-//   node shoot.mjs              every picture the README embeds
+//   node shoot.mjs              every picture the README and AMENDMENT-1.md embed
 //   node shoot.mjs session      only the ones whose name starts with that
 // The pictures are then reduced to 256 colours to keep them small (see the README).
 import { mkdirSync, readdirSync, rmSync } from "node:fs";
@@ -15,7 +15,7 @@ const { chromium } = require("@playwright/test");
 const ALL = ["light", "dark"];
 /**
  * Screen file, state, and the themes of its phone and desktop pictures: exactly the
- * pictures the README embeds. The main path is shown in all four; the other states once
+ * pictures the README and AMENDMENT-1.md embed. The main path is shown in all four; the other states once
  * per size. Any other PNG in screens/ is removed.
  */
 const SHOTS = [
@@ -48,6 +48,19 @@ const SHOTS = [
   ["receipt", "lost", ["light"], ["dark"]],
   ["charging", "resume", ["dark"], ["light"]],
   ["account", "nocard", ["light"], ["dark"]],
+  // Amendment 1 (AMENDMENT-1.md embeds these).
+  ["modes", "rest", ALL, ALL],
+  ["modes", "cardpage", ["light"], ["dark"]],
+  ["modes", "over", ["dark"], ["light"]],
+  ["modes", "limit", ["light"], ["dark"]],
+  ["modes", "two", ["dark"], ["light"]],
+  ["modes", "unpaid", ["light"], ["dark"]],
+  ["modes", "cover", ["dark"], ["light"]],
+  ["modes", "covered", ["light"], ["dark"]],
+  ["settings", "current", ALL, ALL],
+  ["settings", "blocked", ["light"], ["dark"]],
+  ["settings", "change", ["dark"], ["light"]],
+  ["settings", "first", ["light"], ["dark"]],
 ];
 const SIZES = {
   phone: {
