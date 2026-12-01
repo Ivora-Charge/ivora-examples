@@ -241,7 +241,7 @@ async function syncFromStripe(
  * - `unknown`: Stripe did not answer, or is not set up: try again later, same key.
  * - a PaymentIntent: Stripe refused, and this is what it holds instead.
  */
-async function cancelIntent(
+export async function cancelIntent(
   p: Payment,
   deps: PaymentDeps,
   action: string,

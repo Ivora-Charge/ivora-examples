@@ -1101,6 +1101,52 @@ describe("a payment still pending after its start ended", () => {
     expect(p.reviewedAt).not.toBeNull();
   });
 
+  it("stays flagged while Stripe does not answer the late webhook's cancellation", async () => {
+    const c = await stoppedDuringHold();
+    const pi = onlyIntent();
+    const ended = await endClaim(c);
+    await sweepAt(ended + WAIT_MIN + 1);
+    const flagged = await paymentOf(c.id);
+    expect(flagged).toMatchObject({
+      status: "failed",
+      review: "sweep_hold_unknown",
+      reviewedAt: null,
+    });
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    const reported = capturableEvent(pi);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Not handled: the event is not recorded, so Stripe delivers it again.
+    await expect(handleEvent(reported, deps())).rejects.toThrow(
+      /not confirmed cancelled/,
+    );
+    logged.mockRestore();
+    expect(await payments.hasEvent(reported.id)).toBe(false);
+    expect(stripe.intent(pi.id)!.status).toBe("requires_capture");
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "failed",
+      review: "sweep_hold_unknown",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([
+      flagged.id,
+    ]);
+    expect(audited("payment.orphan_cancelled")).toHaveLength(0);
+    // The redelivery cancels the hold, with the same key, and closes the review.
+    expect(await handleEvent(reported, deps())).toBe("handled");
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    expect(new Set(cancels().map((x) => x.key))).toEqual(
+      new Set([`emsp:${c.id}:cancel-orphan`]),
+    );
+    expect((await paymentOf(c.id)).reviewedAt).not.toBeNull();
+    expect(await payments.listReview(10)).toEqual([]);
+    expect(audited("payment.orphan_cancelled")).toHaveLength(1);
+  });
+
   it("covers the write that records the hold failing: nothing is sent, the hold is cancelled", async () => {
     failing = (method, args) =>
       method === "transition" &&

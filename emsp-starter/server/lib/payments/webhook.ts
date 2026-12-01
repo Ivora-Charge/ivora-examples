@@ -1,11 +1,11 @@
 import "server-only";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { logText } from "@/lib/server/log-error";
+import { logText, SafeLogError } from "@/lib/server/log-error";
 import { onCheckoutCompleted } from "./cards";
 import type { PaymentDeps } from "./registry";
 import {
   audit,
-  cancelHold,
+  cancelIntent,
   holdKey,
   nowOf,
   releasedPatch,
@@ -111,22 +111,44 @@ async function onIntent(pi: PaymentIntent, deps: PaymentDeps) {
         );
       return;
     }
-    await cancelHold({ ...p, paymentIntentId: pi.id }, deps, "cancel-orphan");
-    if (p.review === "hold_unknown" || p.review === "sweep_hold_unknown")
+    // An orphan is never `held`, so there is only its PaymentIntent to cancel.
+    const on = await cancelIntent(
+      { ...p, paymentIntentId: pi.id },
+      deps,
+      "cancel-orphan",
+    );
+    // Confirmed: cancelled now, or found cancelled already.
+    const cancelled = on === "canceled";
+    const flagged =
+      p.review === "hold_unknown" || p.review === "sweep_hold_unknown";
+    if (flagged && cancelled)
+      // Only now is there nothing left for a person to look at.
       await deps.payments.transition(
         p.id,
         [p.status],
         { paymentIntentId: pi.id, reviewedAt: now },
         now,
       );
-    else if (p.status === "pending" && !p.paymentIntentId)
-      // The sweep ends this payment (still pending after its start ended); it finds
-      // the PaymentIntent cancelled already.
+    else if (!p.paymentIntentId && (flagged || p.status === "pending"))
+      // Keep the PaymentIntent. A flagged payment stays under review, with the hold
+      // to look for. A pending one is ended by the sweep, which finds the
+      // PaymentIntent cancelled already, or cancels it itself.
       await deps.payments.transition(
         p.id,
-        ["pending"],
+        [p.status],
         { paymentIntentId: pi.id },
         now,
+      );
+    if (!cancelled)
+      // The hold may still be on the card. Not handled: Stripe delivers the event
+      // again, and the cancellation is tried again with the same key.
+      throw new SafeLogError(
+        // The payment ID and a Stripe status: nothing of the driver or the card.
+        `The hold of payment ${p.id} is not confirmed cancelled: ${
+          on === "unknown"
+            ? "no answer from Stripe"
+            : `Stripe shows ${on.status}`
+        }`,
       );
     await audit(deps, "payment.orphan_cancelled", p);
     return;

@@ -1430,6 +1430,139 @@ describe("the Stripe webhook", () => {
     expect(stripe.callsTo(/\/cancel$/)).toHaveLength(1);
   });
 
+  /** A start whose hold Stripe placed but never answered, and the event that reports it. */
+  async function unansweredHold() {
+    process.env.STRIPE_WEBHOOK_SECRET = WHSEC;
+    stripe.state.failures.push({
+      path: /^\/v1\/payment_intents$/,
+      kind: "network",
+      times: 2,
+      after: true,
+    });
+    const { command } = await tapStart();
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "failed",
+      review: "hold_unknown",
+      reviewedAt: null,
+      paymentIntentId: null,
+    });
+    const pi = [...stripe.state.intents.values()][0];
+    const payload = event("payment_intent.amount_capturable_updated", {
+      ...pi,
+      latest_charge: null,
+    });
+    return { command, pi, payload };
+  }
+  const orphanAudits = () =>
+    peers.auditLog.filter((a) => a.action === "payment.orphan_cancelled");
+
+  it("marks an orphan reviewed once Stripe confirms the cancellation", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    const res = await post(payload, sign(payload));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    const p = await paymentOf(command.id);
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "hold_unknown",
+      paymentIntentId: pi.id,
+    });
+    expect(p.reviewedAt).not.toBeNull();
+    expect(await payments.listReview(10)).toEqual([]);
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(true);
+    expect(orphanAudits()).toHaveLength(1);
+  });
+
+  it("keeps an orphan under review while Stripe does not answer the cancellation, and cancels it on redelivery", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const res = await post(payload, sign(payload));
+    // An error, so Stripe delivers the event again; it is not recorded as handled.
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "Something went wrong" });
+    expect(logged.mock.calls.flat().join(" ")).toContain(
+      "no answer from Stripe",
+    );
+    logged.mockRestore();
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(false);
+    // The hold is still on the card, and the payment still in To review, now with
+    // the PaymentIntent to look for.
+    expect(stripe.intent(pi.id)!.status).toBe("requires_capture");
+    const open = await paymentOf(command.id);
+    expect(open).toMatchObject({
+      status: "failed",
+      review: "hold_unknown",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([open.id]);
+    expect(orphanAudits()).toHaveLength(0);
+    // Redelivered: the same key, and this time Stripe answers.
+    const again = await post(payload, sign(payload));
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ received: true, outcome: "handled" });
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    expect(new Set(stripe.callsTo(/\/cancel$/).map((c) => c.key))).toEqual(
+      new Set([`emsp:${command.id}:cancel-orphan`]),
+    );
+    expect((await paymentOf(command.id)).reviewedAt).not.toBeNull();
+    expect(await payments.listReview(10)).toEqual([]);
+    expect(orphanAudits()).toHaveLength(1);
+  });
+
+  it("marks an orphan reviewed when its PaymentIntent is cancelled already", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    // Cancelled elsewhere since the event was sent: Stripe refuses the cancellation,
+    // and shows the PaymentIntent cancelled.
+    stripe.expire(pi.id);
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "refused",
+      times: 1,
+    });
+    const res = await post(payload, sign(payload));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    expect(stripe.callsTo(/\/cancel$/)).toHaveLength(1);
+    expect(
+      stripe.callsTo(new RegExp(`/payment_intents/${pi.id}$`), "GET"),
+    ).toHaveLength(1);
+    const p = await paymentOf(command.id);
+    expect(p.paymentIntentId).toBe(pi.id);
+    expect(p.reviewedAt).not.toBeNull();
+    expect(await payments.listReview(10)).toEqual([]);
+    expect(orphanAudits()).toHaveLength(1);
+  });
+
+  it("keeps an orphan under review when Stripe refuses the cancellation and still shows the hold", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "refused",
+      times: 1,
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await post(payload, sign(payload))).status).toBe(500);
+    expect(logged.mock.calls.flat().join(" ")).toContain(
+      "Stripe shows requires_capture",
+    );
+    logged.mockRestore();
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(false);
+    expect(await paymentOf(command.id)).toMatchObject({
+      review: "hold_unknown",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+    });
+    expect(await payments.listReview(10)).toHaveLength(1);
+    expect(orphanAudits()).toHaveLength(0);
+  });
+
   it("follows holds dropped on Stripe's side, disputes, outside refunds and new cards", async () => {
     const { payment } = await charging();
     stripe.expire(payment.paymentIntentId!);
