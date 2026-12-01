@@ -1,5 +1,5 @@
 import { router } from "expo-router";
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Linking,
   Platform,
@@ -33,6 +33,18 @@ import { ChargerList, rowsOf, type Row } from "./ChargerList";
 import { Icon, StatusGlyph } from "./Icon";
 
 const p = present(i18n);
+
+/** The controls that move between the pinned and the inline layout. */
+const MOVING = [
+  "directions",
+  "charge",
+  "detail-report",
+  "favourite-toggle",
+  "detail-close",
+];
+
+const byTestId = (id: string) =>
+  document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
 
 /** The least height the card keeps for its details above pinned buttons. */
 const CARD_MIN_DETAILS = 120;
@@ -599,6 +611,21 @@ export function ChargerDetail({
       ? frameHeight === 0 ||
         frameHeight - headerHeight - footerHeight >= CARD_MIN_DETAILS
       : !wide && (frameHeight === 0 || footerHeight <= frameHeight / 3);
+  // Switching layouts remounts the moved controls, which drops keyboard focus (web).
+  // Note which one has focus as the switch renders, and focus the new copy of it.
+  const refocus = useRef<string | null>(null);
+  const wasPinned = useRef(pinned);
+  if (Platform.OS === "web" && wasPinned.current !== pinned) {
+    const active = document.activeElement as HTMLElement | null;
+    const id = active?.getAttribute("data-testid");
+    refocus.current = id && MOVING.includes(id) ? id : null;
+  }
+  useLayoutEffect(() => {
+    wasPinned.current = pinned;
+    const id = refocus.current;
+    refocus.current = null;
+    if (id) byTestId(id)?.focus();
+  }, [pinned]);
   const details = (
     <>
       {body}
