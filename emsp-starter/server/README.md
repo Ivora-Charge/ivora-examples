@@ -697,6 +697,8 @@ A fork of the `emsp-starter/` folder alone needs nothing else (the server reads 
 
 `tests/migrations.test.ts` applies every migration to an in-memory Postgres ([PGlite](https://pglite.dev)) with Supabase's roles, and checks RLS, table and function grants, `search_path` on `security definer` functions and table behaviour. It runs them twice: on a database like a new Supabase project, and on one with the legacy default grants of older projects. Use `tests/support/pglite.ts` for the tests of new migrations.
 
+**What these tests do not prove:** the repo's concurrency tests run on PGlite (one connection), so they are sequential interleavings and source matches, not real concurrency. A real check uses two `psql` sessions against a throwaway Postgres, one holding a transaction open with `pg_sleep` while the other runs the competing statement, or a short `pgbench` run with a mixed script.
+
 ## End-to-end tests against a CPO
 
 `tests/e2e/` is one suite that runs this eMSP against one CPO over OCPI 2.2.1, end to end. CI runs it against the [mock CPO](#mock-cpo), so it is never tied to one platform. You can run the same suite against **any** CPO's OCPI 2.2.1 sandbox. Each step uses the server's own code: the OCPI client and endpoints, the driver API the app calls, and the payment flows.
