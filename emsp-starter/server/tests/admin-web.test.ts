@@ -100,7 +100,7 @@ beforeEach(() => {
   signInWithSecret();
   peers = new MemoryPeerStore();
   setPeerStoreForTests(peers);
-  // The payment page reads each charge's command (SQD-181); never from the network here.
+  // The payment page reads each charge's command; never from the network here.
   setCommandStoreForTests(new MemoryCommandStore());
   fetchSpy = vi.fn(() => {
     throw new Error("no network in tests");
