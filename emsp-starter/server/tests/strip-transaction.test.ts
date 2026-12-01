@@ -57,6 +57,38 @@ describe("stripTransaction", () => {
     },
   );
 
+  it("leaves a last statement that only ends in commit;", () => {
+    for (const sql of [
+      "select 1;\nxcommit;",
+      "drop table autocommit;",
+      "select 1;\ndrop table autocommit;",
+      'select 1;\ndrop table "commit";',
+    ])
+      expect(stripTransaction(sql)).toBe(sql);
+  });
+
+  it("removes a commit; that follows a ; directly", () => {
+    expect(stripTransaction("begin;\nselect 1;commit;")).toBe("select 1;");
+  });
+
+  it("removes a commit; followed by a line comment and keeps the comment", () => {
+    expect(stripTransaction("begin;\nselect 1;\ncommit; -- note\n")).toBe(
+      "select 1;\n-- note",
+    );
+    expect(stripTransaction("select 1;\nCOMMIT WORK;\t--done")).toBe(
+      "select 1;\n--done",
+    );
+  });
+
+  it("runs in linear time on a long run of whitespace", () => {
+    const start = performance.now();
+    expect(stripTransaction(" ".repeat(200_000) + "commit;")).toBe("");
+    expect(stripTransaction("select 1;" + " ".repeat(200_000) + "x")).toBe(
+      "select 1;" + " ".repeat(200_000) + "x",
+    );
+    expect(performance.now() - start).toBeLessThan(500);
+  });
+
   it("leaves statements that only start like a transaction keyword", () => {
     for (const sql of [
       "beginning_marker;\nselect 1;",

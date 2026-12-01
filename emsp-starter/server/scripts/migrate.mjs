@@ -73,18 +73,29 @@ const LEADING_COMMENTS = /^(?:\s+|--[^\n]*|\/\*[\s\S]*?\*\/)*/;
 // with optional whitespace before the `;`. Not `begin isolation level ...;`.
 const OPENING =
   /^(?:begin(?:\s+(?:transaction|work))?|start\s+transaction)\s*;\s*/i;
-// `commit;`, `commit transaction;` and `commit work;`, the same way.
-const CLOSING = /\s*commit(?:\s+(?:transaction|work))?\s*;\s*$/i;
+// `commit;`, `commit transaction;` and `commit work;`, the same way, as the last
+// statement: it must start a statement (at the start, or after whitespace or `;`, so
+// `drop table autocommit;` is not one) and may be followed by a `--` comment on its
+// line, which stays. Matched against text already trimmed at the end, so it needs no
+// leading or trailing `\s*` and runs in linear time on long runs of whitespace.
+const CLOSING =
+  /(?<![^\s;])commit(?:\s+(?:transaction|work))?\s*;[ \t]*(--[^\n]*)?$/i;
 
 /**
  * Files carry their own begin/commit for the SQL editor; the runner supplies one
  * transaction. Removes the first statement if it opens a transaction (after any header
- * comments, which stay) and a closing commit.
+ * comments, which stay) and a closing commit (a comment after it on its line stays).
  */
 export function stripTransaction(sql) {
   const header = LEADING_COMMENTS.exec(sql)[0];
-  const body = sql.slice(header.length).replace(OPENING, "");
-  return (header + body).replace(CLOSING, "");
+  const text = (
+    header + sql.slice(header.length).replace(OPENING, "")
+  ).trimEnd();
+  const closing = CLOSING.exec(text);
+  if (!closing) return text;
+  const before = text.slice(0, closing.index).trimEnd();
+  const comment = closing[1];
+  return comment ? `${before}${before ? "\n" : ""}${comment}` : before;
 }
 
 /** How long a run waits for the migration lock, or for a lock on a table it changes. */
