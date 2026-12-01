@@ -701,6 +701,8 @@ A fork of the `emsp-starter/` folder alone needs nothing else (the server reads 
 
 **What these tests do not prove:** the repo's concurrency tests run on PGlite (one connection), so they are sequential interleavings and source matches, not real concurrency. A real check uses two `psql` sessions against a throwaway Postgres, one holding a transaction open with `pg_sleep` while the other runs the competing statement, or a short `pgbench` run with a mixed script.
 
+`tests/ocpi-party-claims-postgres.test.ts` is that kind of check for the party claims (two hubs trusting one party, a hub and a direct CPO, a credentials PUT against a registration, and the backfill). It runs only when `TEST_DATABASE_URL` points at a throwaway Postgres on localhost, and skips otherwise. CI starts one as a service container of the `server` job. To run it yourself, start a local Postgres you can discard and set `TEST_DATABASE_URL=postgres://<user>:<password>@localhost:5432/postgres`; the test creates its own databases and drops them afterwards.
+
 ## End-to-end tests against a CPO
 
 `tests/e2e/` is one suite that runs this eMSP against one CPO over OCPI 2.2.1, end to end. CI runs it against the [mock CPO](#mock-cpo), so it is never tied to one platform. You can run the same suite against **any** CPO's OCPI 2.2.1 sandbox. Each step uses the server's own code: the OCPI client and endpoints, the driver API the app calls, and the payment flows.

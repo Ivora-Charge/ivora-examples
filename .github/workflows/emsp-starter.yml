@@ -15,6 +15,22 @@ jobs:
     defaults:
       run:
         working-directory: emsp-starter/server
+    # A throwaway Postgres for the two-connection party-claims test
+    # (tests/ocpi-party-claims-postgres.test.ts). It holds no data beyond the test run
+    # and is reachable only from this job.
+    services:
+      postgres:
+        # Pinned by digest, like the actions above; update tag and digest together.
+        image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -30,7 +46,11 @@ jobs:
       # The 10-30 rule, with the shared checker in tools/check-migrations.
       - run: npm run check:migrations
       # Unit tests include the PGlite migration tests and the brand-token sync check.
+      # TEST_DATABASE_URL (the service container above) also turns on the real-Postgres
+      # party-claims race test; without it that test skips.
       - run: npm test
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       # The OCPI e2e suite, against the mock CPO only. It never runs against a real
       # CPO here: those credentials stay out of the repository (see the server README).
       - run: npm run test:ocpi-e2e
