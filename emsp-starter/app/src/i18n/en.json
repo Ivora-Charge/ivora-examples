@@ -250,6 +250,7 @@
   "start.problem.occupied": "This charger is in use. Nothing was charged; try another connector.",
   "start.problem.inoperative": "This charger is out of order. Nothing was charged; try another charger.",
   "start.problem.timedOut": "The charger didn't answer. If it isn't charging, nothing is charged.",
+  "start.problem.notSent": "The start was not sent to the charger. Nothing was charged; try again.",
   "start.problem.failed": "The charger couldn't start. Nothing was charged; try again.",
   "start.problem.blocked": "This account can't charge right now. Contact support.",
 

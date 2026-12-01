@@ -598,6 +598,10 @@ describe("one tap, one command", () => {
       sentAt: null,
     });
     expect(seen).toEqual(["not_sent"]);
+    expect(await getCommand(stale.command.id, DRIVER, deps())).toMatchObject({
+      status: "failed",
+      delivery: "not_sent",
+    });
     expect(releases[0]).toEqual({ id: stale.command.id, uncertain: false });
     expect(cpo.state.commands).toHaveLength(1);
   });

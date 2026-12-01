@@ -45,6 +45,11 @@ export type CommandView = {
    * the card was not approved.
    */
   holdCode?: HoldCode | null;
+  /**
+   * Whether the request left the server. `not_sent`: nothing went out, so the charger
+   * never heard of it. Absent from an older server: the app then keeps its usual words.
+   */
+  delivery?: "not_sent" | "waiting" | "answered" | "uncertain";
   peerMessage: string | null;
   /** Other ways to start at a charger that refuses app starts. */
   alternatives: "RFID"[];
@@ -255,6 +260,7 @@ export type StartProblem =
   | "occupied"
   | "inoperative"
   | "timedOut"
+  | "notSent"
   | "failed";
 
 /**
@@ -282,6 +288,7 @@ export function startProblem(c: CommandView): StartProblem | null {
   if (c.status === "timed_out" || c.result === "TIMEOUT") return "timedOut";
   if (c.result === "EVSE_OCCUPIED") return "occupied";
   if (c.result === "EVSE_INOPERATIVE") return "inoperative";
+  if (c.status === "failed" && c.delivery === "not_sent") return "notSent";
   return "failed";
 }
 
