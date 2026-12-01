@@ -6,15 +6,15 @@ import { button, card, facts, logo, notice, when } from "./parts.mjs";
 const MODES = {
   rest: [
     "Charge the rest",
-    "Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. If the second charge is refused, you bear the difference.",
+    "Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. You bear what a refused second charge leaves unpaid, and any part of a bill above the session limit.",
   ],
   stop: [
     "Stop at the hold",
-    "Ask the charger to stop as the cost nears the hold. The guest never pays more than the hold and no card is saved. Works only where operators report the running cost.",
+    "Ask the charger to stop as the cost nears the hold. The guest never pays more than the hold and no card is saved. Exact only where operators report the running cost.",
   ],
   cover: [
     "Cover the rest",
-    "Never charge more than the hold and never stop near it. You bear every amount above the hold, up to the session limit. No card is saved.",
+    "Never charge more than the hold and never stop near it. You bear every amount above the hold, including any part of a bill above the session limit. No card is saved.",
   ],
 };
 
@@ -37,8 +37,16 @@ const limit = (state) =>
     `<div class="field">
       <label for="multiple-${state}">Times the hold</label>
       <div class="multiple"><input id="multiple-${state}" class="mono" inputmode="numeric" value="3" aria-describedby="multiple-hint-${state}"><span>= <strong>€75.00</strong>, $75.00, £75.00</span></div>
-      <p id="multiple-hint-${state}" class="small muted">A whole number from 2 to 10. In every mode the server asks the charger to stop before a guest session's cost reaches this, and stops any guest session after 24 hours. A guest is never charged more than this for one session.</p>
-    </div>`,
+      <p id="multiple-hint-${state}" class="small muted">A whole number from 2 to 5. In every mode the server asks the charger to stop before a guest session's cost reaches this, and asks any guest session to stop after 24 hours. A guest is never charged more than this for one session.</p>
+    </div>
+    ${facts([
+      [
+        "A guest pays at most",
+        "€75.00 in Charge the rest, €25.00 in the other modes",
+      ],
+      ["You bear, per session", "Up to about €50.00, in any mode"],
+    ])}
+    <p class="small muted">You bear it when a second charge is refused, in Cover the rest, and in Stop at the hold when the stop comes too late. A stop is a request: what a bill is above €75.00 is yours as well.</p>`,
     { title: "Session limit", icon: "stop" },
   );
 
@@ -61,7 +69,7 @@ const month = card(
     ["Rest charged to the card", "€412.80, 34 charges"],
     ["Borne by you", "€61.35, 5 charges", true],
   ])}
-  <p class="small muted">Borne by you: 3 second charges refused by the bank, 2 bills above the session limit. If many charges cost more than the hold, raise the hold (<span class="mono">HOLD_AMOUNTS</span>).</p>
+  <p class="small muted">Borne by you: 3 second charges not paid, 2 bills above the session limit. If many charges cost more than the hold, raise the hold (<span class="mono">HOLD_AMOUNTS</span>).</p>
   ${button("Open these payments", { variant: "secondary" })}`,
   { title: "Last 30 days", icon: "receipt" },
 );
@@ -127,7 +135,7 @@ export const settings = {
           notice(
             "warning",
             "Change to Cover the rest?",
-            "From the next guest charge, nothing above the hold is charged: you bear it, up to €50.00 a session at this limit. The 2 guest charges running now keep Charge the rest.",
+            "From the next guest charge, nothing above the hold is charged: you bear it, about €50.00 a session at this limit, and more if a charger does not stop. The 2 guest charges running now keep Charge the rest.",
           ) +
             `<div class="row">${button("Cancel", { variant: "secondary", go: "current" })}${button("Change the mode")}</div>`,
         ) + limit("change"),

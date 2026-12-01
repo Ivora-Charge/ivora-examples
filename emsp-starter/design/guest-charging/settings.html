@@ -1068,15 +1068,15 @@ main {
     <div role="radiogroup" aria-label="Settlement mode" class="choices">
 <button type="button" role="radio" aria-checked="true" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Charge the rest</strong><span class="tag">In use</span></span><span class="small">Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. If the second charge is refused, you bear the difference.</span></span>
+  <span class="grow"><span><strong>Charge the rest</strong><span class="tag">In use</span></span><span class="small">Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. You bear what a refused second charge leaves unpaid, and any part of a bill above the session limit.</span></span>
 </button>
 <button type="button" role="radio" aria-checked="false" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Stop at the hold</strong></span><span class="small">Ask the charger to stop as the cost nears the hold. The guest never pays more than the hold and no card is saved. Works only where operators report the running cost.</span></span>
+  <span class="grow"><span><strong>Stop at the hold</strong></span><span class="small">Ask the charger to stop as the cost nears the hold. The guest never pays more than the hold and no card is saved. Exact only where operators report the running cost.</span></span>
 </button>
 <button type="button" role="radio" aria-checked="false" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Cover the rest</strong></span><span class="small">Never charge more than the hold and never stop near it. You bear every amount above the hold, up to the session limit. No card is saved.</span></span>
+  <span class="grow"><span><strong>Cover the rest</strong></span><span class="small">Never charge more than the hold and never stop near it. You bear every amount above the hold, including any part of a bill above the session limit. No card is saved.</span></span>
 </button></div>
     
 </section>
@@ -1085,8 +1085,10 @@ main {
   <div class="field">
       <label for="multiple-current">Times the hold</label>
       <div class="multiple"><input id="multiple-current" class="mono" inputmode="numeric" value="3" aria-describedby="multiple-hint-current"><span>= <strong>€75.00</strong>, $75.00, £75.00</span></div>
-      <p id="multiple-hint-current" class="small muted">A whole number from 2 to 10. In every mode the server asks the charger to stop before a guest session's cost reaches this, and stops any guest session after 24 hours. A guest is never charged more than this for one session.</p>
+      <p id="multiple-hint-current" class="small muted">A whole number from 2 to 5. In every mode the server asks the charger to stop before a guest session's cost reaches this, and asks any guest session to stop after 24 hours. A guest is never charged more than this for one session.</p>
     </div>
+    <dl class="facts"><div><dt>A guest pays at most</dt><dd>€75.00 in Charge the rest, €25.00 in the other modes</dd></div><div><dt>You bear, per session</dt><dd>Up to about €50.00, in any mode</dd></div></dl>
+    <p class="small muted">You bear it when a second charge is refused, in Cover the rest, and in Stop at the hold when the stop comes too late. A stop is a request: what a bill is above €75.00 is yours as well.</p>
 </section><button type="button" class="btn primary" aria-disabled="true" title="Not in this mockup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span>Save</span></button></div>
       <div class="stack" data-show="blocked">
 <section class="card ">
@@ -1095,7 +1097,7 @@ main {
     <div role="radiogroup" aria-label="Settlement mode" class="choices">
 <button type="button" role="radio" aria-checked="true" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Charge the rest</strong><span class="tag">In use</span></span><span class="small">Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. If the second charge is refused, you bear the difference.</span></span>
+  <span class="grow"><span><strong>Charge the rest</strong><span class="tag">In use</span></span><span class="small">Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. You bear what a refused second charge leaves unpaid, and any part of a bill above the session limit.</span></span>
 </button>
 <button type="button" role="radio" aria-checked="false" class="choice tall" disabled>
   <span class="dot" aria-hidden="true"></span>
@@ -1103,7 +1105,7 @@ main {
 </button>
 <button type="button" role="radio" aria-checked="false" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Cover the rest</strong></span><span class="small">Never charge more than the hold and never stop near it. You bear every amount above the hold, up to the session limit. No card is saved.</span></span>
+  <span class="grow"><span><strong>Cover the rest</strong></span><span class="small">Never charge more than the hold and never stop near it. You bear every amount above the hold, including any part of a bill above the session limit. No card is saved.</span></span>
 </button></div>
     
 </section>
@@ -1112,8 +1114,10 @@ main {
   <div class="field">
       <label for="multiple-blocked">Times the hold</label>
       <div class="multiple"><input id="multiple-blocked" class="mono" inputmode="numeric" value="3" aria-describedby="multiple-hint-blocked"><span>= <strong>€75.00</strong>, $75.00, £75.00</span></div>
-      <p id="multiple-hint-blocked" class="small muted">A whole number from 2 to 10. In every mode the server asks the charger to stop before a guest session's cost reaches this, and stops any guest session after 24 hours. A guest is never charged more than this for one session.</p>
+      <p id="multiple-hint-blocked" class="small muted">A whole number from 2 to 5. In every mode the server asks the charger to stop before a guest session's cost reaches this, and asks any guest session to stop after 24 hours. A guest is never charged more than this for one session.</p>
     </div>
+    <dl class="facts"><div><dt>A guest pays at most</dt><dd>€75.00 in Charge the rest, €25.00 in the other modes</dd></div><div><dt>You bear, per session</dt><dd>Up to about €50.00, in any mode</dd></div></dl>
+    <p class="small muted">You bear it when a second charge is refused, in Cover the rest, and in Stop at the hold when the stop comes too late. A stop is a request: what a bill is above €75.00 is yours as well.</p>
 </section><button type="button" class="btn primary" aria-disabled="true" title="Not in this mockup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span>Save</span></button></div>
       <div class="stack" data-show="change">
 <section class="card ">
@@ -1122,20 +1126,20 @@ main {
     <div role="radiogroup" aria-label="Settlement mode" class="choices">
 <button type="button" role="radio" aria-checked="false" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Charge the rest</strong><span class="tag">In use</span></span><span class="small">Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. If the second charge is refused, you bear the difference.</span></span>
+  <span class="grow"><span><strong>Charge the rest</strong><span class="tag">In use</span></span><span class="small">Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. You bear what a refused second charge leaves unpaid, and any part of a bill above the session limit.</span></span>
 </button>
 <button type="button" role="radio" aria-checked="false" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Stop at the hold</strong></span><span class="small">Ask the charger to stop as the cost nears the hold. The guest never pays more than the hold and no card is saved. Works only where operators report the running cost.</span></span>
+  <span class="grow"><span><strong>Stop at the hold</strong></span><span class="small">Ask the charger to stop as the cost nears the hold. The guest never pays more than the hold and no card is saved. Exact only where operators report the running cost.</span></span>
 </button>
 <button type="button" role="radio" aria-checked="true" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Cover the rest</strong></span><span class="small">Never charge more than the hold and never stop near it. You bear every amount above the hold, up to the session limit. No card is saved.</span></span>
+  <span class="grow"><span><strong>Cover the rest</strong></span><span class="small">Never charge more than the hold and never stop near it. You bear every amount above the hold, including any part of a bill above the session limit. No card is saved.</span></span>
 </button></div>
     
 <div class="notice warning" role="alert">
   <p class="t">Change to Cover the rest?</p>
-  <p>From the next guest charge, nothing above the hold is charged: you bear it, up to €50.00 a session at this limit. The 2 guest charges running now keep Charge the rest.</p>
+  <p>From the next guest charge, nothing above the hold is charged: you bear it, about €50.00 a session at this limit, and more if a charger does not stop. The 2 guest charges running now keep Charge the rest.</p>
 </div><div class="row"><button type="button" class="btn secondary" data-go="current"><span>Cancel</span></button><button type="button" class="btn primary" aria-disabled="true" title="Not in this mockup"><span>Change the mode</span></button></div>
 </section>
 <section class="card ">
@@ -1143,8 +1147,10 @@ main {
   <div class="field">
       <label for="multiple-change">Times the hold</label>
       <div class="multiple"><input id="multiple-change" class="mono" inputmode="numeric" value="3" aria-describedby="multiple-hint-change"><span>= <strong>€75.00</strong>, $75.00, £75.00</span></div>
-      <p id="multiple-hint-change" class="small muted">A whole number from 2 to 10. In every mode the server asks the charger to stop before a guest session's cost reaches this, and stops any guest session after 24 hours. A guest is never charged more than this for one session.</p>
+      <p id="multiple-hint-change" class="small muted">A whole number from 2 to 5. In every mode the server asks the charger to stop before a guest session's cost reaches this, and asks any guest session to stop after 24 hours. A guest is never charged more than this for one session.</p>
     </div>
+    <dl class="facts"><div><dt>A guest pays at most</dt><dd>€75.00 in Charge the rest, €25.00 in the other modes</dd></div><div><dt>You bear, per session</dt><dd>Up to about €50.00, in any mode</dd></div></dl>
+    <p class="small muted">You bear it when a second charge is refused, in Cover the rest, and in Stop at the hold when the stop comes too late. A stop is a request: what a bill is above €75.00 is yours as well.</p>
 </section></div>
       <div class="stack" data-show="first">
 <section class="card ">
@@ -1153,15 +1159,15 @@ main {
     <div role="radiogroup" aria-label="Settlement mode" class="choices">
 <button type="button" role="radio" aria-checked="true" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Charge the rest</strong><span class="tag">Recommended</span></span><span class="small">Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. If the second charge is refused, you bear the difference.</span></span>
+  <span class="grow"><span><strong>Charge the rest</strong><span class="tag">Recommended</span></span><span class="small">Capture the hold, then charge the amount above it to the same card when the bill arrives. The guest agrees to that before the card page, and the card is saved until the charge is settled. You bear what a refused second charge leaves unpaid, and any part of a bill above the session limit.</span></span>
 </button>
 <button type="button" role="radio" aria-checked="false" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Stop at the hold</strong></span><span class="small">Ask the charger to stop as the cost nears the hold. The guest never pays more than the hold and no card is saved. Works only where operators report the running cost.</span></span>
+  <span class="grow"><span><strong>Stop at the hold</strong></span><span class="small">Ask the charger to stop as the cost nears the hold. The guest never pays more than the hold and no card is saved. Exact only where operators report the running cost.</span></span>
 </button>
 <button type="button" role="radio" aria-checked="false" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>Cover the rest</strong></span><span class="small">Never charge more than the hold and never stop near it. You bear every amount above the hold, up to the session limit. No card is saved.</span></span>
+  <span class="grow"><span><strong>Cover the rest</strong></span><span class="small">Never charge more than the hold and never stop near it. You bear every amount above the hold, including any part of a bill above the session limit. No card is saved.</span></span>
 </button></div>
     
 </section>
@@ -1170,8 +1176,10 @@ main {
   <div class="field">
       <label for="multiple-first">Times the hold</label>
       <div class="multiple"><input id="multiple-first" class="mono" inputmode="numeric" value="3" aria-describedby="multiple-hint-first"><span>= <strong>€75.00</strong>, $75.00, £75.00</span></div>
-      <p id="multiple-hint-first" class="small muted">A whole number from 2 to 10. In every mode the server asks the charger to stop before a guest session's cost reaches this, and stops any guest session after 24 hours. A guest is never charged more than this for one session.</p>
+      <p id="multiple-hint-first" class="small muted">A whole number from 2 to 5. In every mode the server asks the charger to stop before a guest session's cost reaches this, and asks any guest session to stop after 24 hours. A guest is never charged more than this for one session.</p>
     </div>
+    <dl class="facts"><div><dt>A guest pays at most</dt><dd>€75.00 in Charge the rest, €25.00 in the other modes</dd></div><div><dt>You bear, per session</dt><dd>Up to about €50.00, in any mode</dd></div></dl>
+    <p class="small muted">You bear it when a second charge is refused, in Cover the rest, and in Stop at the hold when the stop comes too late. A stop is a request: what a bill is above €75.00 is yours as well.</p>
 </section><button type="button" class="btn primary" aria-disabled="true" title="Not in this mockup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span>Save</span></button></div>
     </div>
     <div class="stack">
@@ -1195,7 +1203,7 @@ main {
 <section class="card ">
   <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3.5h12v17l-2-1.5-2 1.5-2-1.5-2 1.5-2-1.5-2 1.5v-17Z"/><path d="M9 8h6"/><path d="M9 12h6"/><path d="M9 16h3"/></svg></span><h2>Last 30 days</h2></div>
   <dl class="facts"><div><dt>Guest charges</dt><dd>212</dd></div><div><dt>Cost more than the hold</dt><dd>37 (17%)</dd></div><div><dt>Rest charged to the card</dt><dd>€412.80, 34 charges</dd></div><div><dt>Borne by you</dt><dd class="strong">€61.35, 5 charges</dd></div></dl>
-  <p class="small muted">Borne by you: 3 second charges refused by the bank, 2 bills above the session limit. If many charges cost more than the hold, raise the hold (<span class="mono">HOLD_AMOUNTS</span>).</p>
+  <p class="small muted">Borne by you: 3 second charges not paid, 2 bills above the session limit. If many charges cost more than the hold, raise the hold (<span class="mono">HOLD_AMOUNTS</span>).</p>
   <button type="button" class="btn secondary" aria-disabled="true" title="Not in this mockup"><span>Open these payments</span></button>
 </section></div>
       

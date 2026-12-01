@@ -41,11 +41,11 @@ const payRest = (brand) =>
     ${term("You pay the operator's bill for this session. Up to €25.00 it comes from the hold, and the rest of the hold is released.")}
     ${term("If the bill is higher, we charge the amount above €25.00 to the same card when the bill arrives, usually within minutes. In total you pay <strong>never more than €75.00</strong> for this session.")}
     ${term("We ask the charger to stop before the cost reaches €75.00.")}
-    ${term("Stripe saves your card for this network until this charge is settled, at most 7 days. Then it is deleted. It is used for nothing else.")}
+    ${term("Stripe saves your card for this network until this charge is settled, at most 7 days from now. Then it is deleted. It is used for nothing else.")}
   </ul>
   <button type="button" role="checkbox" aria-checked="false" id="agree" class="choice tall">
     <span class="dot" aria-hidden="true">${icon("check")}</span>
-    <span class="grow">I agree that ${brand.name} saves this card and may charge it once more, without asking me again, for the part of this session's bill above €25.00: at most €50.00, within 7 days.</span>
+    <span class="grow">I agree that ${brand.name} saves this card and may charge it once more, without asking me again, for the part of this session's bill above €25.00: at most €50.00, within 7 days from now.</span>
   </button>
   ${email("rest")}
   <a class="btn primary" href="modes.html#cardpage" aria-disabled="true" data-needs="agree" aria-describedby="agree-hint">${icon("card")}<span>Continue to card</span></a>
@@ -126,7 +126,7 @@ export const modes = {
           ${field("rest-number", "Card information", "4242 4242 4242 4242")}
           <div class="s-row">${field("rest-expiry", "Expiry", "12 / 29")}${field("rest-cvc", "CVC", "123")}</div>
           ${field("rest-name", "Name on card", "A. Driver")}
-          <p class="s-message">This places a <strong>€25.00 hold</strong>. If your session costs more, the amount above €25.00, at most €50.00, is charged to this card when the bill arrives.</p>
+          <p class="s-message">This places a <strong>€25.00 hold</strong>. If your session costs more, the amount above €25.00, at most €50.00, is charged to this card when the bill arrives. <a href="#" aria-disabled="true">Terms</a></p>
           <p class="s-muted s-message">[Stripe's notice that ${brand.name} saves this card for a later payment]</p>
           <a class="s-pay" href="status.html#confirming">Pay</a>
           <p class="s-muted s-back"><a href="#rest">Back to ${brand.name}</a></p>
