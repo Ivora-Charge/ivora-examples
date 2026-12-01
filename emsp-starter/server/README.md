@@ -784,8 +784,9 @@ For a Supabase project you already have or make yourself, or to import the repos
 ### After the first deploy
 
 1. For the scheduled pulls, token push retries and the payment sweep, set `CRON_SECRET` ([make it on the Setup page](#make-the-two-secrets); at least 32 characters; Vercel Cron then sends it as `Authorization: Bearer <CRON_SECRET>` itself). `vercel.json` declares `/api/cron/ocpi-sync` once a day (`0 4 * * *`), because Vercel's free plan runs crons at most once a day and refuses a more frequent schedule. **Live payments need it every minute** (`* * * * *` on a paid plan, or any scheduler that sends the header): card holds are refused while the payment sweep has not run for 5 minutes. Without payments, every 15 minutes (`*/15 * * * *`) is enough. Without `CRON_SECRET` the route answers 503.
-2. For payments, add the Stripe variables and the webhook; see [Go live with payments](#go-live-with-payments). For receipts and push, add `RESEND_API_KEY`, `RECEIPT_FROM` and `EXPO_ACCESS_TOKEN`. For a web build of the app on its own origin, add that origin to `APP_ORIGINS`.
-3. Give your CPOs the versions URL from **Peers** (`PUBLIC_BASE_URL` followed by `/ocpi/versions`), or connect to theirs (**Connect a peer**).
+2. **Function time limit.** Starting a charge runs the card hold and the START_SESSION request inside one request, so on a cold start it is the slowest route. `POST /api/v1/charges` (start) and `POST /api/v1/charges/{id}/stop` set `export const maxDuration = 60` (seconds) in their `route.ts`. 60 s is the most Vercel's free (Hobby) plan accepts when Fluid compute is off, so the deployment never fails on the plan's limit; with Fluid compute on, Hobby and the paid plans allow more (check [Vercel's limits](https://vercel.com/docs/functions/limitations) for your plan). A start normally needs well under 30 s, even on a cold start; 60 s covers a slow Stripe or CPO that still answers. A database that hangs can pass it. To raise the limit, change the number in those two files (the cron route sets 300 s the same way) and redeploy. See [A start stopped by the time limit](#a-start-stopped-by-the-time-limit).
+3. For payments, add the Stripe variables and the webhook; see [Go live with payments](#go-live-with-payments). For receipts and push, add `RESEND_API_KEY`, `RECEIPT_FROM` and `EXPO_ACCESS_TOKEN`. For a web build of the app on its own origin, add that origin to `APP_ORIGINS`.
+4. Give your CPOs the versions URL from **Peers** (`PUBLIC_BASE_URL` followed by `/ocpi/versions`), or connect to theirs (**Connect a peer**).
 
 ### The server's address on Vercel
 
@@ -810,6 +811,13 @@ For a public demo, set `DEMO_MODE=true` and nothing else. The Deploy button's pr
 ### First deploy: troubleshooting
 
 The server logs the table or endpoint and the HTTP status of a refused Supabase request (for example `Location API search failed: DatabaseRequestError: Database request failed: GET emsp_locations (HTTP 404)`), never a key, token, email or row value. Read the function logs first.
+
+- **A start stopped by the time limit.** When the function is stopped after the card hold and before START_SESSION goes out (a slow cold start on a short limit), nothing reaches the CPO and the start ends by itself:
+  - **Driver:** the app shows "Waiting for the charger…" for up to 2 minutes (the claim's deadline), then "The charging network refused the request. Try again later." The driver can tap again once the 2 minutes are over.
+  - **Admin:** the payment's page (Command status, Delivery, Error) shows `failed`, "Not sent: no request left this server" and "Not sent: it stopped before the request went out", and the payment ends `released`.
+  - **If the stop came later,** after the command was marked `sending`, the start ends `timed_out` 3 minutes later as "Sent, outcome uncertain" even though nothing was sent (the server cannot tell the two apart), and its hold is released 30 minutes after that.
+  - **How long:** the app's own polling or a tap ends an overdue start; otherwise the next run of the sweep (`/api/cron/ocpi-sync`, every minute for live payments).
+  - **Fix:** look for `Task timed out` or a 504 on `POST /api/v1/charges` in the function logs, then raise `maxDuration` (see [After the first deploy](#after-the-first-deploy)) and make sure the sweep runs every minute.
 
 - **HTTP 404 on a table**: the migrations are not applied. Run `npm run db:migrate` or the files in `supabase/migrations` in filename order (see [Database](#database)). To see what is applied, run in the Supabase SQL editor: `select filename from public.emsp_schema_migrations order by 1;`.
 - **HTTP 401 or 403**: the wrong key. `SUPABASE_SERVICE_ROLE_KEY` (or, when it is unset, `SUPABASE_SECRET_KEY`) takes the secret key (`sb_secret_...`) or the legacy `service_role` key, not the publishable or `anon` key, and it must come from the same project as `SUPABASE_URL`. A leftover `SUPABASE_SERVICE_ROLE_KEY` of another project wins over the integration's key: remove it.
