@@ -62,9 +62,18 @@ export async function listMigrations(directory) {
     .sort();
 }
 
-/** Files carry their own begin/commit for the SQL editor; the runner supplies one transaction. */
+// Whitespace, `--` line comments and `/* */` blocks: what may precede a file's first statement.
+const LEADING_COMMENTS = /^(?:\s+|--[^\n]*|\/\*[\s\S]*?\*\/)*/;
+
+/**
+ * Files carry their own begin/commit for the SQL editor; the runner supplies one
+ * transaction. Removes the first statement if it is `begin;` (after any header
+ * comments, which stay) and a closing `commit;`.
+ */
 export function stripTransaction(sql) {
-  return sql.replace(/^\s*begin;\s*/i, "").replace(/\s*commit;\s*$/i, "");
+  const header = LEADING_COMMENTS.exec(sql)[0];
+  const body = sql.slice(header.length).replace(/^begin;\s*/i, "");
+  return (header + body).replace(/\s*commit;\s*$/i, "");
 }
 
 /** How long a run waits for the migration lock, or for a lock on a table it changes. */
