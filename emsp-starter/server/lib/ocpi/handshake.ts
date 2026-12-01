@@ -18,7 +18,7 @@ import {
   TOKEN_PATTERN,
 } from "./schema";
 import { ocpiResponse, readJson, type OcpiContext } from "./server";
-import type { Peer, PeerStore } from "./store";
+import { PartyClaimedError, type Peer, type PeerStore } from "./store";
 import { decryptToken, encryptToken, generateToken, hashToken } from "./tokens";
 import {
   sameParty,
@@ -195,22 +195,26 @@ async function checkRoles(
 }
 
 /**
- * The same check again, after the roles were written. checkRoles reads the other peers
- * and the write follows, so two peers claiming one party at the same time can both pass
- * it. Each then looks again at what is stored: whoever sees the other's claim backs out,
- * so both cannot stay (at worst both back out, and retry). Returns why, or null.
+ * Why the store refused a write with PartyClaimedError. checkRoles reads the other peers
+ * before the write; the store's unique claim per party (PeerStore.updatePeer) is what
+ * keeps two peers from holding one party when two writes race past that read. The
+ * refused write changed nothing, so there is nothing to back out: this only words the
+ * refusal, with the other peer's name when it is found.
  */
-async function claimLost(
+async function claimRefusal(
   store: PeerStore,
   roles: CredentialsRole[],
   peerId: string,
-): Promise<HandshakeError | null> {
+): Promise<HandshakeError> {
   try {
     await checkRoles(store, roles, peerId);
-    return null;
   } catch (e) {
     return asHandshakeError(e, "The peer's roles were refused");
   }
+  return new HandshakeError(
+    "A party of the peer is already registered by another peer",
+    STATUS.CLIENT_ERROR,
+  );
 }
 
 /**
@@ -323,26 +327,28 @@ export async function connectToCpo(
       correlationId,
       client,
     );
-    const registered = await store.updatePeer(
-      peer.id,
-      {
-        status: "registered",
-        versionsUrl: final.versionsUrl,
-        version: final.version,
-        roles: theirs.roles,
-        endpoints: final.endpoints,
-        tokenCiphertext: encryptToken(theirs.token, peer.id),
-        registeredAt: new Date().toISOString(),
-      },
-      "pending",
-    );
+    let registered: Peer | null;
+    try {
+      registered = await store.updatePeer(
+        peer.id,
+        {
+          status: "registered",
+          versionsUrl: final.versionsUrl,
+          version: final.version,
+          roles: theirs.roles,
+          endpoints: final.endpoints,
+          tokenCiphertext: encryptToken(theirs.token, peer.id),
+          registeredAt: new Date().toISOString(),
+        },
+        "pending",
+      );
+    } catch (e) {
+      if (e instanceof PartyClaimedError)
+        throw await claimRefusal(store, theirs.roles, peer.id);
+      throw e;
+    }
     if (!registered)
       throw new HandshakeError("The peer changed during registration");
-    const lost = await claimLost(store, theirs.roles, peer.id);
-    if (lost) {
-      await markUnregistered(store, peer.id, "registered").catch(() => {});
-      throw lost;
-    }
     await store.audit({
       actor,
       action: "ocpi.peer.registered",
@@ -524,27 +530,32 @@ export async function postCredentials(ctx: OcpiContext): Promise<Response> {
   const tokenC = generateToken();
   const hashC = hashToken(tokenC);
   await store.issueToken({ hash: hashC, peerId: peer.id, scope: "full" });
-  const registered = await store.updatePeer(
-    peer.id,
-    {
-      status: "registered",
-      versionsUrl: found.versionsUrl,
-      version: found.version,
-      roles: theirs.roles,
-      endpoints: found.endpoints,
-      tokenCiphertext: encryptToken(theirs.token, peer.id),
-      registeredAt: new Date().toISOString(),
-    },
-    "pending",
-  );
+  let registered: Peer | null;
+  try {
+    registered = await store.updatePeer(
+      peer.id,
+      {
+        status: "registered",
+        versionsUrl: found.versionsUrl,
+        version: found.version,
+        roles: theirs.roles,
+        endpoints: found.endpoints,
+        tokenCiphertext: encryptToken(theirs.token, peer.id),
+        registeredAt: new Date().toISOString(),
+      },
+      "pending",
+    );
+  } catch (e) {
+    // The party was taken between the check and the write: nothing was written, and
+    // the invitation (Token A) stays as it was.
+    await store.revokeToken(hashC);
+    if (e instanceof PartyClaimedError)
+      toProblem(await claimRefusal(store, theirs.roles, peer.id));
+    throw e;
+  }
   if (!registered) {
     await store.revokeToken(hashC);
     throw notAllowed("Already registered");
-  }
-  const lost = await claimLost(store, theirs.roles, peer.id);
-  if (lost) {
-    await markUnregistered(store, peer.id, "registered").catch(() => {});
-    toProblem(lost);
   }
   // Token A is single-use.
   await store.revokePeerTokens(peer.id, hashC);
@@ -575,27 +586,31 @@ export async function putCredentials(ctx: OcpiContext): Promise<Response> {
   const tokenC = generateToken();
   const hashC = hashToken(tokenC);
   await store.issueToken({ hash: hashC, peerId: peer.id, scope: "full" });
-  const updated = await store.updatePeer(
-    peer.id,
-    {
-      versionsUrl: found.versionsUrl,
-      version: found.version,
-      roles: theirs.roles,
-      endpoints: found.endpoints,
-      tokenCiphertext: encryptToken(theirs.token, peer.id),
-    },
-    "registered",
-  );
+  let updated: Peer | null;
+  try {
+    updated = await store.updatePeer(
+      peer.id,
+      {
+        versionsUrl: found.versionsUrl,
+        version: found.version,
+        roles: theirs.roles,
+        endpoints: found.endpoints,
+        tokenCiphertext: encryptToken(theirs.token, peer.id),
+      },
+      "registered",
+    );
+  } catch (e) {
+    // The party was taken between the check and the write. Nothing was written, and no
+    // token was revoked yet: the peer keeps its roles and the token it called with, and
+    // may try again. Only the new token we issued is dropped; it was never returned.
+    await store.revokeToken(hashC);
+    if (e instanceof PartyClaimedError)
+      toProblem(await claimRefusal(store, theirs.roles, peer.id));
+    throw e;
+  }
   if (!updated) {
     await store.revokeToken(hashC);
     throw notAllowed("Not registered");
-  }
-  const lost = await claimLost(store, theirs.roles, peer.id);
-  if (lost) {
-    // Back to the roles it had; its new token stays valid.
-    await store.updatePeer(peer.id, { roles: peer.roles }, "registered");
-    await store.revokePeerTokens(peer.id, hashC);
-    toProblem(lost);
   }
   // The token this request came with, and any older one, stop working now.
   await store.revokePeerTokens(peer.id, hashC);
@@ -714,23 +729,28 @@ export async function rotateCredentials(
   } catch {
     // Keep the endpoints we had; the next rotation reads them again.
   }
-  const updated = await store.updatePeer(
-    peerId,
-    {
-      tokenCiphertext: encryptToken(theirs.token, peerId),
-      roles,
-      endpoints,
-      versionsUrl,
-    },
-    "registered",
-  );
-  if (updated && !refused) {
-    const lost = await claimLost(store, roles, peerId);
-    if (lost) {
-      refused = lost;
-      roles = peer.roles;
-      await store.updatePeer(peerId, { roles }, "registered");
-    }
+  const write = (r?: CredentialsRole[]) =>
+    store.updatePeer(
+      peerId,
+      {
+        tokenCiphertext: encryptToken(theirs.token, peerId),
+        ...(r && { roles: r }),
+        endpoints,
+        versionsUrl,
+      },
+      "registered",
+    );
+  let updated: Peer | null;
+  try {
+    updated = await write(roles);
+  } catch (e) {
+    if (!(e instanceof PartyClaimedError)) throw e;
+    // A party of the new roles was taken after the check: that write changed nothing.
+    // Store the new token and leave the stored roles as they are (a write without
+    // roles claims nothing new, so it cannot be refused the same way).
+    refused = await claimRefusal(store, roles, peerId);
+    roles = peer.roles;
+    updated = await write();
   }
   await store.revokePeerTokens(peerId, hashB);
   await store.audit({

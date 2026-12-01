@@ -2563,7 +2563,7 @@ describe("conflicts between peers cannot both pass at the same time", () => {
     expect(registered).toHaveLength(1);
   });
 
-  it("a direct CPO registering a party a hub accepts meanwhile: the registration backs out", async () => {
+  it("a direct CPO registering a party a hub accepts meanwhile: the registration is refused", async () => {
     const racy = Object.create(peers) as PeerStore;
     let once = true;
     racy.updatePeer = async (id, patch, ...rest) => {
@@ -2584,7 +2584,9 @@ describe("conflicts between peers cannot both pass at the same time", () => {
       ),
     ).rejects.toThrow(/already reached through a roaming hub/);
     const cpo = (await peers.listPeers()).find((p) => p.label === "Mock CPO")!;
-    expect(cpo.status).toBe("unregistered");
+    // Nothing of its roles was written: it never became registered.
+    expect(cpo.status).toBe("failed");
+    expect(cpo.roles).toEqual([]);
     expect(trustedParties((await peers.getPeer(hubPeer.id))!)).toEqual([
       direct.party,
     ]);

@@ -1,6 +1,12 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import type { CredentialsRole, Endpoint, Party } from "./types";
+import { claimedParties } from "./parties";
+import {
+  sameParty,
+  type CredentialsRole,
+  type Endpoint,
+  type Party,
+} from "./types";
 
 /**
  * The peer registry: every CPO this eMSP is connected to (or is connecting to), with
@@ -198,6 +204,18 @@ export const REFUSAL_WINDOW_MS = 60_000;
 /** Most new refused parties a hub peer gets per REFUSAL_WINDOW_MS (also in the SQL). */
 export const MAX_NEW_REFUSED = 10;
 
+/**
+ * A write would give a peer a party another registered peer holds. The store refuses
+ * it as a whole (the database does so with a unique claim per party), so nothing of the
+ * write is kept and no back-out is needed.
+ */
+export class PartyClaimedError extends Error {
+  constructor() {
+    super("A party of this peer is already held by another peer");
+    this.name = "PartyClaimedError";
+  }
+}
+
 export interface PeerStore {
   createPeer(input: {
     label: string;
@@ -212,7 +230,8 @@ export interface PeerStore {
    * Changes a peer. With `ifStatus`, only when the peer still has that status: returns
    * null otherwise, so two concurrent handshakes cannot both win. With `ifRev`,
    * only when the peer still has that `rev` (nobody changed it since it was read:
-   * compare-and-set).
+   * compare-and-set). Throws PartyClaimedError, writing nothing, when the peer would
+   * then hold a party (claimedParties) that another peer holds.
    */
   updatePeer(
     id: string,
@@ -328,6 +347,14 @@ export class MemoryPeerStore implements PeerStore {
     const p = this.peers.get(id);
     if (!p || (ifStatus && p.status !== ifStatus)) return null;
     if (ifRev !== undefined && p.rev !== ifRev) return null;
+    const next = { ...p, ...structuredClone(patch) };
+    const held = claimedParties(next);
+    for (const other of this.peers.values())
+      if (
+        other.id !== id &&
+        claimedParties(other).some((c) => held.some((h) => sameParty(c, h)))
+      )
+        throw new PartyClaimedError();
     Object.assign(p, structuredClone(patch), {
       rev: p.rev + 1,
       updatedAt: new Date().toISOString(),

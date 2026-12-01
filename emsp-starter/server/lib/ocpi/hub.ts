@@ -15,7 +15,13 @@ import {
   isPartyOfPeer,
   MAX_OFFERED,
 } from "./parties";
-import type { HubParty, HubPushMode, Peer, PeerStore } from "./store";
+import {
+  PartyClaimedError,
+  type HubParty,
+  type HubPushMode,
+  type Peer,
+  type PeerStore,
+} from "./store";
 import { decryptToken } from "./tokens";
 import { sameParty, type Party } from "./types";
 
@@ -113,47 +119,45 @@ export async function acceptParty(
   const name = input.name?.trim().slice(0, 100) || undefined;
   const why = await conflict(deps.store, peer, party);
   if (why) throw new HandshakeError(why);
-  const done = await editHubParties(
-    deps.store,
-    peerId,
-    (current) => {
-      const held = current.hubParties.find((h) => sameParty(h, party));
-      const next: HubParty = {
-        ...party,
-        status: "trusted",
-        source: held?.source ?? "admin",
-        ...((name ?? held?.name) && { name: name ?? held?.name }),
-        // Accepting a trusted party again does not restart its "trusted since".
-        ...(held?.status === "trusted"
-          ? held.trustedAt && { trustedAt: held.trustedAt }
-          : { trustedAt: (deps.now?.() ?? new Date()).toISOString() }),
-      };
-      return {
-        hubParties: [
-          ...current.hubParties.filter((h) => !sameParty(h, party)),
-          next,
-        ],
-        result: held,
-      };
-    },
-    "registered",
-  );
+  let done: Awaited<ReturnType<typeof editHubParties<HubParty | undefined>>>;
+  try {
+    done = await editHubParties(
+      deps.store,
+      peerId,
+      (current) => {
+        const held = current.hubParties.find((h) => sameParty(h, party));
+        const next: HubParty = {
+          ...party,
+          status: "trusted",
+          source: held?.source ?? "admin",
+          ...((name ?? held?.name) && { name: name ?? held?.name }),
+          // Accepting a trusted party again does not restart its "trusted since".
+          ...(held?.status === "trusted"
+            ? held.trustedAt && { trustedAt: held.trustedAt }
+            : { trustedAt: (deps.now?.() ?? new Date()).toISOString() }),
+        };
+        return {
+          hubParties: [
+            ...current.hubParties.filter((h) => !sameParty(h, party)),
+            next,
+          ],
+          result: held,
+        };
+      },
+      "registered",
+    );
+  } catch (e) {
+    // Another peer took the party between the check and the write: the store refused the
+    // write as a whole (its unique claim per party), so nothing is left to back out.
+    if (e instanceof PartyClaimedError)
+      throw new HandshakeError(
+        (await conflict(deps.store, peer, party)) ??
+          `${idOf(party)} is already held by another peer`,
+      );
+    throw e;
+  }
   if (!done) throw new HandshakeError("The peer changed; try again");
   const { peer: updated, result: held } = done;
-  // conflict() read the other peers before the write: look again now. Another peer
-  // that claimed the party meanwhile makes this accept back out (the other peer does
-  // the same on its side), so the two cannot both stay.
-  const lost = await conflict(deps.store, peer, party);
-  if (lost) {
-    await editHubParties(deps.store, peerId, (current) => ({
-      hubParties: [
-        ...current.hubParties.filter((h) => !sameParty(h, party)),
-        ...(held ? [held] : []),
-      ],
-      result: null,
-    }));
-    throw new HandshakeError(lost);
-  }
   await deps.store.audit({
     actor: deps.actor ?? "admin",
     action: "ocpi.hub.party_trusted",

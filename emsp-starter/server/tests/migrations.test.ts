@@ -819,3 +819,173 @@ describe("roaming hub parties (202611160001_hub_parties)", () => {
       });
   });
 });
+
+describe("one peer per party (202611270001_ocpi_party_claims)", () => {
+  const role = (r: string, cc: string, pid: string) => ({
+    role: r,
+    country_code: cc,
+    party_id: pid,
+    business_details: { name: "x" },
+  });
+  const peer = async () =>
+    (
+      await db.query<{ id: string }>(
+        `insert into public.emsp_ocpi_peers (label, direction) values ('P', 'outbound') returning id`,
+      )
+    ).rows[0].id;
+  const register = (id: string, roles: unknown[], hubParties: unknown[] = []) =>
+    db.query(
+      `update public.emsp_ocpi_peers set status = 'registered', registered_at = now(), token_ciphertext = 'v1:x', roles = $2::jsonb, hub_parties = $3::jsonb where id = $1`,
+      [id, JSON.stringify(roles), JSON.stringify(hubParties)],
+    );
+  const claims = async (id: string) =>
+    (
+      await db.query<{ k: string }>(
+        `select country_code || '-' || party_id as k from public.emsp_ocpi_party_claims where peer_id = $1 order by 1`,
+        [id],
+      )
+    ).rows.map((r) => r.k);
+
+  it("lets a second peer register a party only after the first lets it go, and rolls the refused write back", async () => {
+    const a = await peer();
+    const b = await peer();
+    await register(a, [role("CPO", "zz", "aaa")]);
+    expect(await claims(a)).toEqual(["ZZ-AAA"]);
+    await expect(
+      register(b, [role("CPO", "ZZ", "AAA"), role("CPO", "ZZ", "BBB")]),
+    ).rejects.toMatchObject({ code: "23505" });
+    // The refused write left nothing: b is still pending with no roles or claims.
+    const { rows } = await db.query<{ status: string; roles: unknown[] }>(
+      `select status, roles from public.emsp_ocpi_peers where id = $1`,
+      [b],
+    );
+    expect(rows[0]).toEqual({ status: "pending", roles: [] });
+    expect(await claims(b)).toEqual([]);
+
+    await db.query(
+      `update public.emsp_ocpi_peers set status = 'unregistered' where id = $1`,
+      [a],
+    );
+    expect(await claims(a)).toEqual([]);
+    await register(b, [role("CPO", "ZZ", "AAA")]);
+    expect(await claims(b)).toEqual(["ZZ-AAA"]);
+  });
+
+  it("claims a hub's HUB role and trusted parties, never offered ones or CPO roles it declares", async () => {
+    const hub = await peer();
+    await register(
+      hub,
+      [role("HUB", "ZZ", "HUB"), role("CPO", "ZZ", "DEC")],
+      [
+        {
+          countryCode: "ZZ",
+          partyId: "TRU",
+          status: "trusted",
+          source: "admin",
+        },
+        {
+          countryCode: "ZZ",
+          partyId: "OFR",
+          status: "offered",
+          source: "credentials",
+        },
+      ],
+    );
+    expect(await claims(hub)).toEqual(["ZZ-HUB", "ZZ-TRU"]);
+    const other = await peer();
+    await register(other, [role("CPO", "ZZ", "DEC"), role("CPO", "ZZ", "OFR")]);
+    // Trusting a party another peer holds is refused; trusting a free one works, and
+    // dropping a trusted party releases it.
+    await expect(
+      db.query(
+        `update public.emsp_ocpi_peers set hub_parties = hub_parties || '[{"countryCode":"ZZ","partyId":"DEC","status":"trusted","source":"admin"}]'::jsonb where id = $1`,
+        [hub],
+      ),
+    ).rejects.toMatchObject({ code: "23505" });
+    await db.query(
+      `update public.emsp_ocpi_peers set hub_parties = '[]'::jsonb where id = $1`,
+      [hub],
+    );
+    expect(await claims(hub)).toEqual(["ZZ-HUB"]);
+  });
+
+  it("drops a peer's claims with the peer, and keeps the table closed to the Data API roles", async () => {
+    const id = await peer();
+    await register(id, [role("CPO", "ZZ", "DEL")]);
+    await db.query(`delete from public.emsp_ocpi_peers where id = $1`, [id]);
+    expect(await claims(id)).toEqual([]);
+    for (const r of ["anon", "authenticated"] as const)
+      await asRole(db, r, async () => {
+        await expect(
+          db.query("select * from public.emsp_ocpi_party_claims"),
+        ).rejects.toThrow(/permission denied/);
+      });
+  });
+
+  it("gives a party two registered peers already hold to the earlier one, and refuses the other's next claim of it", async () => {
+    const before = await migratedDatabase({
+      before: "202611270001_ocpi_party_claims.sql",
+    });
+    try {
+      const add = async (
+        label: string,
+        registeredAt: string,
+        roles: unknown[],
+      ) =>
+        (
+          await before.query<{ id: string }>(
+            `insert into public.emsp_ocpi_peers (label, direction, status, registered_at, token_ciphertext, roles)
+             values ($1, 'outbound', 'registered', $2, 'v1:x', $3::jsonb) returning id`,
+            [label, registeredAt, JSON.stringify(roles)],
+          )
+        ).rows[0].id;
+      const later = await add("Later", "2026-11-02T00:00:00Z", [
+        role("CPO", "ZZ", "DUP"),
+        role("CPO", "ZZ", "OWN"),
+      ]);
+      const earlier = await add("Earlier", "2026-11-01T00:00:00Z", [
+        role("CPO", "zz", "dup"),
+      ]);
+      const pending = (
+        await before.query<{ id: string }>(
+          `insert into public.emsp_ocpi_peers (label, direction, roles) values ('Pending', 'inbound', $1::jsonb) returning id`,
+          [JSON.stringify([role("CPO", "ZZ", "PND")])],
+        )
+      ).rows[0].id;
+      await applyMigrations(before);
+      const claimsOn = async (id: string) =>
+        (
+          await before.query<{ k: string }>(
+            `select country_code || '-' || party_id as k from public.emsp_ocpi_party_claims where peer_id = $1 order by 1`,
+            [id],
+          )
+        ).rows.map((r) => r.k);
+      expect(await claimsOn(earlier)).toEqual(["ZZ-DUP"]);
+      expect(await claimsOn(later)).toEqual(["ZZ-OWN"]);
+      expect(await claimsOn(pending)).toEqual([]);
+      // The later peer cannot write roles that still hold the shared party ...
+      await expect(
+        before.query(
+          `update public.emsp_ocpi_peers set roles = roles where id = $1`,
+          [later],
+        ),
+      ).rejects.toMatchObject({ code: "23505" });
+      // ... but can drop it, and its own party stays its own.
+      await before.query(
+        `update public.emsp_ocpi_peers set roles = $2::jsonb where id = $1`,
+        [later, JSON.stringify([role("CPO", "ZZ", "OWN")])],
+      );
+      expect(await claimsOn(later)).toEqual(["ZZ-OWN"]);
+    } finally {
+      await before.close();
+    }
+  });
+
+  it("runs as the service role: a claim is written by the peer update itself", async () => {
+    const id = await peer();
+    await asRole(db, "service_role", async () => {
+      await register(id, [role("CPO", "ZZ", "SVC")]);
+    });
+    expect(await claims(id)).toEqual(["ZZ-SVC"]);
+  });
+});
