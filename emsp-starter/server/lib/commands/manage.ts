@@ -31,6 +31,7 @@ import { logText } from "@/lib/server/log-error";
 import { toOcpiToken, tokenValid } from "@/lib/tokens/push";
 import type { TokenStore } from "@/lib/tokens/store";
 import { emitCommandEvent } from "./events";
+import { commandOutcome } from "./outcome";
 import {
   holdError,
   parseHoldError,
@@ -404,6 +405,7 @@ async function finish(
       requestId: done.requestId,
       createdAt: done.createdAt,
       finishedAt: done.finishedAt,
+      delivery: commandOutcome(done, "").delivery,
     },
   });
   return done;
