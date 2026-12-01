@@ -2,8 +2,9 @@
 // public.emsp_schema_migrations. All pending files run in one transaction under an
 // advisory lock, so a failure leaves the database unchanged and two runs cannot
 // interleave. Waits are bounded: a run waits at most LOCK_WAIT_SECONDS for the lock
-// (another build or db:migrate holding it) or for a table lock, and a file may run
-// for at most STATEMENT_TIMEOUT_SECONDS; past either it stops, applying nothing.
+// (another build or db:migrate holding it) or for a table lock, and each statement in
+// a migration file may run for at most STATEMENT_TIMEOUT_SECONDS (Postgres applies
+// statement_timeout per statement, not per file); past either it stops, applying nothing.
 //
 // Usage: npm run db:migrate (reads SUPABASE_DB_URL from .env.local, else
 // POSTGRES_URL_NON_POOLING, else POSTGRES_URL: the names the Supabase integration of
@@ -62,23 +63,33 @@ export async function listMigrations(directory) {
     .sort();
 }
 
-// Whitespace, `--` line comments and `/* */` blocks: what may precede a file's first statement.
+// Whitespace, `--` line comments and `/* */` blocks: what may precede a file's first
+// statement. Nested block comments (`/* a /* b */ c */`, which Postgres allows) are not
+// parsed: the match ends at the first `*/`, so a `begin;` after such a header is left
+// in place (inside the runner's transaction Postgres only warns about it).
 const LEADING_COMMENTS = /^(?:\s+|--[^\n]*|\/\*[\s\S]*?\*\/)*/;
+
+// `begin;`, `begin transaction;`, `begin work;` and `start transaction;`, any case,
+// with optional whitespace before the `;`. Not `begin isolation level ...;`.
+const OPENING =
+  /^(?:begin(?:\s+(?:transaction|work))?|start\s+transaction)\s*;\s*/i;
+// `commit;`, `commit transaction;` and `commit work;`, the same way.
+const CLOSING = /\s*commit(?:\s+(?:transaction|work))?\s*;\s*$/i;
 
 /**
  * Files carry their own begin/commit for the SQL editor; the runner supplies one
- * transaction. Removes the first statement if it is `begin;` (after any header
- * comments, which stay) and a closing `commit;`.
+ * transaction. Removes the first statement if it opens a transaction (after any header
+ * comments, which stay) and a closing commit.
  */
 export function stripTransaction(sql) {
   const header = LEADING_COMMENTS.exec(sql)[0];
-  const body = sql.slice(header.length).replace(/^begin;\s*/i, "");
-  return (header + body).replace(/\s*commit;\s*$/i, "");
+  const body = sql.slice(header.length).replace(OPENING, "");
+  return (header + body).replace(CLOSING, "");
 }
 
 /** How long a run waits for the migration lock, or for a lock on a table it changes. */
 export const LOCK_WAIT_SECONDS = 60;
-/** How long one migration file may run. */
+/** How long one statement of a migration file may run (statement_timeout is per statement). */
 export const STATEMENT_TIMEOUT_SECONDS = 600;
 
 const LOCK_NOT_AVAILABLE = "55P03";
@@ -91,7 +102,7 @@ function explainCode(file, code) {
       ? ` (lock timeout: a table it changes stayed locked by other sessions for ${LOCK_WAIT_SECONDS} s). Nothing was applied`
       : ` (lock timeout: another migration run, a build or npm run db:migrate, held the migration lock for ${LOCK_WAIT_SECONDS} s). Nothing was applied; run again once it has finished`;
   if (code === QUERY_CANCELED)
-    return ` (statement timeout: the file ran longer than ${STATEMENT_TIMEOUT_SECONDS} s). Nothing was applied`;
+    return ` (statement timeout: a statement in the file ran longer than ${STATEMENT_TIMEOUT_SECONDS} s). Nothing was applied`;
   return "";
 }
 

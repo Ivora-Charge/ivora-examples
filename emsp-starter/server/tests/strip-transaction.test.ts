@@ -33,11 +33,56 @@ describe("stripTransaction", () => {
     );
   });
 
-  it("leaves no begin; or commit; statement in any shipped migration", () => {
+  it.each([
+    "begin;",
+    "BEGIN;",
+    "begin ;",
+    "begin transaction;",
+    "Begin  Work ;",
+    "begin\nwork;",
+    "start transaction;",
+    "START TRANSACTION ;",
+  ])("removes the opening %j after a header", (opening) => {
+    expect(
+      stripTransaction(`-- Header\n${opening}\nselect 1;\ncommit;\n`),
+    ).toBe("-- Header\nselect 1;");
+  });
+
+  it.each(["commit;", "commit ;", "COMMIT TRANSACTION;", "commit work ;"])(
+    "removes the closing %j",
+    (closing) => {
+      expect(stripTransaction(`begin;\nselect 1;\n${closing}\n`)).toBe(
+        "select 1;",
+      );
+    },
+  );
+
+  it("leaves statements that only start like a transaction keyword", () => {
+    for (const sql of [
+      "beginning_marker;\nselect 1;",
+      "begin isolation level serializable;\nselect 1;",
+      "start transaction_log;\nselect 1;",
+      "begin work_queue;\nselect 1;",
+    ])
+      expect(stripTransaction(sql)).toBe(sql);
+    expect(stripTransaction("select 1;\ncommit_log;")).toBe(
+      "select 1;\ncommit_log;",
+    );
+  });
+
+  it("does not parse nested block comments: a begin; after one stays", () => {
+    // Postgres allows /* a /* b */ c */; the header match ends at the first */.
+    const sql = "/* a /* b */ c */\nbegin;\nselect 1;";
+    expect(stripTransaction(sql)).toBe(sql);
+  });
+
+  it("leaves no transaction statement in any shipped migration", () => {
     const dir = new URL("../supabase/migrations/", import.meta.url);
     for (const f of readdirSync(dir).filter((n) => n.endsWith(".sql"))) {
       const out = stripTransaction(readFileSync(new URL(f, dir), "utf8"));
-      expect(out, f).not.toMatch(/^\s*(begin|commit);\s*$/im);
+      expect(out, f).not.toMatch(
+        /^\s*(begin|commit|start\s+transaction)(\s+(transaction|work))?\s*;\s*$/im,
+      );
     }
   });
 });

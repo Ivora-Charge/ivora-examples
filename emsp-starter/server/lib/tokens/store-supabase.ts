@@ -150,7 +150,7 @@ export class SupabaseTokenStore implements TokenStore {
     return rows.map(token);
   }
 
-  // Lock strength (SQD-123): the PATCH sets status, whitelist, expires_at, last_updated
+  // Lock strength: the PATCH sets status, whitelist, expires_at, last_updated
   // and revision only. None is in a unique index or an FK target, so the UPDATE takes
   // FOR NO KEY UPDATE, which does not conflict with the FOR KEY SHARE that the hub
   // push-mode switch's catch-up rows (emsp_token_pushes -> emsp_tokens) take. uid, type,
