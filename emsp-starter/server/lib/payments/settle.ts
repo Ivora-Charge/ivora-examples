@@ -11,6 +11,7 @@ import { cdrAmount } from "./money";
 import type { PaymentDeps } from "./registry";
 import {
   refundStatusOf,
+  reviewShownToDriver,
   type Payment,
   type PaymentPatch,
   type PaymentStatus,
@@ -123,7 +124,12 @@ async function move(
     await emitPaymentEvent({ type: "payment.captured", ...event });
   if (patch.status === "released" && done.status === "released")
     await emitPaymentEvent({ type: "payment.released", ...event });
-  if (patch.review && !p.review)
+  // Once per payment, and never for a review that is the admin's alone.
+  if (
+    patch.review &&
+    reviewShownToDriver(patch.review) &&
+    !reviewShownToDriver(p.review)
+  )
     await emitPaymentEvent({ type: "payment.review", ...event });
   return { moved: true, payment: done };
 }
@@ -163,6 +169,15 @@ export const releasedPatch = (p: Payment): PaymentPatch => ({
     : {}),
 });
 
+/**
+ * The change that takes the sweep's reason off a payment, for a payment that has one.
+ * The column is only named when there is a reason to clear: a database without it (the
+ * migration that adds it not applied yet) reads every reason as null, and would refuse
+ * the whole write if it were named.
+ */
+export const unqueued = (p: Payment): PaymentPatch =>
+  p.releaseReason ? { releaseReason: null } : {};
+
 /** What Stripe holds for a payment whose write failed: captured, cancelled, or held. */
 async function syncFromStripe(
   p: Payment,
@@ -179,6 +194,12 @@ async function syncFromStripe(
           status: "captured",
           capturedAmount: pi.amount_received,
           releaseAfter: null,
+          ...unqueued(p),
+          // No CDR recorded: captured outside the CDR flow (the Dashboard, say), like
+          // the webhook's own record of it. For a person.
+          ...(p.cdrId
+            ? {}
+            : { review: "refund_outside" as const, reviewedAt: null }),
         },
         deps,
         "payment.captured",
@@ -274,7 +295,7 @@ async function withdrawRelease(
   const back = await deps.payments.transition(
     p.id,
     ["held"],
-    { releaseAfter: null, releaseReason: null },
+    { releaseAfter: null, ...unqueued(p) },
     nowOf(deps).toISOString(),
   );
   if (!back) return reread(p.id, deps);
@@ -315,8 +336,29 @@ export async function sendReceipt(
  * `captured` is Stripe's word (a webhook) that the hold was captured already, by a
  * capture of ours whose answer was lost or that has not been written yet: the payment
  * is then recorded from the CDR, as if our capture had answered, without capturing.
+ *
+ * A step that loses its compare-and-swap to a release (the sweep's cancellation of a
+ * hold left behind, an admin's, or the webhook's record of either) leaves the hold
+ * gone with this CDR not recorded. The CDR is then settled once more against the
+ * payment as it now is, so its amount and the shortfall are recorded for a person.
  */
 export async function settleCdr(
+  stored: StoredCdr,
+  deps: PaymentDeps,
+  captured?: PaymentIntent,
+): Promise<Payment | null> {
+  const p = await settleCdrOnce(stored, deps, captured);
+  if (
+    p &&
+    (p.status === "released" || p.status === "expired") &&
+    !p.cdrId &&
+    !stored.cdr.credit
+  )
+    return settleCdrOnce(stored, deps, captured);
+  return p;
+}
+
+async function settleCdrOnce(
   stored: StoredCdr,
   deps: PaymentDeps,
   captured?: PaymentIntent,
@@ -752,7 +794,7 @@ export async function keepHoldForSession(
   const kept = await deps.payments.transition(
     p.id,
     ["held"],
-    { releaseAfter: null, releaseReason: null },
+    { releaseAfter: null, ...unqueued(p) },
     nowOf(deps).toISOString(),
   );
   if (kept) await audit(deps, "payment.session_linked", kept);

@@ -65,6 +65,20 @@ export const REVIEW_REASONS = [
 export type ReviewReason = (typeof REVIEW_REASONS)[number];
 
 /**
+ * Whether a payment's review is the driver's business too. A hold the sweep released
+ * (`sweep_released`) charged nothing and asks nothing of the driver: it is for the
+ * admin's review list only, so the driver API does not call the payment under review
+ * and no `payment.review` event goes to the app for it.
+ */
+export const reviewShownToDriver = (review: ReviewReason | null): boolean =>
+  review !== null && review !== "sweep_released";
+
+/** What the driver API calls `underReview`. */
+export const underReviewForDriver = (
+  p: Pick<Payment, "review" | "reviewedAt">,
+): boolean => reviewShownToDriver(p.review) && !p.reviewedAt;
+
+/**
  * Why the payment sweep took a hold that the start's own release left behind (the
  * release write was lost, or the server stopped before it), kept on the payment:
  *

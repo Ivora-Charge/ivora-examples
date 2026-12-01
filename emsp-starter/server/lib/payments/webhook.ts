@@ -10,6 +10,7 @@ import {
   nowOf,
   releasedPatch,
   settleCdr,
+  unqueued,
 } from "./settle";
 import { refundStatusOf, type Payment } from "./store";
 import type { Charge, PaymentIntent, Refund as StripeRefund } from "./stripe";
@@ -169,6 +170,8 @@ async function onIntent(pi: PaymentIntent, deps: PaymentDeps) {
         capturedAmount: pi.amount_received,
         releaseAfter: null,
         review: "refund_outside",
+        reviewedAt: null,
+        ...unqueued(p),
       },
       now,
     );

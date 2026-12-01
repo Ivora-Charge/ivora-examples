@@ -16,7 +16,16 @@ import type { Payment } from "./store";
  * - `held` and queued by the sweep with a reason, not released yet (Stripe has not
  *   answered the cancellation), or
  * - still `pending` (the hold was never recorded; one may be on the card).
+ *
+ * A held payment past its hold's expiry is left out: the card network has dropped the
+ * hold by then, and the sweep marks the payment expired instead of releasing it.
+ *
+ * It reads at most LEFT_BEHIND_LIMIT held and LEFT_BEHIND_LIMIT pending payments,
+ * oldest first (one pass of the sweep reads as many), with one command and one CDR
+ * read for each. With more than that in either state, later ones are not looked at.
  */
+export const LEFT_BEHIND_LIMIT = 100;
+
 export type LeftBehindRow = {
   paymentId: string;
   commandId: string;
@@ -41,7 +50,7 @@ export type LeftBehindRow = {
 
 export async function listLeftBehind(
   deps: Pick<PaymentDeps, "payments" | "commands" | "sessions" | "now">,
-  { limit = 500 } = {},
+  { limit = LEFT_BEHIND_LIMIT } = {},
 ): Promise<LeftBehindRow[]> {
   const now = nowOf(deps);
   const rows: LeftBehindRow[] = [];
@@ -49,6 +58,12 @@ export async function listLeftBehind(
     if (p.cdrId) return;
     const queued = p.status === "held" && !!p.releaseReason;
     if (p.status === "held" && p.releaseAfter && !queued) return;
+    if (
+      p.status === "held" &&
+      p.holdExpiresAt &&
+      Date.parse(p.holdExpiresAt) <= now.getTime()
+    )
+      return;
     const c = await deps.commands.get(p.commandId);
     if (!endedWithoutSession(c, now, 0)) return;
     if ((await deps.sessions.findCdrsByCommand(p.commandId)).length) return;

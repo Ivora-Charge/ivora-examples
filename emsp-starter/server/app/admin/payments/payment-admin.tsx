@@ -397,7 +397,9 @@ function LeftBehind() {
           payments now, with their PaymentIntent, so one can be released by
           hand: find a held payment by its ID and release its hold; cancel the
           PaymentIntent of a pending one in the Stripe Dashboard. The report
-          changes nothing.
+          changes nothing. It reads the 100 oldest held and the 100 oldest
+          pending payments, and leaves out a hold past its expiry: the card
+          network has dropped that hold already.
         </p>
         <div aria-busy={list.pending}>
           <button
