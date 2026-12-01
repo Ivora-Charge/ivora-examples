@@ -1117,12 +1117,13 @@ describe("refunds: partial or full, with a reason and an audit log", () => {
   });
 });
 
-describe("the admin gate on reconciliation, audit, driver and refund actions", () => {
+describe("the admin gate on reconciliation, audit, driver, refund and holds-left-behind actions", () => {
   const actions = {
     reconcileAction,
     paymentAuditAction,
     driverAccountAction,
     refundAction,
+    leftBehindAction,
   };
   const raw = (fields: Record<string, string>) => {
     const f = new FormData();

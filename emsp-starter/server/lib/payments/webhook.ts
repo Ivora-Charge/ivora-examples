@@ -112,7 +112,7 @@ async function onIntent(pi: PaymentIntent, deps: PaymentDeps) {
       return;
     }
     await cancelHold({ ...p, paymentIntentId: pi.id }, deps, "cancel-orphan");
-    if (p.review === "hold_unknown")
+    if (p.review === "hold_unknown" || p.review === "sweep_hold_unknown")
       await deps.payments.transition(
         p.id,
         [p.status],

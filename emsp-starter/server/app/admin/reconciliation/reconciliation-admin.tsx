@@ -25,6 +25,7 @@ const REVIEW_TEXT: Record<string, string> = {
   second_cdr: "Second CDR for one charge",
   capture_refused: "Capture refused by Stripe",
   sweep_released: "Hold left behind, released by the sweep",
+  sweep_hold_unknown: "Hold never recorded, payment ended by the sweep",
 };
 
 /** One line per peer, day and currency: a table on desktop, a card each on a phone. */

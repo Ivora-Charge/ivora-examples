@@ -30,7 +30,9 @@ import { LIVE_ENV } from "./support/network";
  * that worked before may name it: a session still takes its hold off the release
  * queue, the sweep still releases and withdraws queued holds, and the one new step
  * that needs the column (queueing a hold a start left behind) fails without releasing
- * anything. Once the migration is applied, the same payment is released.
+ * anything. A payment still pending after its start ended is marked with its reason
+ * before anything is asked of Stripe, so there too nothing is cancelled that could not
+ * be recorded. Once the migration is applied, the same payments are taken.
  */
 const MIGRATION = "202612010001_payment_sweep_release.sql";
 const PEER = "8b0f0b5e-3c47-4c1e-9d55-4f1f0f8d2b11";
@@ -150,6 +152,12 @@ beforeEach(async () => {
   cancelled = [];
   audits = [];
   logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  // A test that applied the migration leaves the next one a database without it.
+  if (await hasColumn()) {
+    await db.close();
+    db = await migratedDatabase({ before: MIGRATION });
+    payments = store(SupabasePaymentStore);
+  }
   await db.exec(`
     delete from public.emsp_payments; delete from public.emsp_payment_sweeps;
     delete from public.emsp_commands; delete from public.emsp_ocpi_peers;`);
@@ -157,7 +165,7 @@ beforeEach(async () => {
     "insert into public.emsp_ocpi_peers (id, label, direction) values ($1, 'CPO', 'outbound')",
     [PEER],
   );
-});
+}, 60_000);
 
 describe("payments on a database without emsp_payments.release_reason", () => {
   it("is such a database, and it refuses a write that names the column", async () => {
@@ -269,5 +277,56 @@ describe("payments on a database without emsp_payments.release_reason", () => {
     expect(cancelled).toEqual([
       `${p.paymentIntentId} emsp:${p.commandId}:cancel`,
     ]);
+  });
+
+  it("fails safe on a payment still pending after its start ended: no Stripe call until the migration is applied", async () => {
+    expect(await hasColumn()).toBe(false);
+    const held = await heldPayment(5, { status: "failed", finishedAt: 0 });
+    // Back to how a stop during the hold leaves it: pending, with the PaymentIntent
+    // the webhook recorded.
+    await db.query(
+      "update public.emsp_payments set status = 'pending', authorized_amount = 0, hold_expires_at = null where id = $1",
+      [held.id],
+    );
+    const p = (await payments.get(held.id))!;
+    expect(p).toMatchObject({
+      status: "pending",
+      paymentIntentId: "pi_PreMigration5",
+    });
+    for (const minutes of [WAIT_MIN + 1, WAIT_MIN + 2, WAIT_MIN + 3]) {
+      expect(await sweepPayments(deps(minutes))).toEqual(NOTHING);
+      // The row is unchanged.
+      expect(await payments.get(p.id)).toEqual(p);
+    }
+    // Nothing went to Stripe, nothing was audited; each pass logged it and completed.
+    expect(cancelled).toEqual([]);
+    expect(audits).toEqual([]);
+    expect(logged).toHaveBeenCalledTimes(3);
+    expect(String(logged.mock.calls[0][0])).toContain(
+      `Payment sweep of ${p.id} failed`,
+    );
+    expect(Date.parse((await payments.lastSweptAt())!)).toBe(
+      NOW + (WAIT_MIN + 3) * 60_000,
+    );
+
+    // With the migration applied, the next pass cancels once and records it.
+    await applyMigrations(db);
+    expect(await hasColumn()).toBe(true);
+    expect(await sweepPayments(deps(WAIT_MIN + 4))).toEqual(NOTHING);
+    expect(await payments.get(p.id)).toMatchObject({
+      status: "failed",
+      releaseReason: "hold_not_recorded",
+      review: "sweep_released",
+      reviewedAt: null,
+    });
+    expect(cancelled).toEqual([
+      `${p.paymentIntentId} emsp:${p.commandId}:cancel`,
+    ]);
+    expect(audits.map((a) => a.action)).toEqual([
+      "payment.release_queued",
+      "payment.left_behind",
+    ]);
+    await sweepPayments(deps(WAIT_MIN + 5));
+    expect(cancelled).toHaveLength(1);
   });
 });

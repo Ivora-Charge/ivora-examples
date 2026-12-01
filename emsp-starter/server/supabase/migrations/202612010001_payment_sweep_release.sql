@@ -1,4 +1,4 @@
--- Holds a start left behind. Additive: one nullable column, one more value in the
+-- Holds a start left behind. Additive: one nullable column, two more values in the
 -- review check, one partial index. No new table or function, so nothing new is exposed
 -- (emsp_payments stays service-only, as 202610220007 made it).
 --
@@ -16,14 +16,15 @@ begin;
 alter table public.emsp_payments add column release_reason text
   check (release_reason in ('start_ended_no_session', 'hold_not_recorded'));
 
--- A hold the sweep released this way is shown to an admin: the review check gains a
--- value (as in 202611130001).
+-- What the sweep did is shown to an admin: the review check gains two values (as in
+-- 202611130001). 'sweep_released': a hold was cancelled. 'sweep_hold_unknown': a
+-- payment still 'pending' was ended with no PaymentIntent known to cancel.
 alter table public.emsp_payments drop constraint emsp_payments_review_check;
 alter table public.emsp_payments add constraint emsp_payments_review_check
   check (review in (
     'cdr_above_hold', 'hold_expired', 'currency_mismatch', 'vat_unknown',
     'increment_declined', 'credit_cdr', 'hold_unknown', 'dispute', 'refund_outside',
-    'second_cdr', 'capture_refused', 'sweep_released'
+    'second_cdr', 'capture_refused', 'sweep_released', 'sweep_hold_unknown'
   ));
 
 -- The sweep reads the payments still 'pending', oldest first.

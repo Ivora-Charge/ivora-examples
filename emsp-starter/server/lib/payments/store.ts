@@ -61,17 +61,25 @@ export const REVIEW_REASONS = [
   "capture_refused",
   /** The payment sweep released a hold its start had left behind: nothing was charged. */
   "sweep_released",
+  /**
+   * The payment sweep ended a payment whose hold was never recorded, with no
+   * PaymentIntent known: a hold may be on the card. A webhook settles it.
+   */
+  "sweep_hold_unknown",
 ] as const;
 export type ReviewReason = (typeof REVIEW_REASONS)[number];
 
 /**
- * Whether a payment's review is the driver's business too. A hold the sweep released
- * (`sweep_released`) charged nothing and asks nothing of the driver: it is for the
- * admin's review list only, so the driver API does not call the payment under review
- * and no `payment.review` event goes to the app for it.
+ * Whether a payment's review is the driver's business too. What the sweep did to a
+ * payment its start left behind (`sweep_released`, `sweep_hold_unknown`) charged
+ * nothing and asks nothing of the driver: it is for the admin's review list only, so
+ * the driver API does not call the payment under review and no `payment.review` event
+ * goes to the app for it.
  */
 export const reviewShownToDriver = (review: ReviewReason | null): boolean =>
-  review !== null && review !== "sweep_released";
+  review !== null &&
+  review !== "sweep_released" &&
+  review !== "sweep_hold_unknown";
 
 /** What the driver API calls `underReview`. */
 export const underReviewForDriver = (
@@ -221,6 +229,10 @@ export type TransitionOptions = {
   ifIncrements?: number;
   /** Only while the payment has no CDR and no `releaseAfter`, in the same step. */
   ifUnsettled?: boolean;
+  /** Only while the payment is queued for release (`releaseAfter` set). */
+  ifQueued?: boolean;
+  /** Only while the payment is not queued for release (`releaseAfter` unset). */
+  ifUnqueued?: boolean;
 };
 
 export interface PaymentStore {
@@ -232,7 +244,8 @@ export interface PaymentStore {
   /**
    * Changes a payment only while its status is one of `from` (and, with
    * `ifIncrements`, it has had that many raises; with `ifUnsettled`, it has no CDR and
-   * is not queued for release). Null otherwise: read it again.
+   * is not queued for release; with `ifQueued` or `ifUnqueued`, it is or is not queued
+   * for release). Null otherwise: read it again.
    */
   transition(
     id: string,
@@ -371,6 +384,8 @@ export class MemoryPaymentStore implements PaymentStore {
       return null;
     if (options.ifUnsettled && (p.cdrId !== null || p.releaseAfter !== null))
       return null;
+    if (options.ifQueued && p.releaseAfter === null) return null;
+    if (options.ifUnqueued && p.releaseAfter !== null) return null;
     Object.assign(p, structuredClone(patch), { updatedAt: now });
     return structuredClone(p);
   }

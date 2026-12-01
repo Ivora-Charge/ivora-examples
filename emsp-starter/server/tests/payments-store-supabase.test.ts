@@ -263,19 +263,47 @@ describe("payments in Supabase", () => {
     });
     // Queued already: a second pass does not queue it again.
     expect(await queue()).toBeNull();
-    // Released with the review reason of a hold the sweep took.
+    // A write for a payment that is not queued refuses this one, and changes nothing.
     expect(
-      await payments.transition(
+      await payments.transition(p.id, ["held"], { status: "expired" }, NOW, {
+        ifUnqueued: true,
+      }),
+    ).toBeNull();
+    // A release that asks for the payment to be queued still: refused once a session
+    // took it off the queue, done while it is queued.
+    const release = () =>
+      payments.transition(
         p.id,
         ["held"],
         { status: "released", releaseAfter: null, review: "sweep_released" },
         NOW,
-      ),
-    ).toMatchObject({
+        { ifQueued: true },
+      );
+    await payments.transition(p.id, ["held"], { releaseAfter: null }, NOW);
+    expect(await release()).toBeNull();
+    expect(await payments.get(p.id)).toMatchObject({ status: "held" });
+    await payments.transition(p.id, ["held"], { releaseAfter: NOW }, NOW);
+    // Released with the review reason of a hold the sweep took.
+    expect(await release()).toMatchObject({
       status: "released",
       review: "sweep_released",
       releaseReason: "start_ended_no_session",
     });
+    // The review check takes the reason of a pending payment the sweep ended.
+    expect(
+      await payments.transition(
+        p.id,
+        ["released"],
+        { review: "sweep_hold_unknown" },
+        NOW,
+      ),
+    ).toMatchObject({ review: "sweep_hold_unknown" });
+    await payments.transition(
+      p.id,
+      ["released"],
+      { review: "sweep_released" },
+      NOW,
+    );
     expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
 
     // The same request also asks for no CDR: one compare-and-set in the database.

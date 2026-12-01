@@ -225,6 +225,8 @@ export class SupabasePaymentStore implements PaymentStore {
     if (options.ifIncrements !== undefined)
       filter += `&increments=eq.${options.ifIncrements}`;
     if (options.ifUnsettled) filter += "&cdr_id=is.null&release_after=is.null";
+    if (options.ifQueued) filter += "&release_after=not.is.null";
+    if (options.ifUnqueued) filter += "&release_after=is.null";
     const [row] = await this.rest<PaymentRow[]>(
       "PATCH",
       `emsp_payments?${filter}&select=*`,

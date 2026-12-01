@@ -22,6 +22,8 @@ export const REVIEW_TEXT: Record<string, string> = {
     "Stripe refused the capture: nothing was charged yet; capture an amount or release the hold",
   sweep_released:
     "The payment sweep took a hold its start left behind: nothing was charged",
+  sweep_hold_unknown:
+    "The payment sweep ended a payment whose hold was never recorded; the webhook cancels any hold",
 };
 
 /** Why the payment sweep took a hold (the payment's release reason). */

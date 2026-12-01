@@ -18,6 +18,7 @@ import {
   type Refund,
   type ReleaseReason,
   type ReviewReason,
+  type TransitionOptions,
 } from "./store";
 import { StripeError, StripeUnknownError, type PaymentIntent } from "./stripe";
 
@@ -106,12 +107,14 @@ async function move(
   deps: PaymentDeps,
   action: string,
   details: Record<string, unknown> = {},
+  options: TransitionOptions = {},
 ): Promise<{ moved: boolean; payment: Payment }> {
   const done = await deps.payments.transition(
     p.id,
     from,
     patch,
     nowOf(deps).toISOString(),
+    options,
   );
   if (!done) return { moved: false, payment: await reread(p.id, deps) };
   await audit(deps, action, done, details);
@@ -265,25 +268,53 @@ async function cancelIntent(
  * Cancels the hold on the card and marks a held payment released (with `patch`). On
  * no answer from Stripe the payment stays held, queued, and the sweep tries again with
  * the same key. A payment that is not held only has its PaymentIntent cancelled.
+ *
+ * With `ifQueued` (the sweep's release of a queued hold), the payment is marked
+ * released only while its release is still queued. A session that was linked between
+ * the sweep's read and Stripe's answer took it off the queue: the payment then does
+ * not end `released`. Its hold is gone on Stripe all the same, so it is marked
+ * `expired`, and the session's CDR goes to review with its amount, as for any hold
+ * that was dropped before its CDR came.
  */
 export async function cancelHold(
   p: Payment,
   deps: PaymentDeps,
   action = "cancel",
   patch: PaymentPatch = {},
+  { ifQueued = false } = {},
 ): Promise<Payment> {
   const on = await cancelIntent(p, deps, action);
   if (on === "unknown") return p;
   if (on !== "canceled") return syncFromStripe(p, on, deps);
   if (p.status !== "held") return p;
+  const r = await move(
+    p,
+    ["held"],
+    { ...releasedPatch(p), ...patch },
+    deps,
+    "payment.released",
+    p.releaseReason ? { reason: p.releaseReason } : {},
+    ifQueued ? { ifQueued: true } : {},
+  );
+  if (
+    r.moved ||
+    !ifQueued ||
+    r.payment.status !== "held" ||
+    r.payment.releaseAfter ||
+    isDemo() ||
+    !p.paymentIntentId
+  )
+    return r.payment;
+  // Taken off the queue meanwhile, and the hold was cancelled on Stripe.
   return (
     await move(
-      p,
+      r.payment,
       ["held"],
-      { ...releasedPatch(p), ...patch },
+      { status: "expired", releaseAfter: null },
       deps,
-      "payment.released",
-      p.releaseReason ? { reason: p.releaseReason } : {},
+      "payment.expired",
+      { source: "sweep", cause: "release_withdrawn_during_cancel" },
+      { ifUnqueued: true },
     )
   ).payment;
 }
@@ -630,13 +661,24 @@ async function queueLeftBehind(
 /**
  * A payment still `pending` (its hold was being placed) ENDED_START_WAIT_MS after its
  * start ended: the server stopped during the hold, or the write that records the hold
- * was lost. Nothing was sent to the CPO for it. A hold may be on the card all the same:
+ * was lost. Nothing was sent to the CPO for it. A hold may be on the card all the same.
+ * A pending payment whose start has a CDR is left alone.
+ *
+ * First the payment is marked with the reason `hold_not_recorded`, in one
+ * compare-and-swap from `pending`, before anything is asked of Stripe: a database that
+ * cannot record what the sweep does (the migration that adds the reason's column not
+ * applied) refuses that write, and the pass then cancels nothing. Then:
  *
  * - With the PaymentIntent known (the webhook recorded it): it is cancelled, with the
  *   same key as any release, and the payment ends `failed`, shown to an admin
- *   (`sweep_released`). No answer from Stripe: it stays pending for the next pass.
- * - Without one: the payment ends `failed` and flagged `hold_unknown`, so the webhook
- *   cancels a hold Stripe reports for it later, and an admin sees it until then.
+ *   (`sweep_released`). While Stripe does not answer, or still shows the hold (or the
+ *   payment in progress) after the cancellation was refused, the payment stays pending
+ *   and the next pass tries again. A PaymentIntent Stripe shows as captured (outside
+ *   this server) ends the payment `failed` and flagged `refund_outside`, with the
+ *   amount Stripe took in the note and the audit entry.
+ * - Without one: the payment ends `failed` and flagged `sweep_hold_unknown` (the
+ *   admin's alone), so the webhook cancels a hold Stripe reports for it later, and an
+ *   admin sees it until then.
  *
  * True when the payment was ended here.
  */
@@ -645,44 +687,70 @@ async function endPendingLeftBehind(
   deps: PaymentDeps,
   now: Date,
 ): Promise<boolean> {
+  if (p.status !== "pending" || p.cdrId) return false;
   const command = await deps.commands.get(p.commandId);
   if (!endedWithoutSession(command, now)) return false;
   if ((await deps.sessions.findCdrsByCommand(p.commandId)).length) return false;
   const reason: ReleaseReason = "hold_not_recorded";
+  const facts = {
+    reason,
+    source: "sweep",
+    command_status: command.status,
+    command_finished_at: command.finishedAt,
+    payment_intent_known: p.paymentIntentId !== null,
+  };
+  if (p.releaseReason !== reason) {
+    const marked = await deps.payments.transition(
+      p.id,
+      ["pending"],
+      { releaseReason: reason },
+      now.toISOString(),
+    );
+    if (!marked) return false;
+    await audit(deps, "payment.release_queued", marked, facts);
+    p = marked;
+  }
   let patch: PaymentPatch;
+  let taken: number | null = null;
   if (p.paymentIntentId) {
     const on = await cancelIntent(p, deps, "cancel");
     if (on === "unknown") return false;
-    patch =
-      on === "canceled"
-        ? {
-            review: "sweep_released",
-            error:
-              "The hold was cancelled: its start ended before it was recorded",
-          }
-        : {
-            // Not cancellable: captured or changed outside this server. For a person.
-            review:
-              on.status === "succeeded" ? "refund_outside" : "hold_unknown",
-            error: `Stripe holds this payment as ${on.status}`.slice(0, 300),
-          };
+    if (on === "canceled")
+      patch = {
+        review: "sweep_released",
+        error: "The hold was cancelled: its start ended before it was recorded",
+      };
+    else if (on.status === "succeeded") {
+      // Captured outside this server: money was taken. For a person.
+      taken = on.amount_received;
+      patch = {
+        review: "refund_outside",
+        error:
+          `Stripe holds this payment as captured: ${taken} ${on.currency.toUpperCase()} in minor units, taken outside this server`.slice(
+            0,
+            300,
+          ),
+      };
+    }
+    // Still held (or in progress) on Stripe, and the cancellation was refused: the
+    // payment stays pending, marked, and the next pass tries again.
+    else return false;
   } else
     patch = {
-      review: "hold_unknown",
+      review: "sweep_hold_unknown",
       error: "The start ended before a hold was recorded",
     };
   const r = await move(
     p,
     ["pending"],
-    { ...patch, status: "failed", releaseReason: reason, reviewedAt: null },
+    { ...patch, status: "failed", reviewedAt: null },
     deps,
     "payment.left_behind",
     {
-      reason,
-      source: "sweep",
-      command_status: command.status,
-      command_finished_at: command.finishedAt,
-      payment_intent_known: p.paymentIntentId !== null,
+      ...facts,
+      ...(taken === null
+        ? {}
+        : { stripe_status: "succeeded", stripe_amount_received: taken }),
     },
   );
   return r.moved;
@@ -742,7 +810,16 @@ export async function sweepPayments(
           !kept &&
           (!command?.sessionId || command.status === "hold_failed")
         ) {
-          if ((await cancelHold(p, deps)).status === "released") out.released++;
+          // Released only while still queued: a session linked during the cancel
+          // took it off the queue.
+          const done = await cancelHold(
+            p,
+            deps,
+            "cancel",
+            {},
+            { ifQueued: true },
+          );
+          if (done.status === "released") out.released++;
           continue;
         }
         // A session (or a CDR) appeared after all: its CDR settles the payment.
