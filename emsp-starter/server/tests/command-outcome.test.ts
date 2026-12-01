@@ -17,6 +17,7 @@ import { PaymentFacts } from "@/app/admin/payments/payment-facts";
 import {
   commandOutcome,
   redactSecrets,
+  DELIVERY_TEXT,
   REDACTED,
 } from "@/lib/commands/outcome";
 import { setCommandStoreForTests } from "@/lib/commands/registry";
@@ -101,7 +102,100 @@ describe("redactSecrets", () => {
   });
 });
 
+describe("redactSecrets: quoted and JSON shapes", () => {
+  it("hides a JSON token value, with or without a space after the colon", () => {
+    expect(redactSecrets('body {"token":"abc123secretXYZ"}')).toBe(
+      `body {"token":"${REDACTED}"}`,
+    );
+    expect(redactSecrets('{"token": "abc123secretXYZ", "x": 1}')).toBe(
+      `{"token": "${REDACTED}", "x": 1}`,
+    );
+    expect(redactSecrets("{'api_key': 'hunter2'}")).toBe(
+      `{'api_key': '${REDACTED}'}`,
+    );
+    expect(redactSecrets('"password": "two words"')).toBe(
+      `"password": "${REDACTED}"`,
+    );
+  });
+
+  it("hides a quoted value after Token or Bearer, however short", () => {
+    expect(redactSecrets("Token 'abc123' rejected")).toBe(
+      `Token '${REDACTED}' rejected`,
+    );
+    expect(redactSecrets('Bearer "xyz" failed')).toBe(
+      `Bearer "${REDACTED}" failed`,
+    );
+  });
+
+  it("hides a JSON or quoted Authorization header value", () => {
+    for (const text of [
+      '{"Authorization":"Token abc123secretXYZ"}',
+      '{"Authorization": "Bearer abc123secretXYZ"}',
+      "Authorization: 'Token abc123secretXYZ'",
+      'Authorization: Token "abc123secretXYZ"',
+    ]) {
+      const out = redactSecrets(text);
+      expect(out).toContain(REDACTED);
+      expect(out).not.toContain("abc123secretXYZ");
+    }
+    expect(redactSecrets('{"Authorization":"Token abc123secretXYZ"}')).toBe(
+      `{"Authorization":"${REDACTED}"}`,
+    );
+  });
+
+  it("keeps plain words after Token, Bearer and Authorization", () => {
+    for (const text of [
+      "Token rejected",
+      "Bearer missing",
+      "Authorization failed",
+      "POST cpo.example/commands refused our token (HTTP 401)",
+    ])
+      expect(redactSecrets(text)).toBe(text);
+  });
+});
+
 describe("commandOutcome", () => {
+  it("shows an open, sent command with no answer as waiting, not answered", () => {
+    for (const status of ["sending", "claimed"] as const) {
+      const out = commandOutcome(
+        base({ status, sentAt: "2026-12-01T00:00:00Z", finishedAt: null }),
+        "P",
+      );
+      expect(out.delivery).toBe("waiting");
+      expect(DELIVERY_TEXT[out.delivery]).toBe("Sent, waiting for an answer");
+    }
+    // Once the CPO answers, it is answered even while still open.
+    expect(
+      commandOutcome(
+        base({
+          status: "accepted",
+          sentAt: "2026-12-01T00:00:00Z",
+          responseResult: "ACCEPTED",
+          finishedAt: null,
+        }),
+        "P",
+      ).delivery,
+    ).toBe("answered");
+  });
+
+  it("reads 'refused: ' as not sent only in the client's own refusal shape", () => {
+    const d = (error: string) =>
+      commandOutcome(
+        base({ status: "failed", sentAt: "2026-12-01T00:00:00Z", error }),
+        "P",
+      ).delivery;
+    expect(
+      d("POST cpo.example/ocpi/commands refused: address not allowed"),
+    ).toBe("not_sent");
+    // A CPO's status_message that happens to contain "refused: " was sent and answered.
+    expect(
+      d(
+        "POST cpo.example/ocpi/commands failed with OCPI status 2001 (HTTP 200): Start refused: busy",
+      ),
+    ).toBe("answered");
+    expect(d("CPO said start refused: connector busy")).toBe("answered");
+  });
+
   it("tells not sent, sent with an answer, and uncertain apart", () => {
     const d = (c: Partial<Command>) => commandOutcome(base(c), "P").delivery;
     expect(d({ status: "hold_failed", error: "Card declined" })).toBe(
