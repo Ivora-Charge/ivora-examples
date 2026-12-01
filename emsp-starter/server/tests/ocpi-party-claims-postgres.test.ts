@@ -162,6 +162,18 @@ describe.skipIf(!URL_ || !local)(
         select status, roles, rev::int as rev from public.emsp_ocpi_peers where id = ${id}`
       )[0];
 
+    /** Polls until a session of the race database waits on a lock; false after ~5 s. */
+    async function lockWaiter(): Promise<boolean> {
+      for (let i = 0; i < 100; i++) {
+        const [{ n }] = await admin<{ n: number }[]>`
+        select count(*)::int as n from pg_stat_activity
+        where datname = ${raceDb} and wait_event_type = 'Lock'`;
+        if (n > 0) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return false;
+    }
+
     /**
      * `first` runs in a transaction on connection a and stays open. `second` then runs
      * on connection b: the test waits until the server shows b blocked on a lock (it is
@@ -191,14 +203,11 @@ describe.skipIf(!URL_ || !local)(
           (e: { code?: string }) => ({ code: e.code }),
         );
       let waited = false;
-      for (let i = 0; i < 100 && !waited; i++) {
-        const [{ n }] = await admin<{ n: number }[]>`
-        select count(*)::int as n from pg_stat_activity
-        where datname = ${raceDb} and wait_event_type = 'Lock'`;
-        waited = n > 0;
-        if (!waited) await new Promise((r) => setTimeout(r, 50));
+      try {
+        waited = await lockWaiter();
+      } finally {
+        release();
       }
-      release();
       await winner;
       return { ...(await loser), waited };
     }
@@ -291,10 +300,15 @@ describe.skipIf(!URL_ || !local)(
         .catch(() => undefined);
       await first;
       const second = b.begin((tx) => register(tx, two, [role("ZZ", "RB")]));
-      await new Promise((r) => setTimeout(r, 300));
-      release();
+      let waited = false;
+      try {
+        waited = await lockWaiter();
+      } finally {
+        release();
+      }
       await abandoned;
       await second;
+      expect(waited).toBe(true);
       expect(await claimsOf(two)).toEqual(["ZZ-RB"]);
       expect(await claimsOf(one)).toEqual([]);
     });

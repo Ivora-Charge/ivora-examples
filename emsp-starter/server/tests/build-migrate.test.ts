@@ -442,4 +442,88 @@ describe("the runner (applyPending) on PGlite", () => {
     expect(rows).toEqual([{ t: null }]);
     await db.close();
   }, 60_000);
+
+  it.each([
+    [
+      "a commit in the middle",
+      "create table public.t1 (x int);\ncommit;\ncreate table public.t2 (x int);\n",
+    ],
+    ["a rollback", "create table public.t1 (x int);\nrollback;\n"],
+    [
+      "a second begin",
+      "create table public.t1 (x int);\nbegin;\ncreate table public.t2 (x int);\n",
+    ],
+    [
+      "an end in the middle",
+      "create table public.t1 (x int);\nend;\ncreate table public.t2 (x int);\n",
+    ],
+    [
+      "an END TRANSACTION",
+      "create table public.t1 (x int);\nEND TRANSACTION;\ncreate table public.t2 (x int);\n",
+    ],
+    ["an abort", "create table public.t1 (x int);\nabort;\n"],
+    [
+      "a stray end after a begin atomic function",
+      "create table public.t1 (x int);\ncreate function public.f1() returns int language sql begin atomic select 1; end;\nend;\n",
+    ],
+  ])(
+    "refuses a file with %s and leaves the database unchanged",
+    async (_name, body) => {
+      dir = await mkdtemp(path.join(tmpdir(), "emsp-migrations-"));
+      const shipped = (await readdir(MIGRATIONS_DIRECTORY))
+        .filter((f) => f.endsWith(".sql"))
+        .sort();
+      for (const f of shipped.slice(0, 2))
+        await copyFile(new URL(f, MIGRATIONS_DIRECTORY), path.join(dir, f));
+      const bad = "209912310002_control.sql";
+      await writeFile(path.join(dir, bad), `begin;\n${body}commit;\n-- end\n`);
+      const db = new PGlite();
+      await db.exec(SUPABASE_STUB);
+      const error = await applyPending(
+        pgliteClient(db),
+        pathToFileURL(dir + path.sep),
+      ).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(MigrationError);
+      expect((error as MigrationError).file).toBe(bad);
+      expect((error as MigrationError).message).toBe(
+        `Migration failed in ${bad}: transaction control in file.`,
+      );
+      const { rows } = await db.query(
+        "select to_regclass('public.emsp_schema_migrations') as l, to_regclass('public.t1') as t",
+      );
+      expect(rows).toEqual([{ l: null, t: null }]);
+      await db.close();
+    },
+    60_000,
+  );
+
+  it("applies a file with a begin atomic function", async () => {
+    dir = await mkdtemp(path.join(tmpdir(), "emsp-migrations-"));
+    await writeFile(
+      path.join(dir, "209912310004_atomic.sql"),
+      "begin;\ncreate function public.f2() returns int language sql\nbegin atomic\n  select 1;\n  select 2;\nend;\ncommit;\n",
+    );
+    const db = new PGlite();
+    await db.exec(SUPABASE_STUB);
+    expect(
+      await applyPending(pgliteClient(db), pathToFileURL(dir + path.sep)),
+    ).toEqual(["209912310004_atomic.sql"]);
+    const { rows } = await db.query("select public.f2() as v");
+    expect(rows).toEqual([{ v: 2 }]);
+    await db.close();
+  }, 60_000);
+
+  it("applies a file whose final commit is followed by comments", async () => {
+    dir = await mkdtemp(path.join(tmpdir(), "emsp-migrations-"));
+    await writeFile(
+      path.join(dir, "209912310003_trailing.sql"),
+      "begin;\ncreate table public.t3 (x int);\ncommit;\n-- done\n/* really */\n",
+    );
+    const db = new PGlite();
+    await db.exec(SUPABASE_STUB);
+    expect(
+      await applyPending(pgliteClient(db), pathToFileURL(dir + path.sep)),
+    ).toEqual(["209912310003_trailing.sql"]);
+    await db.close();
+  }, 60_000);
 });
