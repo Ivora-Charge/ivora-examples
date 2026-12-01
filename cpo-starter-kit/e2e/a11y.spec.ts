@@ -16,6 +16,7 @@ const PAGES = [
   "/team",
   "/hosts",
   "/settings",
+  "/settings/modules",
   "/settings/roaming",
   "/chargers/station-9101",
   "/chargers/station-9101?tab=configuration",

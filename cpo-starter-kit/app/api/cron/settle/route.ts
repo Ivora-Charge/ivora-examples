@@ -2,13 +2,14 @@ import { getCheckout, settleOpenCheckouts } from "@/lib/server/checkout";
 import { cronAuthorized } from "@/lib/server/checkout/cron-auth";
 import { config, isDemo } from "@/lib/server/env";
 import { getFleet, refreshCardSessions } from "@/lib/server/fleet";
+import { moduleOnForSweep } from "@/lib/server/modules";
 import { getReports, refreshReportRecords } from "@/lib/server/reports";
 
 export const dynamic = "force-dynamic";
 // The loop starts no new checkout after SETTLE_BUDGET_MS (25 s), and the reports
 // refresh starts no new read after SWEEP_SECONDS (30 s) from the request's start, so
 // a run ends inside this even with one 20-second read in flight. The card ledger (Cards,
-// FLEET_MODULE=1) catches up only if that leaves time: it starts before CARDS_START_MS
+// when the Fleet module is on) catches up only if that leaves time: it starts before CARDS_START_MS
 // and every read ends by CARDS_DEADLINE_MS.
 export const maxDuration = 60;
 
@@ -45,11 +46,13 @@ export async function GET(req: Request) {
     );
   }
   let cards: Awaited<ReturnType<typeof refreshCardSessions>> | null = null;
-  if (config.fleetModule && Date.now() - startedAt < CARDS_START_MS)
+  if (Date.now() - startedAt < CARDS_START_MS)
     try {
-      cards = await refreshCardSessions(getFleet(), {
-        deadline: startedAt + CARDS_DEADLINE_MS,
-      });
+      // Skipped while the Cards module is off (Settings → Modules, or MODULE_FLEET).
+      if (await moduleOnForSweep("fleet"))
+        cards = await refreshCardSessions(getFleet(true), {
+          deadline: startedAt + CARDS_DEADLINE_MS,
+        });
     } catch (e) {
       // Reads only; the next run catches up.
       console.error(

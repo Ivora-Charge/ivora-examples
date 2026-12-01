@@ -88,6 +88,7 @@ async function Content() {
         <a href="#payments">Payments</a>
         <a href="#team">Team</a>
         <a href="#roaming">Roaming</a>
+        <a href="/settings/modules">Modules</a>
       </nav>
       <CompanySection o={o} id="company" />
       <BrandSection o={o} demo={me.demo} id="brand" />
@@ -115,6 +116,21 @@ async function Content() {
         <p>
           <Link className="button secondary" href="/settings/roaming">
             Roaming settings
+          </Link>
+        </p>
+      </section>
+      <section className="card" aria-labelledby="modules-link-heading">
+        <h2 id="modules-link-heading">Modules</h2>
+        <p className="muted">
+          Optional features, each on or off: site hosts, host payouts, cards,
+          roaming, status emails, remote commands, firmware and promotions.
+          {me.role === "owner"
+            ? " You can change them."
+            : " Owners change them."}
+        </p>
+        <p>
+          <Link className="button secondary" href="/settings/modules">
+            Modules
           </Link>
         </p>
       </section>

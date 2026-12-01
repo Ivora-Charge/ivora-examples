@@ -70,6 +70,7 @@ const TABLES = [
   "cpo_host_fee_plans",
   "cpo_host_payout_accounts",
   "cpo_checkout_hosts",
+  "cpo_operator_modules",
 ] as const;
 
 beforeAll(async () => {
@@ -3231,4 +3232,244 @@ describe("network mode: host fees, payout accounts and checkout snapshots", () =
       ).rows,
     ).toEqual([]);
   });
+});
+
+describe("module switches", () => {
+  const MANAGER_A = "10000000-0000-4000-8000-0000000fa001";
+  const svc = <T>(sql: string, params: unknown[] = []) =>
+    as("service_role", null, () =>
+      pg.query<T & Record<string, unknown>>(sql, params),
+    );
+  const set = (
+    actor: string,
+    operator: string,
+    module: string,
+    enabled: boolean | null,
+    rev: number,
+  ) =>
+    svc<{ rev: number }>("select cpo_set_module($1,$2,$3,$4,$5) as rev", [
+      actor,
+      operator,
+      module,
+      enabled,
+      rev,
+    ]).then((r) => r.rows[0].rev);
+  const row = async (operator: string, module: string) =>
+    (
+      await pg.query<{ enabled: boolean; rev: number; source: string }>(
+        "select enabled, rev, source from cpo_operator_modules where operator_id=$1 and module=$2",
+        [operator, module],
+      )
+    ).rows[0];
+
+  it("is closed to the browser roles: no table or function access", async () => {
+    await as("authenticated", OWNER_A, async () => {
+      await expect(
+        pg.query("select * from cpo_operator_modules"),
+      ).rejects.toThrow(/permission denied/);
+      await expect(
+        pg.query(
+          "insert into cpo_operator_modules(operator_id,module,enabled) values ($1,'fleet',true)",
+          [operatorA],
+        ),
+      ).rejects.toThrow(/permission denied/);
+      await expect(
+        pg.query("select cpo_set_module($1,$2,'fleet',true,0)", [
+          OWNER_A,
+          operatorA,
+        ]),
+      ).rejects.toThrow(/permission denied/);
+    });
+    await as("anon", null, async () => {
+      await expect(
+        pg.query("select cpo_set_module($1,$2,'fleet',true,0)", [
+          OWNER_A,
+          operatorA,
+        ]),
+      ).rejects.toThrow(/permission denied/);
+    });
+    const { rows } = await pg.query<{ role: string; ok: boolean }>(
+      `select r.role, has_function_privilege(r.role, 'public.cpo_set_module(uuid,uuid,text,boolean,integer)', 'execute') as ok
+         from (values ('anon'),('authenticated'),('service_role')) r(role)`,
+    );
+    expect(Object.fromEntries(rows.map((r) => [r.role, r.ok]))).toEqual({
+      anon: false,
+      authenticated: false,
+      service_role: true,
+    });
+  });
+
+  it("lets only an owner of that operator change a switch", async () => {
+    await pg.query(
+      "insert into auth.users(id,email) values ($1,'manager-a@example.com')",
+      [MANAGER_A],
+    );
+    await pg.query(
+      "insert into cpo_staff(operator_id,user_id,email,role) values ($1,$2,'manager-a@example.com','manager')",
+      [operatorA, MANAGER_A],
+    );
+    const refused = /cpo_not_allowed/;
+    await expect(set(MANAGER_A, operatorA, "fleet", true, 0)).rejects.toThrow(
+      refused,
+    );
+    await expect(set(TECH_A, operatorA, "fleet", true, 0)).rejects.toThrow(
+      refused,
+    );
+    // An owner of another operator, a stranger, and a null actor.
+    await expect(set(OWNER_B, operatorA, "fleet", true, 0)).rejects.toThrow(
+      refused,
+    );
+    await expect(set(OUTSIDER, operatorA, "fleet", true, 0)).rejects.toThrow(
+      refused,
+    );
+    await expect(
+      svc("select cpo_set_module(null,$1,'fleet',true,0)", [operatorA]),
+    ).rejects.toThrow(refused);
+    expect(await row(operatorA, "fleet")).toBeUndefined();
+    // The owner of operator A cannot change operator B's switches either.
+    await expect(set(OWNER_A, operatorB, "fleet", true, 0)).rejects.toThrow(
+      refused,
+    );
+  });
+
+  it("sets, changes and clears a switch, counting revisions", async () => {
+    expect(await set(OWNER_A, operatorA, "firmware", true, 0)).toBe(1);
+    expect(await row(operatorA, "firmware")).toEqual({
+      enabled: true,
+      rev: 1,
+      source: "owner",
+    });
+    expect(await set(OWNER_A, operatorA, "firmware", false, 1)).toBe(2);
+    expect((await row(operatorA, "firmware")).enabled).toBe(false);
+    expect(await set(OWNER_A, operatorA, "firmware", null, 2)).toBe(0);
+    expect(await row(operatorA, "firmware")).toBeUndefined();
+    // Clearing a switch that has no row is a no-op for revision 0.
+    expect(await set(OWNER_A, operatorA, "firmware", null, 0)).toBe(0);
+  });
+
+  it("refuses a stale revision instead of overwriting", async () => {
+    await set(OWNER_A, operatorA, "promotions", true, 0);
+    const stale = /cpo_stale/;
+    // Someone else created it in between (the page saw "no row").
+    await expect(
+      set(OWNER_A, operatorA, "promotions", false, 0),
+    ).rejects.toThrow(stale);
+    // A past revision, and one from the future.
+    await set(OWNER_A, operatorA, "promotions", false, 1);
+    await expect(
+      set(OWNER_A, operatorA, "promotions", true, 1),
+    ).rejects.toThrow(stale);
+    await expect(
+      set(OWNER_A, operatorA, "promotions", true, 9),
+    ).rejects.toThrow(stale);
+    // Clearing needs the current revision too, and a missing one is refused.
+    await expect(
+      set(OWNER_A, operatorA, "promotions", null, 1),
+    ).rejects.toThrow(stale);
+    await expect(
+      svc("select cpo_set_module($1,$2,'promotions',true,null)", [
+        OWNER_A,
+        operatorA,
+      ]),
+    ).rejects.toThrow(stale);
+    expect((await row(operatorA, "promotions")).rev).toBe(2);
+    await set(OWNER_A, operatorA, "promotions", null, 2);
+  });
+
+  it("refuses a module that does not exist, in the function and the table", async () => {
+    await expect(set(OWNER_A, operatorA, "rewards", true, 0)).rejects.toThrow(
+      /cpo_invalid_module/,
+    );
+    await expect(
+      pg.query(
+        "insert into cpo_operator_modules(operator_id,module,enabled) values ($1,'rewards',true)",
+        [operatorA],
+      ),
+    ).rejects.toThrow(/check/);
+  });
+
+  it("keeps each operator's switches apart and drops them with the operator", async () => {
+    await set(OWNER_B, operatorB, "roaming", true, 0);
+    expect(await row(operatorA, "roaming")).toBeUndefined();
+    expect((await row(operatorB, "roaming")).enabled).toBe(true);
+    await pg.query("delete from cpo_operator_modules where operator_id=$1", [
+      operatorB,
+    ]);
+  });
+
+  it("seeds an upgrade: what is on today stays on, nothing new turns on", async () => {
+    const old = new PGlite();
+    try {
+      await old.exec(`
+        create role anon; create role authenticated; create role service_role bypassrls;
+        grant usage on schema public to anon, authenticated, service_role;
+        create schema auth;
+        create table auth.users(id uuid primary key, email text);
+        create function auth.uid() returns uuid language sql stable as
+          $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+        grant usage on schema auth to anon, authenticated, service_role;
+        grant execute on function auth.uid() to anon, authenticated, service_role;
+      `);
+      const all = readdirSync(MIGRATIONS)
+        .filter((f) => f.endsWith(".sql"))
+        .sort();
+      const mine = all.find((f) => f.endsWith("_modules.sql"))!;
+      // A deployment as it was before: every earlier migration, with two operators.
+      for (const f of all.filter((f) => f < mine))
+        await old.exec(readFileSync(`${MIGRATIONS}/${f}`, "utf8"));
+      const ops = (
+        await old.query<{ id: string }>(
+          "insert into cpo_operators(name) values ('One'), ('Two') returning id",
+        )
+      ).rows.map((r) => r.id);
+      await old.exec(readFileSync(`${MIGRATIONS}/${mine}`, "utf8"));
+      const { rows } = await old.query<{
+        operator_id: string;
+        module: string;
+        enabled: boolean;
+        source: string;
+        rev: number;
+      }>(
+        "select operator_id, module, enabled, source, rev from cpo_operator_modules order by operator_id, module",
+      );
+      for (const op of ops)
+        expect(
+          rows.filter((r) => r.operator_id === op).map((r) => r.module),
+        ).toEqual(["network", "remote_commands", "roaming", "status_emails"]);
+      expect(rows).toHaveLength(8);
+      expect(
+        rows.every((r) => r.enabled && r.source === "upgrade" && r.rev === 1),
+      ).toBe(true);
+      // Never seeded: Fleet (the environment decides), payouts and firmware.
+      expect(rows.map((r) => r.module)).not.toContain("fleet");
+      expect(rows.map((r) => r.module)).not.toContain("host_payouts");
+      expect(rows.map((r) => r.module)).not.toContain("firmware");
+      // Running the migration again changes nothing.
+      await old.exec(readFileSync(`${MIGRATIONS}/${mine}`, "utf8"));
+      expect(
+        (await old.query("select 1 from cpo_operator_modules")).rows,
+      ).toHaveLength(8);
+    } finally {
+      await old.close();
+    }
+  }, 30_000);
+
+  it("seeds nothing on a fresh database and starts the first owner with every switch off", async () => {
+    const fresh = new PGlite();
+    try {
+      await fresh.exec(`
+        create role anon; create role authenticated; create role service_role bypassrls;
+        create schema auth;
+        create table auth.users(id uuid primary key, email text);
+        create function auth.uid() returns uuid language sql stable as
+          $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+      `);
+      for (const sql of migrations()) await fresh.exec(sql);
+      expect(
+        (await fresh.query("select 1 from cpo_operator_modules")).rows,
+      ).toEqual([]);
+    } finally {
+      await fresh.close();
+    }
+  }, 30_000);
 });

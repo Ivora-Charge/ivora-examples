@@ -14,12 +14,13 @@ import {
   newRequestId,
   updateCard,
 } from "@/lib/server/fleet";
+import { moduleOn } from "@/lib/server/modules";
 import { IvoraError } from "@/lib/server/ivora";
 import { resetDemoCards } from "@/lib/server/ivora/demo-cards-cookie";
 
 // Owners and managers only: every action checks the signed-in staff member's role on
 // the server first (requireRole), and the fleet service checks it again (and that
-// FLEET_MODULE is on). Ivora checks the API key's own permission (tokens:write).
+// the Fleet module is on). Ivora checks the API key's own permission (tokens:write).
 
 const str = (form: FormData, name: string) => {
   const v = form.get(name);
@@ -48,12 +49,16 @@ export async function addCardAction(
   const requestId = str(form, "requestId");
   try {
     const actor = await requireRole("manager");
-    const { card, warnings } = await addCard(getFleet(), actor, {
-      value: str(form, "value"),
-      kind: str(form, "kind"),
-      name: str(form, "name"),
-      requestId: str(form, "requestId"),
-    });
+    const { card, warnings } = await addCard(
+      getFleet(await moduleOn("fleet")),
+      actor,
+      {
+        value: str(form, "value"),
+        kind: str(form, "kind"),
+        name: str(form, "name"),
+        requestId: str(form, "requestId"),
+      },
+    );
     revalidatePath("/cards");
     return {
       ok: `Card ${card.masked} added for ${card.holder.name}. Chargers accept it from its next tap.${demoNote()}`,
@@ -88,7 +93,7 @@ export async function importCardsAction(
     if (intent === "import") {
       try {
         const outcome = await applyImport(
-          getFleet(),
+          getFleet(await moduleOn("fleet")),
           actor,
           csv,
           str(form, "requestId") ?? "",
@@ -117,7 +122,11 @@ export async function importCardsAction(
         };
       csv = await file.text();
     } else csv = str(form, "text") ?? "";
-    const outcome = await checkImport(getFleet(), actor, csv);
+    const outcome = await checkImport(
+      getFleet(await moduleOn("fleet")),
+      actor,
+      csv,
+    );
     return {
       outcome,
       csv: outcome.sendable ? csv : undefined,
@@ -139,7 +148,7 @@ export async function updateCardAction(
   try {
     const actor = await requireRole("manager");
     const id = Number(str(form, "id"));
-    const r = await updateCard(getFleet(), actor, id, {
+    const r = await updateCard(getFleet(await moduleOn("fleet")), actor, id, {
       intent: str(form, "intent"),
       revision: str(form, "revision"),
       requestId: str(form, "requestId"),

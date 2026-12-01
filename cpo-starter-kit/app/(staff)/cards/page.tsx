@@ -2,7 +2,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { atLeast } from "@/lib/roles";
 import { requireRole } from "@/lib/server/auth";
-import { config } from "@/lib/server/env";
+import { requireModule } from "@/lib/server/modules";
 import {
   getFleet,
   loadCards,
@@ -213,14 +213,14 @@ function CardsTable({ v }: { v: CardsView }) {
 }
 
 async function Content({ searchParams }: { searchParams: SearchParams }) {
-  if (!config.fleetModule) notFound();
+  await requireModule("fleet");
   const me = await requireRole("viewer");
   const raw = await searchParams;
   const get = (k: string) => {
     const v = raw[k];
     return typeof v === "string" ? v : null;
   };
-  const d = getFleet();
+  const d = getFleet(true);
   // Catch the card ledger up (the settlement sweep does it every minute too).
   try {
     await refreshCardSessions(d, {
@@ -331,7 +331,7 @@ async function Content({ searchParams }: { searchParams: SearchParams }) {
 
 /** Answers 404 and checks the role first (real status codes), then the page behind its loading skeleton. */
 export default async function Page(props: Parameters<typeof Content>[0]) {
-  if (!config.fleetModule) notFound();
+  await requireModule("fleet");
   await requireRole("viewer");
   return (
     <Loading shape="stats">

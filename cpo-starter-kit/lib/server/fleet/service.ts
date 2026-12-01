@@ -59,7 +59,7 @@ export interface FleetDeps {
   pricing: Pick<PricingStore, "load">;
   /** The company's time zone, for expiry dates and session times. */
   company: Pick<OnboardingStore, "load">;
-  /** FLEET_MODULE is on. */
+  /** The Cards module is on (the Fleet switch resolves to on). */
   enabled: boolean;
   now?: () => number;
 }
@@ -79,7 +79,7 @@ function enabled(d: FleetDeps) {
   if (!d.enabled)
     throw new FleetError(
       "off",
-      "The Cards module is off. Set FLEET_MODULE=1 in the deployment's environment to turn it on.",
+      "The Cards module is off. An owner can turn it on in Settings → Modules.",
     );
 }
 
