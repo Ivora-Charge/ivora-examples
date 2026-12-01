@@ -157,10 +157,11 @@ describe.skipIf(!URL_ || !local)(
         from public.emsp_ocpi_party_claims where peer_id = ${id} order by 1`
       ).map((r) => r.k);
 
+    // rev is bigint, which postgres.js returns as a string; cast it so it compares as a number.
     const peerRow = async (id: string) =>
       (
         await a<{ status: string; roles: unknown[]; rev: number }[]>`
-        select status, roles, rev from public.emsp_ocpi_peers where id = ${id}`
+        select status, roles, rev::int as rev from public.emsp_ocpi_peers where id = ${id}`
       )[0];
 
     /**
