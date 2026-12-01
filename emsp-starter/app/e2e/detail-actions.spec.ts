@@ -139,6 +139,21 @@ test.describe("a phone's page", () => {
     await expectActions(page);
   });
 
+  test("keyboard focus stays on a button when the layout switches", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await open(page, { signedIn: true });
+    await expect(page.getByTestId("detail-footer")).toBeVisible();
+    await page.getByTestId("directions").focus();
+    await page.setViewportSize({ width: 320, height: 256 });
+    await expect(page.getByTestId("detail-footer")).toHaveCount(0);
+    await expect(page.getByTestId("directions")).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByTestId("detail-footer")).toBeVisible();
+    await expect(page.getByTestId("directions")).toBeFocused();
+  });
+
   test("a phone on its side keeps the footer", async ({ page }) => {
     await page.setViewportSize({ width: 844, height: 390 });
     await open(page);
@@ -275,6 +290,25 @@ test.describe("the card on wide screens", () => {
     });
     await expect(page.getByTestId("detail-footer")).toBeVisible();
     await expect(page.getByTestId("charge")).toHaveCount(1);
+  });
+
+  test("keyboard focus stays on a button when the card's layout switches", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await open(page, { signedIn: true });
+    await expect(page.getByTestId("detail-footer")).toBeVisible();
+    await page.getByTestId("charge").focus();
+    await page.addStyleTag({
+      content: "html { font-size: 200% !important; }",
+    });
+    await expect(page.getByTestId("detail-footer")).toHaveCount(0);
+    await expect(page.getByTestId("charge")).toBeFocused();
+    await page.addStyleTag({
+      content: "html { font-size: 100% !important; }",
+    });
+    await expect(page.getByTestId("detail-footer")).toBeVisible();
+    await expect(page.getByTestId("charge")).toBeFocused();
   });
 
   test("every section of the card is headed one level below its name", async ({
