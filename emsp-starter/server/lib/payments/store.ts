@@ -59,8 +59,25 @@ export const REVIEW_REASONS = [
   "second_cdr",
   /** Stripe refused the capture of a hold it still has: nothing was charged yet. */
   "capture_refused",
+  /** The payment sweep released a hold its start had left behind: nothing was charged. */
+  "sweep_released",
 ] as const;
 export type ReviewReason = (typeof REVIEW_REASONS)[number];
+
+/**
+ * Why the payment sweep took a hold that the start's own release left behind (the
+ * release write was lost, or the server stopped before it), kept on the payment:
+ *
+ * - `start_ended_no_session`: the payment was `held`, its start had ended, and no
+ *   session, CDR or queued release had come by ENDED_START_WAIT_MS after that.
+ * - `hold_not_recorded`: the payment was still `pending` (the hold was being placed)
+ *   that long after its start ended: a hold may be on the card that was never recorded.
+ */
+export const RELEASE_REASONS = [
+  "start_ended_no_session",
+  "hold_not_recorded",
+] as const;
+export type ReleaseReason = (typeof RELEASE_REASONS)[number];
 
 export type Payment = {
   id: string;
@@ -78,6 +95,8 @@ export type Payment = {
   incrementalAvailable: boolean;
   increments: number;
   releaseAfter: string | null;
+  /** Set by the payment sweep when it takes a hold left behind; null otherwise. */
+  releaseReason: ReleaseReason | null;
   cdrId: string | null;
   cdrCurrency: string | null;
   cdrAmount: number | null;
@@ -184,6 +203,12 @@ export type PaymentReconciliationRow = {
   amountMismatchIds: string[];
 };
 
+export type TransitionOptions = {
+  ifIncrements?: number;
+  /** Only while the payment has no CDR and no `releaseAfter`, in the same step. */
+  ifUnsettled?: boolean;
+};
+
 export interface PaymentStore {
   /** Null when the command has a payment already: read it with getByCommand. */
   insert(p: NewPayment, now: string): Promise<Payment | null>;
@@ -192,19 +217,22 @@ export interface PaymentStore {
   getByIntent(paymentIntentId: string): Promise<Payment | null>;
   /**
    * Changes a payment only while its status is one of `from` (and, with
-   * `ifIncrements`, it has had that many raises). Null otherwise: read it again.
+   * `ifIncrements`, it has had that many raises; with `ifUnsettled`, it has no CDR and
+   * is not queued for release). Null otherwise: read it again.
    */
   transition(
     id: string,
     from: readonly PaymentStatus[],
     patch: PaymentPatch,
     now: string,
-    options?: { ifIncrements?: number },
+    options?: TransitionOptions,
   ): Promise<Payment | null>;
   /** Sets receiptSentAt only while it is unset: true for the one caller that did. */
   claimReceipt(id: string, now: string): Promise<boolean>;
   /** Held payments, oldest first. */
   listHeld(limit: number): Promise<Payment[]>;
+  /** Payments still `pending` that were created before `before`, oldest first. */
+  listPending(before: string, limit: number): Promise<Payment[]>;
   /** Payments marked for review that nobody has marked reviewed, oldest first. */
   listReview(limit: number): Promise<Payment[]>;
   listByDriver(driverRef: string, limit: number): Promise<Payment[]>;
@@ -277,6 +305,7 @@ export class MemoryPaymentStore implements PaymentStore {
       incrementalAvailable: false,
       increments: 0,
       releaseAfter: null,
+      releaseReason: null,
       cdrId: null,
       cdrCurrency: null,
       cdrAmount: null,
@@ -317,7 +346,7 @@ export class MemoryPaymentStore implements PaymentStore {
     from: readonly PaymentStatus[],
     patch: PaymentPatch,
     now: string,
-    options: { ifIncrements?: number } = {},
+    options: TransitionOptions = {},
   ) {
     const p = this.payments.get(id);
     if (!p || !from.includes(p.status)) return null;
@@ -325,6 +354,8 @@ export class MemoryPaymentStore implements PaymentStore {
       options.ifIncrements !== undefined &&
       p.increments !== options.ifIncrements
     )
+      return null;
+    if (options.ifUnsettled && (p.cdrId !== null || p.releaseAfter !== null))
       return null;
     Object.assign(p, structuredClone(patch), { updatedAt: now });
     return structuredClone(p);
@@ -351,6 +382,13 @@ export class MemoryPaymentStore implements PaymentStore {
 
   async listHeld(limit: number) {
     return this.list((p) => p.status === "held", limit);
+  }
+
+  async listPending(before: string, limit: number) {
+    return this.list(
+      (p) => p.status === "pending" && ms(p.createdAt) < ms(before),
+      limit,
+    );
   }
 
   async listReview(limit: number) {

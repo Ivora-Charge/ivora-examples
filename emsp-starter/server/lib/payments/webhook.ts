@@ -3,7 +3,14 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import { logText } from "@/lib/server/log-error";
 import { onCheckoutCompleted } from "./cards";
 import type { PaymentDeps } from "./registry";
-import { audit, cancelHold, holdKey, nowOf, settleCdr } from "./settle";
+import {
+  audit,
+  cancelHold,
+  holdKey,
+  nowOf,
+  releasedPatch,
+  settleCdr,
+} from "./settle";
 import { refundStatusOf, type Payment } from "./store";
 import type { Charge, PaymentIntent, Refund as StripeRefund } from "./stripe";
 
@@ -90,13 +97,34 @@ async function onIntent(pi: PaymentIntent, deps: PaymentDeps) {
         !!c &&
         !["claimed", "sending", "accepted", "succeeded"].includes(c.status);
     }
-    if (!orphan) return;
+    if (!orphan) {
+      // A hold still being placed, or held: nothing to do now. Keep its PaymentIntent
+      // on a pending payment, so that if the write that records the hold is lost (or
+      // the server stopped before it), the sweep can cancel the hold later.
+      if (p.status === "pending" && !p.paymentIntentId)
+        await deps.payments.transition(
+          p.id,
+          ["pending"],
+          { paymentIntentId: pi.id },
+          now,
+        );
+      return;
+    }
     await cancelHold({ ...p, paymentIntentId: pi.id }, deps, "cancel-orphan");
     if (p.review === "hold_unknown")
       await deps.payments.transition(
         p.id,
         [p.status],
         { paymentIntentId: pi.id, reviewedAt: now },
+        now,
+      );
+    else if (p.status === "pending" && !p.paymentIntentId)
+      // The sweep ends this payment (still pending after its start ended); it finds
+      // the PaymentIntent cancelled already.
+      await deps.payments.transition(
+        p.id,
+        ["pending"],
+        { paymentIntentId: pi.id },
         now,
       );
     await audit(deps, "payment.orphan_cancelled", p);
@@ -108,11 +136,18 @@ async function onIntent(pi: PaymentIntent, deps: PaymentDeps) {
     const done = await deps.payments.transition(
       p.id,
       ["held"],
-      { status: p.releaseAfter ? "released" : "expired", releaseAfter: null },
+      p.releaseAfter
+        ? releasedPatch(p)
+        : { status: "expired", releaseAfter: null },
       now,
     );
     if (done)
-      await audit(deps, `payment.${done.status}`, done, { source: "webhook" });
+      await audit(deps, `payment.${done.status}`, done, {
+        source: "webhook",
+        ...(p.releaseAfter && p.releaseReason
+          ? { reason: p.releaseReason }
+          : {}),
+      });
   } else if (pi.status === "succeeded") {
     // Captured while still held here: our own capture whose answer was lost, or one
     // not written yet. With the start's CDR, record it from the CDR (amount, review,
