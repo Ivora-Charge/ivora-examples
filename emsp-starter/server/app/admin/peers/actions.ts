@@ -483,9 +483,9 @@ export async function hubPartyAction(
       };
     }
     if (intent === "dismiss") {
-      let peer: Awaited<ReturnType<typeof dismissRefusal>>;
+      let done: Awaited<ReturnType<typeof dismissRefusal>>;
       try {
-        peer = await dismissRefusal(id, party, deps);
+        done = await dismissRefusal(id, party, deps);
       } catch (e) {
         if (
           e instanceof DatabaseRequestError &&
@@ -495,9 +495,13 @@ export async function hubPartyAction(
           return pendingMigration();
         throw e;
       }
+      const { peer, dismissed } = done;
+      const name = `${party.countryCode.toUpperCase()}-${party.partyId.toUpperCase()}`;
       return {
         ok: true,
-        message: `Dismissed the refused pushes of ${party.countryCode.toUpperCase()}-${party.partyId.toUpperCase()} at ${peer.label}. It is still not trusted; a new refused push lists it again.`,
+        message: dismissed
+          ? `Dismissed the refused pushes of ${name} at ${peer.label}. It is still not trusted; a new refused push lists it again.`
+          : `${name} is not in the refused list of ${peer.label} (already dismissed, or accepted). Nothing changed.`,
         peer: summary(peer),
       };
     }

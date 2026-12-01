@@ -751,7 +751,17 @@ describe("presenting places", () => {
           !standards.includes(k.slice("connector.".length)),
       ),
     ).toEqual([]);
-    expect(p.connector("DOMESTIC_B")).toBe("Type B (US household)");
+    // As OCPI 2.2.1 describes them: NEMA 1-15 and 5-15, and CEE 7/17 (not the
+    // Europlug, CEE 7/16); IEC 60309 blue is 1-phase, red 3-phase.
+    expect(p.connector("DOMESTIC_A")).toBe("Type A (NEMA 1-15)");
+    expect(p.connector("DOMESTIC_B")).toBe("Type B (NEMA 5-15)");
+    expect(p.connector("DOMESTIC_C")).toBe("Type C (CEE 7/17)");
+    expect(p.connector("IEC_60309_2_single_16")).toBe(
+      "CEE industrial, blue (1-phase, 16 A)",
+    );
+    expect(p.connector("IEC_60309_2_three_32")).toBe(
+      "CEE industrial, red (3-phase, 32 A)",
+    );
     expect(p.connector("DOMESTIC_F")).toBe("Schuko");
   });
 

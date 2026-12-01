@@ -130,14 +130,20 @@ type State = {
   /** Per peer: when a dropped new party was last logged as a full list. */
   fullLogged: Map<string, number>;
 };
-const holder = globalThis as unknown as { __emspRefusals?: State };
-const state = (): State =>
-  (holder.__emspRefusals ??= {
-    writes: new Map(),
-    fresh: new Map(),
-    absentUntilMs: 0,
-    fullLogged: new Map(),
-  });
+const holder = globalThis as unknown as { __emspRefusals?: Partial<State> };
+/**
+ * This process's state, kept on globalThis so a reloaded module shares it. A state
+ * object left by an older version of this module (dev reload) may lack a field: each
+ * missing one is added, so no caller meets an undefined map.
+ */
+const state = (): State => {
+  const st = (holder.__emspRefusals ??= {});
+  st.writes ??= new Map();
+  st.fresh ??= new Map();
+  st.absentUntilMs ??= 0;
+  st.fullLogged ??= new Map();
+  return st as State;
+};
 
 /** Tests only: forget this process's write times and back-off. */
 export function resetRefusalWritesForTests(): void {
@@ -175,15 +181,20 @@ async function logIfFull(
   peerId: string,
   ms: number,
 ): Promise<void> {
-  const { fullLogged } = state();
-  const last = fullLogged.get(peerId);
-  if (last !== undefined && ms - last < REFUSAL_WINDOW_MS) return;
-  // Claimed before the read, so concurrent drops read the list once.
-  fullLogged.delete(peerId);
-  fullLogged.set(peerId, ms);
-  while (fullLogged.size > MAX_TRACKED)
-    fullLogged.delete(fullLogged.keys().next().value!);
+  // Everything inside the try, the state lookup too: this runs after the write, and a
+  // throw here would make noteRefused reject.
   try {
+    const { fullLogged } = state();
+    const last = fullLogged.get(peerId);
+    if (last !== undefined && ms - last < REFUSAL_WINDOW_MS) return;
+    // Claimed before the read, so concurrent drops read the list once. The slot is
+    // also claimed when the drop was the database's budget of new parties (the list
+    // is read and found not full, so nothing is logged): a list that fills just after
+    // is then logged up to REFUSAL_WINDOW_MS (60 s) late.
+    fullLogged.delete(peerId);
+    fullLogged.set(peerId, ms);
+    while (fullLogged.size > MAX_TRACKED)
+      fullLogged.delete(fullLogged.keys().next().value!);
     if (refusalListFull(await store.listRefusals(peerId), ms))
       console.error(
         `The refused-party list of peer ${peerId} is full (${MAX_REFUSED} parties, all seen in the last 24 hours): new refused parties are dropped. Dismiss or accept rows on the hub's page to make room.`,

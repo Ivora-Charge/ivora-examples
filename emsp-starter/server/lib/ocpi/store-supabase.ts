@@ -92,12 +92,17 @@ export class SupabasePeerStore implements PeerStore {
     body?: unknown,
   ) => Promise<T>;
 
+  /** A DELETE that returns the deleted rows. */
+  private readonly deleteReturning: <T>(path: string) => Promise<T>;
+
   constructor(
     url: string,
     serviceRoleKey: string,
     transport?: SupabaseTransport,
   ) {
     const rest = supabaseRest(url, serviceRoleKey, transport);
+    this.deleteReturning = (path) =>
+      rest("DELETE", path, undefined, "return=representation");
     // Writes return the changed rows.
     this.rest = (method, path, body) =>
       rest(
@@ -318,10 +323,10 @@ export class SupabasePeerStore implements PeerStore {
   }
 
   async forgetRefusal(peerId: string, party: Party) {
-    await this.rest(
-      "DELETE",
-      `emsp_ocpi_hub_refusals?peer_id=${eq(peerId)}&country_code=${eq(party.countryCode.toUpperCase())}&party_id=${eq(party.partyId.toUpperCase())}`,
+    const rows = await this.deleteReturning<{ party_id: string }[]>(
+      `emsp_ocpi_hub_refusals?peer_id=${eq(peerId)}&country_code=${eq(party.countryCode.toUpperCase())}&party_id=${eq(party.partyId.toUpperCase())}&select=party_id`,
     );
+    return Array.isArray(rows) && rows.length > 0;
   }
 
   async listRefusals(peerId: string): Promise<HubRefusal[]> {

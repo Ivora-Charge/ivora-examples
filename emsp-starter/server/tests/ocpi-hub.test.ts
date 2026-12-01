@@ -16,6 +16,14 @@ import {
   stopSession,
   type CommandDeps,
 } from "@/lib/commands/manage";
+import { ADMIN_COOKIE } from "@/lib/accounts/admin-session";
+import { clearUserCacheForTests } from "@/lib/accounts/api";
+import type { AuthProvider } from "@/lib/accounts/auth";
+import {
+  setAccountStoreForTests,
+  setAuthProviderForTests,
+} from "@/lib/accounts/registry";
+import { MemoryAccountStore } from "@/lib/accounts/store";
 import { setPreAuthForTests } from "@/lib/commands/pre-auth";
 import { setCommandStoreForTests } from "@/lib/commands/registry";
 import { MemoryCommandStore } from "@/lib/commands/store";
@@ -89,7 +97,11 @@ import {
   LIVE_ENV,
   uninstallNetwork,
 } from "./support/network";
-import { resetRequest, signInWithSecret } from "./support/request";
+import {
+  requestCookies,
+  resetRequest,
+  signInWithSecret,
+} from "./support/request";
 
 /** Test fixtures only: any parties will do; none of this is built into the server. */
 const A: Party = { countryCode: "ZZ", partyId: "AAA" };
@@ -2635,7 +2647,6 @@ describe("a full refused-party list", () => {
 
   it("eviction and the full signal agree at 24 h minus and plus one second", async () => {
     await fill();
-    const last = T0.getTime() + (MAX_REFUSED - 1) * 7_000;
     // Row 000 was last seen at T0. All rows are protected until it is 24 h + 1 s old.
     const edge = T0.getTime() + REFUSAL_KEEP_MS;
     const rows = () => peers.listRefusals(hubPeer.id);
@@ -2652,7 +2663,6 @@ describe("a full refused-party list", () => {
     expect(peers.refusals.has(`${hubPeer.id}|ZZ-${party(0)}`)).toBe(false);
     expect(peers.refusals.has(`${hubPeer.id}|ZZ-${party(1)}`)).toBe(true);
     expect(peers.refusals.size).toBe(MAX_REFUSED);
-    expect(last).toBeGreaterThan(T0.getTime());
   });
 
   it("is not full below MAX_REFUSED rows, however recent", async () => {
@@ -2697,6 +2707,34 @@ describe("a full refused-party list", () => {
     expect(full()).toHaveLength(2);
   });
 
+  it("never rejects on a state object an older module left behind", async () => {
+    await fill();
+    const peer = (await peers.getPeer(hubPeer.id))!;
+    const err = vi.mocked(console.error);
+    err.mockClear();
+    // As a dev reload can leave it: the state of a version without fullLogged.
+    (globalThis as { __emspRefusals?: unknown }).__emspRefusals = {
+      writes: new Map(),
+      fresh: new Map(),
+      absentUntilMs: 0,
+    };
+    const now = T0.getTime() + MAX_REFUSED * 7_000 + 10 * REFUSAL_WINDOW_MS;
+    await expect(
+      noteRefused(
+        peers,
+        peer,
+        new Request(`${EMSP}/locations/ZZ/N01/L1`, { method: "PUT" }),
+        { party: { countryCode: "ZZ", partyId: "N01" }, kind: "routing" },
+        () => now,
+      ),
+    ).resolves.toBeUndefined();
+    expect(
+      err.mock.calls.filter((c) =>
+        /refused-party list .* is full/.test(String(c[0])),
+      ),
+    ).toHaveLength(1);
+  });
+
   it("the admin action dismisses only for an admin, and the peer list says when the list is full", async () => {
     await fill();
     process.env.ADMIN_SECRET = "s".repeat(32);
@@ -2712,12 +2750,32 @@ describe("a full refused-party list", () => {
           ...(adminSecret && { adminSecret }),
         }),
       );
+    const dismissed = () =>
+      peers.auditLog.filter((a) => a.action === "ocpi.hub.refusal_dismissed");
     // Signed out: nothing deleted, nothing audited.
     expect(await dismiss()).toMatchObject({ ok: false });
     expect(peers.refusals.size).toBe(MAX_REFUSED);
-    expect(
-      peers.auditLog.filter((a) => a.action === "ocpi.hub.refusal_dismissed"),
-    ).toHaveLength(0);
+    expect(dismissed()).toHaveLength(0);
+    // A read-only admin (signed in by email, role viewer): refused the same way.
+    const accounts = new MemoryAccountStore();
+    const viewerId = "9c1c4c1e-8c47-4f5e-9d55-0f1f0f8d2b99";
+    accounts.admins.set(viewerId, "viewer");
+    setAccountStoreForTests(accounts);
+    setAuthProviderForTests({
+      getUser: async () => ({ id: viewerId, email: "viewer@example.com" }),
+    } as unknown as AuthProvider);
+    try {
+      clearUserCacheForTests();
+      requestCookies.set(ADMIN_COOKIE, "token-viewer");
+      expect(await dismiss()).toMatchObject({ ok: false, code: "read_only" });
+      expect(peers.refusals.size).toBe(MAX_REFUSED);
+      expect(dismissed()).toHaveLength(0);
+    } finally {
+      setAccountStoreForTests(undefined);
+      setAuthProviderForTests(undefined);
+      clearUserCacheForTests();
+      resetRequest();
+    }
     signInWithSecret();
     // Full needs every row seen within a day: use the real clock for the rows.
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -2732,7 +2790,14 @@ describe("a full refused-party list", () => {
     }
     const done = await dismiss();
     expect(done).toMatchObject({ ok: true });
+    expect(done.message).toMatch(/^Dismissed the refused pushes of ZZ-007/);
     expect(peers.refusals.has(`${hubPeer.id}|ZZ-${party(7)}`)).toBe(false);
+    expect(dismissed()).toHaveLength(1);
+    // Dismissed again (a second tab, say): nothing changed, nothing audited.
+    const again = await dismiss();
+    expect(again).toMatchObject({ ok: true });
+    expect(again.message).toContain("Nothing changed");
+    expect(dismissed()).toHaveLength(1);
     const after = await listPeersAction({}, as({}));
     expect(
       after.peers!.find((p) => p.id === hubPeer.id)!.hub?.refusedFull,
@@ -2753,6 +2818,15 @@ describe("a full refused-party list", () => {
       subjectId: hubPeer.id,
       details: { party: `ZZ-${party(5)}` },
     });
+    // Again, with no row left: nothing deleted, so nothing audited.
+    expect(
+      await dismissRefusal(
+        hubPeer.id,
+        { countryCode: "ZZ", partyId: party(5) },
+        { store: peers, actor: "admin" },
+      ),
+    ).toMatchObject({ dismissed: false });
+    expect(peers.refusals.size).toBe(MAX_REFUSED - 1);
     // Not a hub, and a bad party: refused, nothing audited.
     await expect(
       dismissRefusal(

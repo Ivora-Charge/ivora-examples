@@ -707,6 +707,41 @@ describe("refused hub pushes (202611240002_hub_refusals)", () => {
     expect(await rows(other)).toHaveLength(1);
   });
 
+  it("evicts the oldest row only once it was last seen more than 24 hours ago: at 24 h minus 1 s it is kept, at 24 h plus 1 s replaced", async () => {
+    const peer = await newPeer();
+    for (let i = 0; i < 100; i++) {
+      expect(await note(peer, `E${id(i).slice(1)}`)).toBe(true);
+      if (i % 10 === 9) await age(peer, 61);
+    }
+    // 99 rows seen an hour ago (outside the budget's minute), E00 at the edge.
+    const at = (offset: string) =>
+      db.query(
+        `update public.emsp_ocpi_hub_refusals
+         set first_seen = now() - $2::interval, last_seen = now() - $2::interval
+         where peer_id = $1 and party_id = 'E00'`,
+        [peer, offset],
+      );
+    await db.query(
+      `update public.emsp_ocpi_hub_refusals
+       set first_seen = now() - interval '1 hour', last_seen = now() - interval '1 hour'
+       where peer_id = $1`,
+      [peer],
+    );
+    await at("23 hours 59 minutes 59 seconds");
+    expect(await note(peer, "NEW")).toBe(false);
+    let kept = (await rows(peer)).map((r) => r.party_id);
+    expect(kept).toHaveLength(100);
+    expect(kept).toContain("E00");
+    expect(kept).not.toContain("NEW");
+    await at("24 hours 1 second");
+    expect(await note(peer, "NEW")).toBe(true);
+    kept = (await rows(peer)).map((r) => r.party_id);
+    expect(kept).toHaveLength(100);
+    expect(kept).not.toContain("E00");
+    expect(kept).toContain("NEW");
+    expect(kept).toContain("E01");
+  });
+
   it("rejects malformed rows", async () => {
     const peer = await newPeer();
     const bad: [string, unknown[]][] = [
