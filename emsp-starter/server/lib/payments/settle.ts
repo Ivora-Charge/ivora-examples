@@ -261,6 +261,31 @@ export async function cancelHold(
   ).payment;
 }
 
+/**
+ * Takes a hold the sweep queued with a reason off the release queue, reason and all: a
+ * session or a CDR came for its start after all, so it is settled like any other. The
+ * current version if another change got there first.
+ */
+async function withdrawRelease(
+  p: Payment,
+  deps: PaymentDeps,
+  source: "sweep" | "cdr",
+): Promise<Payment> {
+  const back = await deps.payments.transition(
+    p.id,
+    ["held"],
+    { releaseAfter: null, releaseReason: null },
+    nowOf(deps).toISOString(),
+  );
+  if (!back) return reread(p.id, deps);
+  if (p.releaseReason)
+    await audit(deps, "payment.release_withdrawn", back, {
+      reason: p.releaseReason,
+      source,
+    });
+  return back;
+}
+
 /** Sends the receipt of a settled payment, once. A failure is logged, not retried. */
 export async function sendReceipt(
   p: Payment,
@@ -348,6 +373,11 @@ export async function settleCdr(
       : flag(p, "hold_expired", deps, { ...fromCdr, shortfallAmount: minor });
   }
   if (p.status !== "held") return p;
+  // Queued by the sweep as left behind, and its CDR came first: the CDR settles it.
+  if (p.releaseReason) {
+    p = await withdrawRelease(p, deps, "cdr");
+    if (p.status !== "held") return p;
+  }
   // Waiting for a person: an admin captures or releases it.
   if (
     p.cdrId &&
@@ -668,18 +698,8 @@ export async function sweepPayments(
           continue;
         }
         // A session (or a CDR) appeared after all: its CDR settles the payment.
-        const back = await deps.payments.transition(
-          p.id,
-          ["held"],
-          { releaseAfter: null, releaseReason: null },
-          now.toISOString(),
-        );
-        if (back && p.releaseReason)
-          await audit(deps, "payment.release_withdrawn", back, {
-            reason: p.releaseReason,
-            source: "sweep",
-          });
-        p = back ?? p;
+        p = await withdrawRelease(p, deps, "sweep");
+        if (p.status !== "held") continue;
       }
       if (p.holdExpiresAt && Date.parse(p.holdExpiresAt) <= now.getTime()) {
         const r = await move(

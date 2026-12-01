@@ -24,6 +24,7 @@ const REVIEW_TEXT: Record<string, string> = {
   refund_outside: "Refunded outside this server",
   second_cdr: "Second CDR for one charge",
   capture_refused: "Capture refused by Stripe",
+  sweep_released: "Hold left behind, released by the sweep",
 };
 
 /** One line per peer, day and currency: a table on desktop, a card each on a phone. */

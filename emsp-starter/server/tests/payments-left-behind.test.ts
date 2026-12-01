@@ -497,9 +497,18 @@ describe("a held payment whose start ended without a session", () => {
       expired: 0,
     });
     expect(cancels()).toHaveLength(0);
+    // Captured like any other payment: no release reason is left on it, no review.
     expect(await paymentOf(c.id)).toMatchObject({
       status: "captured",
       capturedAmount: 600,
+      releaseAfter: null,
+      releaseReason: null,
+      review: null,
+    });
+    expect(audited("payment.release_queued")).toHaveLength(1);
+    expect(audited("payment.release_withdrawn")[0].details).toMatchObject({
+      reason: "start_ended_no_session",
+      source: "cdr",
     });
   });
 
