@@ -193,9 +193,16 @@ export function ChargerDetail({
   // several: the driver picks the charger in the list, or scans or types its ID.
   const single = ids.length === 1;
 
-  const header = (
+  // `sticky`: the card's header stays at the top of the scrolling card while the
+  // buttons are pinned. It is one element in both layouts (only its style changes),
+  // so a reading position or a selection in it survives the switch.
+  const renderHeader = (sticky: boolean) => (
     <View
-      style={[styles.header, { backgroundColor: c.primary }]}
+      style={[
+        styles.header,
+        { backgroundColor: c.primary },
+        sticky && Platform.OS === "web" ? stickyTop : null,
+      ]}
       // Web: focus rings in here use `focusOnPrimary` (see WebStyles.web.tsx).
       {...({ dataSet: { onPrimary: "true" } } as object)}
       onLayout={(e) => setHeaderHeight(e.nativeEvent.layout.height)}
@@ -660,7 +667,7 @@ export function ChargerDetail({
           style={styles.flex}
           contentContainerStyle={styles.pageContent}
         >
-          {header}
+          {renderHeader(false)}
           <View
             style={[
               styles.body,
@@ -682,9 +689,13 @@ export function ChargerDetail({
       onLayout={(e) => setFrameHeight(e.nativeEvent.layout.height)}
       testID="detail-card"
     >
-      {pinned && header}
-      <ScrollView style={styles.flex}>
-        {!pinned && header}
+      <ScrollView
+        style={styles.flex}
+        // Native has no CSS `sticky`; there the pinned header is the first child's
+        // sticky header (the web copy is styled instead, to keep it mounted).
+        stickyHeaderIndices={Platform.OS !== "web" && pinned ? [0] : undefined}
+      >
+        {renderHeader(pinned)}
         <View style={styles.body}>{details}</View>
       </ScrollView>
       {footer}
@@ -756,6 +767,9 @@ function HeaderButton({
     </Pressable>
   );
 }
+
+// React Native's style types have no `sticky`; react-native-web passes it through.
+const stickyTop = { position: "sticky", top: 0, zIndex: 1 } as object;
 
 const styles = StyleSheet.create({
   flex: { flex: 1, minWidth: 0 },
