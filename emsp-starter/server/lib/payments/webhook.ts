@@ -21,6 +21,11 @@ import type { Charge, PaymentIntent, Refund as StripeRefund } from "./stripe";
  * answer to us was lost, plus saved cards. Every request is checked against
  * STRIPE_WEBHOOK_SECRET (the `Stripe-Signature` header: HMAC-SHA256 of
  * `<timestamp>.<raw body>`, at most 5 minutes old); an event is handled once by its ID.
+ *
+ * A hold reported for a payment that has none (an orphan) is cancelled. The event
+ * counts as handled, and a payment flagged `hold_unknown` or `sweep_hold_unknown` as
+ * reviewed, only when Stripe confirms the cancellation. Otherwise the event fails,
+ * Stripe delivers it again, and the payment stays under review.
  */
 export const SIGNATURE_TOLERANCE_S = 300;
 
