@@ -114,6 +114,14 @@ describe("Supabase driver app store (PGlite)", () => {
         "Cable cut",
       ]);
       expect(open.every((r) => r.photoBase64 === null)).toBe(true);
+      expect(
+        (await store.listReports({ driverRef: "d1", limit: 10 })).map(
+          (r) => r.message,
+        ),
+      ).toEqual(["Dark at night", "Cable cut"]);
+      expect(await store.listReports({ driverRef: "d9", limit: 10 })).toEqual(
+        [],
+      );
       expect(await store.getReport(a.id)).toMatchObject({
         photoType: "image/jpeg",
         photoBase64: photo,

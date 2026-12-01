@@ -6,6 +6,8 @@ import { formatMinorAmount } from "@/lib/locations/pricing";
 import type { SessionRow } from "../../sessions/rows";
 import { SESSION_STATE } from "../../sessions/session-admin";
 import { sessionSearchTerm } from "@/lib/sessions/statuses";
+import { commandSummary } from "../../payments/command-outcome";
+import { CATEGORY_TEXT } from "../../problems/problem-admin";
 import { driverAccountAction } from "../../tokens/actions";
 import { DriverTokens } from "../../tokens/token-admin";
 import { useAdmin } from "../../ui/admin-context";
@@ -17,8 +19,13 @@ import {
   type DriverPageState,
   type DriverRow,
   type PaymentLine,
+  type ProblemLine,
 } from "../actions";
 import { AccountState, AppToken, lastSignIn, problemCount } from "../facts";
+
+/** The Problems page, filtered to this driver. */
+const problemsHref = (driverRef: string) =>
+  `/admin/problems?${new URLSearchParams({ driver: driverRef })}`;
 
 export function AccountFacts({
   d,
@@ -59,7 +66,7 @@ export function AccountFacts({
       <dd>
         {problemCount(d.openProblems, capped)}{" "}
         {d.openProblems > 0 && (
-          <Link href="/admin/problems">See reported problems</Link>
+          <Link href={problemsHref(d.id)}>See reported problems</Link>
         )}
       </dd>
     </dl>
@@ -100,7 +107,7 @@ function Account({
             <p>
               {problemCount(state.openProblems!, state.problemsCapped)} open
               problem report(s).{" "}
-              <Link href="/admin/problems">See reported problems</Link>
+              <Link href={problemsHref(driverRef)}>See reported problems</Link>
             </p>
           )}
         </>
@@ -246,6 +253,7 @@ export function RecentPayments({
                 <th scope="col" className="num">
                   Captured
                 </th>
+                <th scope="col">Charge command</th>
                 <th scope="col">State</th>
               </tr>
             </thead>
@@ -272,6 +280,16 @@ export function RecentPayments({
                   <td className="c-big num">
                     {formatMinorAmount(p.capturedAmount, p.currency)}
                   </td>
+                  <td className="c-kv" data-l="Charge command">
+                    {p.command ? (
+                      <>
+                        {p.command.status}
+                        <span className="sub">{commandSummary(p.command)}</span>
+                      </>
+                    ) : (
+                      <span className="muted">not found</span>
+                    )}
+                  </td>
                   <td className="c-state">
                     {p.review && !p.reviewedAt ? (
                       <State kind="todo">Needs review</State>
@@ -291,6 +309,62 @@ export function RecentPayments({
         >
           All payments of this driver
         </Link>
+      </p>
+    </section>
+  );
+}
+
+export function RecentProblems({
+  driverRef,
+  problems,
+}: {
+  driverRef: string;
+  problems: ProblemLine[];
+}) {
+  const id = useId();
+  return (
+    <section className="stack" aria-labelledby={`${id}-h`}>
+      <h2 id={`${id}-h`}>Problems</h2>
+      {problems.length === 0 ? (
+        <p className="muted">This driver has reported no problems.</p>
+      ) : (
+        <div className="card tablecard">
+          <table className="data">
+            <caption className="sr">
+              Problems reported by this driver, newest first
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col">What</th>
+                <th scope="col">Reported</th>
+                <th scope="col">State</th>
+              </tr>
+            </thead>
+            <tbody>
+              {problems.map((p) => (
+                <tr key={p.id}>
+                  <th scope="row" className="c-main">
+                    {CATEGORY_TEXT[p.category]}
+                    <span className="sub">{p.message}</span>
+                  </th>
+                  <td className="c-kv" data-l="Reported">
+                    {utc(p.createdAt)}
+                  </td>
+                  <td className="c-state">
+                    {p.status === "open" ? (
+                      <State kind="todo">Open</State>
+                    ) : (
+                      <State kind="done">Resolved</State>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <p>
+        <Link href={problemsHref(driverRef)}>All problems of this driver</Link>
       </p>
     </section>
   );
@@ -328,6 +402,10 @@ function Loaded({ driverRef }: { driverRef: string }) {
           <RecentPayments
             driverRef={driverRef}
             payments={state.payments ?? []}
+          />
+          <RecentProblems
+            driverRef={driverRef}
+            problems={state.problems ?? []}
           />
         </>
       )}

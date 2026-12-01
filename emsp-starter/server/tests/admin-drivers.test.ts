@@ -17,6 +17,7 @@ import {
   AccountFacts,
   DriverPage,
   RecentPayments,
+  RecentProblems,
   RecentSessions,
 } from "@/app/admin/drivers/[id]/driver-page";
 import Page from "@/app/admin/drivers/[id]/page";
@@ -24,6 +25,9 @@ import { driverHref, referenceFromPath } from "@/app/admin/drivers/reference";
 import { driverPaymentsAction } from "@/app/admin/payments/actions";
 import { PaymentAdmin } from "@/app/admin/payments/payment-admin";
 import PaymentsPage from "@/app/admin/payments/page";
+import ProblemsPage from "@/app/admin/problems/page";
+import { ProblemAdmin } from "@/app/admin/problems/problem-admin";
+import { listProblemsAction } from "@/app/admin/problems/actions";
 import SessionsPage from "@/app/admin/sessions/page";
 import { Sessions } from "@/app/admin/sessions/session-admin";
 import { driverAccountAction } from "@/app/admin/tokens/actions";
@@ -449,6 +453,7 @@ describe("a driver's page", () => {
     expect(r.sessions![0].ref).toContain(`${ANA}-11`);
     expect(r.payments).toHaveLength(10);
     expect(r.payments![0]).toEqual({
+      command: null,
       id: expect.any(String),
       status: "pending",
       currency: "EUR",
@@ -460,6 +465,55 @@ describe("a driver's page", () => {
       createdAt: "2026-10-01T00:11:00.000Z",
     });
     expect(JSON.stringify(r)).not.toMatch(/pm_|cus_|pi_/);
+  });
+
+  it("lists this driver's reports only, newest first, at most 10, without photos", async () => {
+    for (let i = 0; i < 12; i++)
+      await driverApp.addReport(
+        {
+          driverRef: ANA,
+          locationId: "loc",
+          evseUid: null,
+          category: "damaged",
+          message: `Ana ${i}`,
+          photoType: "image/jpeg",
+          photoBase64: "AA==",
+        },
+        new Date(Date.UTC(2026, 9, 1, 0, i)).toISOString(),
+      );
+    await report(id(2));
+    const r = await open(ANA);
+    expect(r.problems).toHaveLength(10);
+    expect(r.problems![0]).toEqual({
+      id: expect.any(String),
+      createdAt: "2026-10-01T00:11:00.000Z",
+      status: "open",
+      category: "damaged",
+      message: "Ana 11",
+    });
+    expect((await open(id(2))).problems).toHaveLength(1);
+    expect((await open(BARE.replaceAll(" ", "-"))).problems).toEqual([]);
+    expect(JSON.stringify(r)).not.toContain("AA==");
+  });
+
+  it("lists a driver's reports on Problems, by the exact reference", async () => {
+    await report(ANA);
+    await report(id(2));
+    const form = (v: Record<string, string>) => {
+      const f = new FormData();
+      for (const [k, x] of Object.entries(v)) f.set(k, x);
+      return f;
+    };
+    const mine = await listProblemsAction(
+      {},
+      form({ status: "all", driver: ANA }),
+    );
+    expect(mine.reports!.map((x) => x.driverRef)).toEqual([ANA]);
+    const all = await listProblemsAction({}, form({ status: "all" }));
+    expect(all.reports).toHaveLength(2);
+    expect(
+      (await listProblemsAction({}, form({ status: "all", driver: "a b" }))).ok,
+    ).toBe(false);
   });
 
   it("opens for a bare reference with no account yet", async () => {
@@ -611,6 +665,7 @@ describe("pages and links", () => {
             review: null,
             reviewedAt: null,
             createdAt: "2026-10-01T00:00:00Z",
+            command: null,
           },
         ],
       }),
@@ -618,6 +673,53 @@ describe("pages and links", () => {
     expect(p).toContain(`href="/admin/payments?find=${id(7)}"`);
     expect(p).toContain('href="/admin/payments?driver=a%26b"');
     expect(p).toContain("12.34");
+  });
+
+  it("links a driver's problems to Problems, filtered", () => {
+    const empty = render(
+      ana,
+      createElement(RecentProblems, { driverRef: "a&b", problems: [] }),
+    );
+    expect(empty).toContain("This driver has reported no problems.");
+    expect(empty).toContain('href="/admin/problems?driver=a%26b"');
+    const html = render(
+      ana,
+      createElement(RecentProblems, {
+        driverRef: ANA,
+        problems: [
+          {
+            id: id(9),
+            createdAt: "2026-10-01T00:00:00Z",
+            status: "open",
+            category: "damaged",
+            message: "Cable cut",
+          },
+        ],
+      }),
+    );
+    expect(html).toContain("Damaged");
+    expect(html).toContain("Cable cut");
+    expect(html).toContain(`href="/admin/problems?driver=${ANA}"`);
+  });
+
+  it("fills in Problems from its address, and ignores a malformed one", async () => {
+    const filled = await ProblemsPage({
+      searchParams: Promise.resolve({ driver: ANA }),
+    });
+    expect(JSON.stringify(filled)).toContain(`"driverRef":"${ANA}"`);
+    const html = render(
+      ana,
+      createElement(ProblemAdmin, { demo: false, driverRef: ANA }),
+    );
+    expect(html).toContain("Show all drivers");
+    expect(html).toContain(`href="/admin/drivers/${ANA}"`);
+    const none = await ProblemsPage({
+      searchParams: Promise.resolve({ driver: ["a", "b"] }),
+    });
+    expect(JSON.stringify(none)).toContain('"driverRef":""');
+    expect(
+      render(ana, createElement(ProblemAdmin, { demo: false })),
+    ).not.toContain("Show all drivers");
   });
 
   it("says who sees an email on the driver's facts", () => {

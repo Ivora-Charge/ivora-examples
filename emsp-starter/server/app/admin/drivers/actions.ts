@@ -7,7 +7,10 @@ import {
   type DriverCounts,
   type DriverCursor,
 } from "@/lib/accounts/store";
+import { commandOutcome, type CommandOutcome } from "@/lib/commands/outcome";
+import { commandStore } from "@/lib/commands/registry";
 import { driverAppStore } from "@/lib/driver-app/registry";
+import type { ProblemReport } from "@/lib/driver-app/store";
 import { peerStore } from "@/lib/ocpi/registry";
 import { paymentStore } from "@/lib/payments/registry";
 import type { Payment } from "@/lib/payments/store";
@@ -61,7 +64,19 @@ export type PaymentLine = Pick<
   | "review"
   | "reviewedAt"
   | "createdAt"
->;
+> & {
+  /** The charge's command outcome; null when the command cannot be found. */
+  command: CommandOutcome | null;
+};
+
+/** A problem report on a driver's page: what and when, not the photo. */
+export type ProblemLine = {
+  id: string;
+  createdAt: string;
+  status: "open" | "resolved";
+  category: ProblemReport["category"];
+  message: string;
+};
 
 export type DriverPageState = {
   ok?: boolean;
@@ -75,6 +90,8 @@ export type DriverPageState = {
   payments?: PaymentLine[];
   openProblems?: number;
   problemsCapped?: boolean;
+  /** This driver's reports, newest first, at most RECENT. */
+  problems?: ProblemLine[];
 };
 
 /** Accounts per page of the list. */
@@ -222,7 +239,11 @@ export async function listDriversAction(
   );
 }
 
-const paymentLine = (p: Payment): PaymentLine => ({
+const paymentLine = (
+  p: Payment,
+  command: CommandOutcome | null,
+): PaymentLine => ({
+  command,
   id: p.id,
   status: p.status,
   currency: p.currency,
@@ -253,13 +274,15 @@ export async function driverPageAction(
           message:
             "A driver reference is up to 64 printable characters without spaces.",
         };
-      const [page, problems, sessions, labels, payments] = await Promise.all([
-        accountStore().listDrivers({ reference: ref, limit: 1 }),
-        openProblems(),
-        sessionStore().listSessions({ driverRef: ref, limit: RECENT }),
-        peerLabels(),
-        paymentStore().listByDriver(ref, RECENT),
-      ]);
+      const [page, problems, sessions, labels, payments, reports] =
+        await Promise.all([
+          accountStore().listDrivers({ reference: ref, limit: 1 }),
+          openProblems(),
+          sessionStore().listSessions({ driverRef: ref, limit: RECENT }),
+          peerLabels(),
+          paymentStore().listByDriver(ref, RECENT),
+          driverAppStore().listReports({ driverRef: ref, limit: RECENT }),
+        ]);
       const [held] = page.drivers;
       return {
         ok: true,
@@ -270,7 +293,25 @@ export async function driverPageAction(
         openProblems: problems.byDriver.get(ref) ?? 0,
         ...(problems.capped && { problemsCapped: true }),
         sessions: sessions.map((s) => sessionRow(s, labels)),
-        payments: payments.map(paymentLine),
+        payments: await Promise.all(
+          payments.map(async (p) => {
+            // A failed read shows "not found" rather than failing the whole page.
+            const c = await commandStore()
+              .get(p.commandId)
+              .catch(() => null);
+            return paymentLine(
+              p,
+              c ? commandOutcome(c, labels.get(c.peerId) ?? c.peerId) : null,
+            );
+          }),
+        ),
+        problems: reports.map((r) => ({
+          id: r.id,
+          createdAt: r.createdAt,
+          status: r.status,
+          category: r.category,
+          message: r.message,
+        })),
       };
     },
     {

@@ -1,5 +1,6 @@
 import { formatMinorAmount } from "@/lib/locations/pricing";
 import { utc } from "../ui/kit";
+import { CommandFacts } from "./command-outcome";
 import type { PaymentSummary } from "./actions";
 
 export const REVIEW_TEXT: Record<string, string> = {
@@ -67,6 +68,12 @@ export function PaymentFacts({ p }: { p: PaymentSummary }) {
             </div>
           ))}
       </dl>
+      {p.command && (
+        <>
+          <h4>Charge command</h4>
+          <CommandFacts c={p.command} />
+        </>
+      )}
       {p.refunds?.map((r) => (
         <p key={r.id} className="small muted">
           Refund {formatMinorAmount(r.amount, p.currency)}: {r.status}

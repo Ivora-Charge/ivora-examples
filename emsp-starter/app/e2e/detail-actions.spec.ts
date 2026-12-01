@@ -311,6 +311,35 @@ test.describe("the card on wide screens", () => {
     await expect(page.getByTestId("charge")).toBeFocused();
   });
 
+  test("the card keeps one header element across the pinned and inline layouts", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1024, height: 768 });
+    await open(page, { signedIn: true });
+    await expect(page.getByTestId("detail-footer")).toBeVisible();
+    const name = page.getByTestId("detail-name");
+    await name.evaluate((el) => {
+      (window as unknown as { __header: Element }).__header = el;
+    });
+    const same = () =>
+      name.evaluate(
+        (el) => (window as unknown as { __header: Element }).__header === el,
+      );
+    await page.addStyleTag({
+      content: "html { font-size: 200% !important; }",
+    });
+    await expect(page.getByTestId("detail-footer")).toHaveCount(0);
+    expect(await same()).toBe(true);
+    await page.addStyleTag({
+      content: "html { font-size: 100% !important; }",
+    });
+    await expect(page.getByTestId("detail-footer")).toBeVisible();
+    expect(await same()).toBe(true);
+    // Pinned, the header stays in view while the details scroll.
+    await scrollDetails(page, "end");
+    await expect(name).toBeInViewport();
+  });
+
   test("every section of the card is headed one level below its name", async ({
     page,
   }) => {
