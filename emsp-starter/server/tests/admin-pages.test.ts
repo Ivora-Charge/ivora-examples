@@ -1314,7 +1314,12 @@ describe("setup: nothing for a visitor who is not signed in", () => {
         webhook: { lastSigned: null, lastRefused: { at: ago(300_000) } },
       }),
     );
-    expect(refused).toContain("the signature does not match");
+    expect(refused).toContain(
+      "A request signed for Stripe was refused at 2026-11-24 11:55 UTC",
+    );
+    expect(refused).toContain(
+      "Check that STRIPE_WEBHOOK_SECRET matches this endpoint&#x27;s signing secret in Stripe.",
+    );
     expect(refused).toContain("5 minutes ago (2026-11-24 11:55 UTC)");
     const daily = view(
       healthy({

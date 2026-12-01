@@ -246,12 +246,13 @@ export async function stripeWebhookRoute(request: Request): Promise<Response> {
   const payload = await request.text();
   if (payload.length > WEBHOOK_MAX_BYTES)
     return Response.json({ error: "Too large" }, { status: 413, headers });
-  if (
-    !verifySignature(payload, request.headers.get("stripe-signature"), secret)
-  ) {
-    // For the Setup page: when a request was last refused (thinned, time only),
-    // written after this answer has gone.
-    noteLater(WEBHOOK_REFUSED);
+  const signature = request.headers.get("stripe-signature");
+  if (!verifySignature(payload, signature, secret)) {
+    // For the Setup page: when a request signed for Stripe was last refused
+    // (thinned, time only), written after this answer has gone. A request with no
+    // Stripe-Signature header at all is not a delivery attempt from Stripe: anyone
+    // can send one, so it is answered the same and not recorded.
+    if (signature?.trim()) noteLater(WEBHOOK_REFUSED);
     return Response.json(
       { error: "Invalid signature" },
       { status: 400, headers },
