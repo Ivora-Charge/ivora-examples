@@ -93,7 +93,8 @@ charge.dispute.created
 refund.created
 refund.updated
 refund.failed
-setup_intent.succeeded`;
+setup_intent.succeeded
+checkout.session.completed`;
 
 function StopItem({
   n,

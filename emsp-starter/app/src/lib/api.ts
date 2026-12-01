@@ -2,6 +2,8 @@ import sample from "../demo/locations.json";
 import { config, isOfflineDemo } from "./config";
 import type {
   Card,
+  CardCheckout,
+  CardCheckoutResult,
   CardSetup,
   Charge,
   CommandView,
@@ -249,6 +251,36 @@ export async function setupCard(
   return request<CardSetup>("/api/v1/cards/setup", {
     method: "POST",
     body: input,
+    token,
+  });
+}
+
+/**
+ * Opens a card step on Stripe's hosted page (the web build): Stripe sends the driver
+ * back to `returnTo`, a path of this app, with `card=added&checkout=<ID>` or
+ * `card=cancelled`. The offline demo opens none.
+ */
+export async function startCardCheckout(
+  token: string,
+  input: { requestId: string; returnTo: string },
+): Promise<CardCheckout> {
+  if (isOfflineDemo()) return { mode: "demo", url: null };
+  return request<CardCheckout>("/api/v1/cards/checkout", {
+    method: "POST",
+    body: input,
+    token,
+  });
+}
+
+/** Back from Stripe's page: asks the server what came of it. */
+export async function confirmCardCheckout(
+  token: string,
+  checkoutId: string,
+): Promise<CardCheckoutResult> {
+  if (isOfflineDemo()) throw new ApiError("not_found", "No such card step.");
+  return request<CardCheckoutResult>("/api/v1/cards/checkout/confirm", {
+    method: "POST",
+    body: { checkoutId },
     token,
   });
 }

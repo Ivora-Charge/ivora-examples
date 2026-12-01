@@ -1,6 +1,6 @@
 /**
  * Just enough of Stripe's REST API, in process, for the payment tests: customers,
- * saved cards, SetupIntents and ephemeral keys, manual-capture PaymentIntents (hold,
+ * saved cards, SetupIntents and ephemeral keys, Checkout Sessions in setup mode, manual-capture PaymentIntents (hold,
  * capture, cancel, incremental authorization) and refunds. Mount it on the in-process
  * network as `api.stripe.com`: the server's own Stripe client talks to it over HTTP,
  * through `outboundFetch`, so nothing leaves the process.
@@ -49,6 +49,8 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
     cards: new Map<string, { customer: string | null; behaviour: string }>(),
     intents: new Map<string, Intent>(),
     refunds: new Map<string, Json>(),
+    /** Checkout Sessions (setup mode), with their SetupIntent once completed. */
+    checkouts: new Map<string, Json & { setup_intent: Json | string | null }>(),
     idempotency: new Map<
       string,
       { fingerprint: string; status: number; body: Json }
@@ -150,6 +152,59 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
           status: "requires_payment_method",
           payment_method: null,
         },
+      };
+    }
+    if (method === "POST" && path === "/v1/checkout/sessions") {
+      if (p.get("mode") !== "setup")
+        return error(400, "invalid_request_error", "parameter_invalid");
+      const customer = p.get("customer");
+      if (!customer || !state.customers.has(customer))
+        return error(400, "invalid_request_error", "resource_missing");
+      const cid = `cs_test_${(++seq).toString(36)}${"x".repeat(8)}`;
+      const sid = id("seti");
+      const meta = (prefix: string) => {
+        const out: Record<string, string> = {};
+        for (const [k, v] of p) {
+          const m = new RegExp(`^${prefix}\\[(.+)\\]$`).exec(k);
+          if (m) out[m[1]] = v;
+        }
+        return out;
+      };
+      const session = {
+        id: cid,
+        object: "checkout.session",
+        mode: "setup",
+        status: "open",
+        url: `https://checkout.stripe.com/c/pay/${cid}`,
+        customer,
+        success_url: p.get("success_url"),
+        cancel_url: p.get("cancel_url"),
+        metadata: meta("metadata"),
+        setup_intent: {
+          id: sid,
+          object: "setup_intent",
+          client_secret: `${sid}_secret_mock`,
+          customer,
+          status: "requires_payment_method",
+          payment_method: null,
+          metadata: meta("setup_intent_data\\[metadata\\]"),
+        },
+      };
+      state.checkouts.set(cid, session);
+      return { status: 200, body: { ...session, setup_intent: sid } };
+    }
+    if (
+      method === "GET" &&
+      (m = /^\/v1\/checkout\/sessions\/([^/]+)$/.exec(path))
+    ) {
+      const session = state.checkouts.get(m[1]);
+      if (!session)
+        return error(404, "invalid_request_error", "resource_missing");
+      const expanded = p.getAll("expand[0]").includes("setup_intent");
+      const si = session.setup_intent as Json;
+      return {
+        status: 200,
+        body: { ...session, setup_intent: expanded ? si : si.id },
       };
     }
     if (method === "POST" && path === "/v1/ephemeral_keys") {
@@ -393,6 +448,26 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
       const pmId = pm ?? `pm_card_${behaviour}${seq++}`;
       state.cards.set(pmId, { customer, behaviour });
       return pmId;
+    },
+    /**
+     * The driver finishes Stripe's page: a card is saved on the session's Customer and
+     * its SetupIntent succeeds (`attach: false`: the card is not on the Customer).
+     */
+    completeCheckout(checkoutId: string, { attach = true } = {}) {
+      const session = state.checkouts.get(checkoutId)!;
+      const si = session.setup_intent as Json;
+      const pmId = `pm_card_visa${seq++}`;
+      state.cards.set(pmId, {
+        customer: attach ? (session.customer as string) : null,
+        behaviour: "visa",
+      });
+      Object.assign(si, { status: "succeeded", payment_method: pmId });
+      session.status = "complete";
+      return { paymentMethod: pmId, setupIntent: si };
+    },
+    /** The page's time ran out. */
+    expireCheckout(checkoutId: string) {
+      state.checkouts.get(checkoutId)!.status = "expired";
     },
     /** The card network drops a hold, as after 7 days. */
     expire(paymentIntentId: string) {
