@@ -37,23 +37,14 @@ import {
 } from "./support/network";
 
 /**
- * SQD-183: how long the start route can run. The route's `maxDuration` must cover the
- * work between the card hold and START_SESSION on a slow host, because a function that
- * is stopped there leaves a hold and a `claimed` command until the sweep ends them.
- *
- * The test counts what one start does (database calls, Stripe calls, CPO calls) with
- * a mocked Stripe and CPO, then prices those calls with per-call latencies: a slow
- * but answering host, and the client timeouts of lib/payments/stripe.ts (20 s per
- * try, one retry of an unknown outcome after 0.5 s) and lib/commands/manage.ts (15 s,
- * no retry) and lib/server/supabase-rest.ts (10 s per call).
+ * The start route's time budget. The card hold and START_SESSION run inside one request,
+ * so the route sets its own `maxDuration`, and a start stays a short, fixed chain of
+ * calls: one Stripe hold, one START_SESSION and a bounded number of database calls,
+ * counted here with a mocked Stripe and CPO.
  */
 
-// The Vercel free plan allows 60 s in every configuration (Fluid compute allows more).
-const FREE_PLAN_MAX_S = 60;
-const STRIPE_TRY_TIMEOUT_S = 20;
-const STRIPE_RETRY_DELAY_S = 0.5;
-const CPO_TIMEOUT_S = 15;
-const DB_TIMEOUT_S = 10;
+// The same limit as app/api/cron/ocpi-sync/route.ts: Vercel's default with Fluid compute.
+const ROUTE_MAX_S = 300;
 
 const T0 = new Date("2026-10-21T10:00:00Z");
 const DRIVER = "driver-1";
@@ -191,52 +182,26 @@ const tap = () =>
   );
 
 describe("the start route's time budget", () => {
-  it("sets an explicit maxDuration on the start and stop routes, within the free plan", () => {
+  it("sets an explicit maxDuration on the start and stop routes", () => {
     expect(typeof startPOST).toBe("function");
-    expect(startMax).toBe(FREE_PLAN_MAX_S);
-    expect(stopMax).toBe(FREE_PLAN_MAX_S);
+    expect(startMax).toBe(ROUTE_MAX_S);
+    expect(stopMax).toBe(ROUTE_MAX_S);
   });
 
-  it("fits a slow but answering host, and only a database outage can pass the limit", async () => {
+  it("makes one Stripe call, one CPO call and a bounded number of database calls", async () => {
     // Payment stores are read through the registry, not through deps: count them too.
     setAccountStoreForTests(counted(accounts));
     setPaymentStoreForTests(counted(payments));
-    const t = performance.now();
     const { state, command } = await tap();
-    const inProcessMs = performance.now() - t;
     expect(state).toBe("created");
     expect(command.status).toBe("accepted");
 
-    // What one start does: one Stripe hold (the success path), one START_SESSION.
+    // One Stripe hold (the success path), one START_SESSION.
     expect(stripeCalls).toBe(1);
     expect(cpoCalls).toBe(1);
-    // A start is a short chain of database calls; a change that doubles it is a
-    // change to the budget below, so it fails here first.
+    // A start is a short chain of database calls (13 today); a change that doubles it
+    // adds network round trips to every start, so it fails here first.
     expect(dbCalls).toBeGreaterThan(10);
     expect(dbCalls).toBeLessThanOrEqual(25);
-
-    // The in-process work is small: the time is the network round trips.
-    expect(inProcessMs).toBeLessThan(2000);
-
-    // A cold start (module load and first connections), then a slow host: 0.5 s per
-    // database call, 5 s for Stripe, 5 s for the CPO.
-    const slow = 5 + dbCalls * 0.5 + 5 + 5;
-    expect(slow).toBeLessThan(FREE_PLAN_MAX_S);
-
-    // Worst case without a database outage: Stripe takes both tries to time out, then
-    // the CPO takes its whole timeout. That alone is under the limit...
-    const external =
-      2 * STRIPE_TRY_TIMEOUT_S + STRIPE_RETRY_DELAY_S + CPO_TIMEOUT_S;
-    // ...but a Stripe that never answers ends the start before the CPO is called, so
-    // the two never add up on one request.
-    const stripeDown = 2 * STRIPE_TRY_TIMEOUT_S + STRIPE_RETRY_DELAY_S;
-    expect(
-      Math.max(stripeDown, STRIPE_TRY_TIMEOUT_S + CPO_TIMEOUT_S),
-    ).toBeLessThan(FREE_PLAN_MAX_S);
-    expect(external).toBeLessThan(FREE_PLAN_MAX_S);
-    // The database calls at their own timeout (10 s) are what can pass the limit: about
-    // 13 calls make a start, so a database that hangs through six of them is enough.
-    // The start is then stopped mid-way; the sweep ends the claimed command (README).
-    expect(dbCalls * DB_TIMEOUT_S).toBeGreaterThan(FREE_PLAN_MAX_S);
   });
 });

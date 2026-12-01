@@ -5,11 +5,10 @@ import { stopRoute } from "@/lib/payments/routes";
 // Driver data: read at request time, never cached.
 export const dynamic = "force-dynamic";
 
-// The card hold and the START_SESSION request (and, for a stop, the STOP_SESSION request)
-// run inside this request. Stopped between them, a start leaves a hold and a claimed
-// command until the sweep ends them. 60 s is the most the free plan allows when Fluid
-// compute is off; raise it in vercel.json "functions" or here (README: Deploy).
-export const maxDuration = 60;
+// The STOP_SESSION request runs inside this request and waits for the CPO's answer.
+// 300 s matches the start and cron routes and Vercel's default with Fluid compute;
+// this export sets the limit for this route.
+export const maxDuration = 300;
 
 // Commands tell the driver when they fail; demo mode plays the mock CPO's side.
 installDriverAppListeners();
