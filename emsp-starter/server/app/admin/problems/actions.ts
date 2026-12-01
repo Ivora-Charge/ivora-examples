@@ -7,6 +7,7 @@ import { parseLocationAppId } from "@/lib/locations/search";
 import { peerStore } from "@/lib/ocpi/registry";
 import { asAdmin as gate, field } from "@/lib/server/admin-action";
 import { logText } from "@/lib/server/log-error";
+import { isDriverReference } from "../drivers/reference";
 
 /** A problem report as the admin web shows it. */
 export type ProblemRow = {
@@ -61,7 +62,7 @@ async function row(r: ProblemReport): Promise<ProblemRow> {
   };
 }
 
-/** Problems drivers reported from the app, newest first. */
+/** Problems drivers reported from the app, newest first; one driver's with `driver`. */
 export async function listProblemsAction(
   _prev: ProblemsState,
   form: FormData,
@@ -72,8 +73,12 @@ export async function listProblemsAction(
       const status = field(form, "status") || "open";
       if (!["open", "resolved", "all"].includes(status))
         return { ok: false, message: "Unknown status." };
+      const driver = field(form, "driver").trim() || undefined;
+      if (driver !== undefined && !isDriverReference(driver))
+        return { ok: false, message: "Unknown driver reference." };
       const reports = await driverAppStore().listReports({
         status: status === "all" ? undefined : (status as "open" | "resolved"),
+        driverRef: driver,
         limit: LIST_LIMIT,
       });
       return {

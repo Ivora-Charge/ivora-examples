@@ -449,6 +449,7 @@ Tests: `tests/setup-status.test.ts` (the read, the checks, the records with each
 - **Search.** An email search matches any part of the address, in any letter case; `%` and `_` mean themselves, and a term with a space, `*` or quotes is refused. It scans the table. A reference matches exactly: an account ID is a lower-case UUID, and any other reference has no account.
 - **Paging** is by cursor (when the account was made, then its ID), so a driver who joins meanwhile never repeats or hides a row. The counts are `HEAD` requests with `Prefer: count=exact`.
 - **Open problems** are counted from the newest 1,000 open reports; when there are as many, the counts show as `n+`.
+- **A driver's problems.** A driver's page lists their newest 10 reports (what, when, open or resolved; no photo) and links to `/admin/problems?driver={reference}`, the Problems page filtered to that driver by the exact reference. The filter is `driverRef` on the reports store (memory and Supabase `driver_ref`); a malformed `driver` in the address is ignored.
 - There is no CSV export of drivers, and no export or deletion of a driver's data yet.
 
 ### Lists and failures: what the admin pages keep

@@ -8,6 +8,7 @@ import {
   type DriverCursor,
 } from "@/lib/accounts/store";
 import { driverAppStore } from "@/lib/driver-app/registry";
+import type { ProblemReport } from "@/lib/driver-app/store";
 import { peerStore } from "@/lib/ocpi/registry";
 import { paymentStore } from "@/lib/payments/registry";
 import type { Payment } from "@/lib/payments/store";
@@ -63,6 +64,15 @@ export type PaymentLine = Pick<
   | "createdAt"
 >;
 
+/** A problem report on a driver's page: what and when, not the photo. */
+export type ProblemLine = {
+  id: string;
+  createdAt: string;
+  status: "open" | "resolved";
+  category: ProblemReport["category"];
+  message: string;
+};
+
 export type DriverPageState = {
   ok?: boolean;
   message?: string;
@@ -75,6 +85,8 @@ export type DriverPageState = {
   payments?: PaymentLine[];
   openProblems?: number;
   problemsCapped?: boolean;
+  /** This driver's reports, newest first, at most RECENT. */
+  problems?: ProblemLine[];
 };
 
 /** Accounts per page of the list. */
@@ -253,13 +265,15 @@ export async function driverPageAction(
           message:
             "A driver reference is up to 64 printable characters without spaces.",
         };
-      const [page, problems, sessions, labels, payments] = await Promise.all([
-        accountStore().listDrivers({ reference: ref, limit: 1 }),
-        openProblems(),
-        sessionStore().listSessions({ driverRef: ref, limit: RECENT }),
-        peerLabels(),
-        paymentStore().listByDriver(ref, RECENT),
-      ]);
+      const [page, problems, sessions, labels, payments, reports] =
+        await Promise.all([
+          accountStore().listDrivers({ reference: ref, limit: 1 }),
+          openProblems(),
+          sessionStore().listSessions({ driverRef: ref, limit: RECENT }),
+          peerLabels(),
+          paymentStore().listByDriver(ref, RECENT),
+          driverAppStore().listReports({ driverRef: ref, limit: RECENT }),
+        ]);
       const [held] = page.drivers;
       return {
         ok: true,
@@ -271,6 +285,13 @@ export async function driverPageAction(
         ...(problems.capped && { problemsCapped: true }),
         sessions: sessions.map((s) => sessionRow(s, labels)),
         payments: payments.map(paymentLine),
+        problems: reports.map((r) => ({
+          id: r.id,
+          createdAt: r.createdAt,
+          status: r.status,
+          category: r.category,
+          message: r.message,
+        })),
       };
     },
     {
