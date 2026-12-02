@@ -85,7 +85,9 @@ export function guestSecretOf(
   const auth = request.headers.get("authorization");
   if (auth !== null) {
     const m = /^Guest ([\x21-\x7e]{1,200})$/.exec(auth);
-    if (!m) return /^Guest\b/.test(auth) ? null : undefined;
+    // "Guest" and a space (or nothing): a guest secret, so a bad one counts as wrong.
+    // Any other scheme, "Guest-Link" too, is not a guest secret at all.
+    if (!m) return /^Guest( |$)/.test(auth) ? null : undefined;
     return GUEST_SECRET.test(m[1]) ? { secret: m[1], source: "header" } : null;
   }
   const name = guestCookieName();

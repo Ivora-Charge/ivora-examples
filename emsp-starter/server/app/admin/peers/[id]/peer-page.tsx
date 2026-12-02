@@ -22,6 +22,7 @@ import {
 import { ActionForm, ago, ConfirmButton, Gated } from "../../ui/parts";
 import { fields, oneAtATime, useList, useRun } from "../../ui/use-action";
 import {
+  guestTokenAction,
   hubPartyAction,
   listPeersAction,
   managePeerAction,
@@ -136,6 +137,88 @@ export function PushMode({ peer, send }: { peer: PeerSummary; send: Send }) {
           <option value="per_party">One push per trusted party</option>
         </select>
       </div>
+      <PushPendingNote state={answer} />
+    </section>
+  );
+}
+
+/**
+ * How a guest charge's one-time token reaches this peer (Amendment 1a, section 4): pushed
+ * before the start or not, and its type. Saved together, against the revision this page
+ * read; a change applies to later guest charges only.
+ */
+export function GuestTokenSettings({
+  peer,
+  send,
+}: {
+  peer: PeerSummary;
+  send: Send;
+}) {
+  const id = useId();
+  const [push, setPush] = useState(peer.guestToken.push);
+  const [type, setType] = useState(peer.guestToken.type);
+  const [answer, setAnswer] = useState<ActionState>({});
+  const kind = peer.hub ? "a roaming hub: push" : "a direct CPO: do not push";
+  return (
+    <section className="card stack" aria-labelledby={`${id}-h`}>
+      <h2 className="h3" id={`${id}-h`}>
+        Guest tokens
+      </h2>
+      <p className="small muted">
+        Each guest charge gets a one-time token of its own. These settings apply
+        to guest charges made after you save them.
+      </p>
+      <form
+        className="stack"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setAnswer(
+            await send(guestTokenAction, {
+              peerId: peer.id,
+              rev: String(peer.rev),
+              push,
+              type,
+            }),
+          );
+        }}
+      >
+        <div className="field">
+          <label htmlFor={`${id}-push`}>Push guest tokens before start</label>
+          <select
+            id={`${id}-push`}
+            value={push}
+            onChange={(e) =>
+              setPush(e.target.value as PeerSummary["guestToken"]["push"])
+            }
+          >
+            <option value="follow">Follow the kind of peer ({kind})</option>
+            <option value="push">Always push</option>
+            <option value="no_push">Never push</option>
+          </select>
+          <p className="small muted">
+            The peer receives each guest&apos;s one-time token before the charge
+            starts.
+          </p>
+        </div>
+        <div className="field">
+          <label htmlFor={`${id}-type`}>Guest token type</label>
+          <select
+            id={`${id}-type`}
+            value={type}
+            onChange={(e) =>
+              setType(e.target.value as PeerSummary["guestToken"]["type"])
+            }
+          >
+            <option value="AD_HOC_USER">AD_HOC_USER</option>
+            <option value="APP_USER">APP_USER (if the peer refuses the first)</option>
+          </select>
+        </div>
+        <div>
+          <button className="btn ghost sm" type="submit">
+            Save guest token settings
+          </button>
+        </div>
+      </form>
       <PushPendingNote state={answer} />
     </section>
   );
@@ -672,6 +755,9 @@ function PeerBody({
               <p>{peer.parties.join(", ") || "None declared."}</p>
             </section>
           )
+        )}
+        {!peer.demo && registered && (
+          <GuestTokenSettings key={peer.rev} peer={peer} send={send} />
         )}
         {!peer.demo && <LiveData peer={peer} />}
       </div>

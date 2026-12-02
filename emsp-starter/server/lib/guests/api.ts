@@ -93,8 +93,12 @@ export function guestJson(
   });
 }
 
-/** The answer to a CORS preflight of a guest endpoint. */
+/**
+ * The answer to a CORS preflight of a guest endpoint: 404, like the route itself, while
+ * guest charging is off.
+ */
 export function guestPreflight(request: Request, methods: string) {
+  if (!guestRoutesOn()) return notFound(request);
   return new Response(null, {
     status: 204,
     headers: {

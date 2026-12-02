@@ -12,7 +12,8 @@ import { CommandError, startSession } from "@/lib/commands/manage";
 import { setCommandStoreForTests } from "@/lib/commands/registry";
 import { MemoryCommandStore, type Command } from "@/lib/commands/store";
 import { MemoryDriverAppStore } from "@/lib/driver-app/store";
-import { resetGuestLimitsForTests } from "@/lib/guests/api";
+import { guestPreflight, resetGuestLimitsForTests } from "@/lib/guests/api";
+import { publicStatus } from "@/lib/server/status";
 import { START_WINDOW_MS } from "@/lib/guests/authorize";
 import {
   LINK_TOKEN,
@@ -42,11 +43,14 @@ import {
 import { guestChargingOn, saveGuestSettings } from "@/lib/guests/settings";
 import { MemoryGuestStore } from "@/lib/guests/store";
 import {
+  createGuestCharge,
   endGuestToken,
+  guestPushTargets,
   guestTokenPlan,
-  issueGuestToken,
   pushGuestTokenBeforeStart,
 } from "@/lib/guests/token";
+import { guestAuthorization } from "@/lib/guests/authorize";
+import { saveGuestTokenSettings } from "@/lib/guests/peer-settings";
 import { createMockCpo, type MockCpo } from "@/lib/mock-cpo";
 import { connectToCpo } from "@/lib/ocpi/handshake";
 import { setPeerStoreForTests } from "@/lib/ocpi/registry";
@@ -62,11 +66,12 @@ import { driverStanding } from "@/lib/tokens/authorize";
 import {
   blockToken,
   createAppToken,
+  expireTokens,
   setWhitelist,
   TokenError,
   unblockToken,
 } from "@/lib/tokens/manage";
-import { pushToken } from "@/lib/tokens/push";
+import { pushToken, retryPendingPushes } from "@/lib/tokens/push";
 import { setTokenStoreForTests } from "@/lib/tokens/registry";
 import { MemoryTokenStore } from "@/lib/tokens/store";
 import {
@@ -104,6 +109,14 @@ beforeEach(() => {
   guests = new MemoryGuestStore();
   commands = new MemoryCommandStore();
   payments = new MemoryPaymentStore();
+  // The database trigger's guest rule: a guest token is owed to its charge's start's
+  // peer once the push before the start began.
+  tokens.guestPushPeer = (tokenId) => {
+    const c = [...guests.charges.values()].find((x) => x.tokenId === tokenId);
+    return c?.tokenPushAt
+      ? (commands.commands.get(c.commandId)?.peerId ?? null)
+      : null;
+  };
   setPeerStoreForTests(peers);
   setTokenStoreForTests(tokens);
   setGuestStoreForTests(guests);
@@ -166,6 +179,7 @@ async function guestStart(
     sentAgoMs?: number;
     locationId?: string;
     evseUid?: string;
+    party?: { countryCode: string; partyId: string };
   } = {},
 ) {
   const now = new Date();
@@ -175,8 +189,8 @@ async function guestStart(
     driverRef: ref,
     requestId: `req-${crypto.randomUUID()}`,
     peerId: peer.id,
-    toCountryCode: cpo.party.countryCode,
-    toPartyId: cpo.party.partyId,
+    toCountryCode: (o.party ?? cpo.party).countryCode,
+    toPartyId: (o.party ?? cpo.party).partyId,
     locationId: o.locationId ?? "LOC1",
     evseUid: o.evseUid ?? "LOC1-1",
     connectorId: null,
@@ -184,11 +198,7 @@ async function guestStart(
     authorizationReference: crypto.randomUUID(),
     deadlineAt: new Date(now.getTime() + 600_000).toISOString(),
   });
-  await guests.insertCharge(
-    { commandId: command.id, guestId },
-    now.toISOString(),
-  );
-  const token = await issueGuestToken(
+  const { token } = await createGuestCharge(
     { guestId, commandId: command.id, peer },
     { tokens, guests },
   );
@@ -291,6 +301,12 @@ describe("the guest secret and its cookie", () => {
     expect(guestSecretOf(req({}))).toBeUndefined();
     expect(guestSecretOf(req({ Authorization: "Bearer abc" }))).toBeUndefined();
     expect(guestSecretOf(req({ Authorization: "Guest short" }))).toBeNull();
+    expect(guestSecretOf(req({ Authorization: "Guest" }))).toBeNull();
+    // A charge link's scheme is not a guest secret: never counted as a wrong one.
+    expect(
+      guestSecretOf(req({ Authorization: `Guest-Link ${"a".repeat(43)}` })),
+    ).toBeUndefined();
+    expect(guestSecretOf(req({ Authorization: "GuestX abc" }))).toBeUndefined();
     expect(guestSecretOf(req({ Cookie: "__Secure-emsp_guest=x" }))).toBeNull();
   });
 
@@ -376,29 +392,108 @@ describe("charge links", () => {
   });
 });
 
+/** A roaming hub peer in the store, with a tokens Receiver reached by `transport`. */
+function hubPeer(mode: "hub" | "per_party" = "per_party"): Peer {
+  const id = crypto.randomUUID();
+  const hub: Peer = {
+    id,
+    label: "Sample hub",
+    direction: "outbound",
+    status: "registered",
+    versionsUrl: "https://hub.example.test/ocpi/versions",
+    roles: [
+      {
+        role: "HUB",
+        country_code: "DE",
+        party_id: "HUB",
+        business_details: { name: "Sample hub" },
+      },
+    ],
+    hubParties: [
+      { countryCode: "NL", partyId: "CPA", status: "trusted", source: "admin" },
+      { countryCode: "BE", partyId: "CPB", status: "trusted", source: "admin" },
+    ] as Peer["hubParties"],
+    hubPushMode: mode,
+    pushGen: 0,
+    endpoints: [
+      {
+        identifier: "tokens",
+        role: "RECEIVER",
+        url: "https://hub.example.test/ocpi/2.2.1/tokens",
+      },
+    ],
+    tokenCiphertext: encryptToken("hub-token-value", id),
+    rev: 0,
+    createdAt: NOW.toISOString(),
+    updatedAt: NOW.toISOString(),
+    registeredAt: NOW.toISOString(),
+  } as Peer;
+  peers.peers.set(id, structuredClone(hub));
+  return hub;
+}
+
+/** A transport that records each request and answers as `answer` says. */
+function recorder(answer: () => Response | Promise<Response> = ok) {
+  const sent: {
+    method: string;
+    url: string;
+    to: string;
+    body: Record<string, unknown> | null;
+  }[] = [];
+  const transport = async (url: string, init?: RequestInit) => {
+    const h = new Headers(init?.headers);
+    sent.push({
+      method: init?.method ?? "GET",
+      url,
+      to: `${h.get("OCPI-to-country-code")}-${h.get("OCPI-to-party-id")}`,
+      body: init?.body ? JSON.parse(String(init.body)) : null,
+    });
+    return answer();
+  };
+  return { sent, transport };
+}
+function ok() {
+  return Response.json({ status_code: 1000, timestamp: new Date().toISOString() });
+}
+const CPB = { countryCode: "BE", partyId: "CPB" };
+
 describe("the guest token", () => {
   it("is AD_HOC_USER by default, pushed before the start at a roaming hub only, per-peer choices win", () => {
-    const hub = { roles: [{ role: "HUB" }] } as unknown as Peer;
+    const hub = {
+      roles: [{ role: "HUB" }],
+      hubPushMode: "per_party",
+    } as unknown as Peer;
     const direct = { roles: [{ role: "CPO" }] } as unknown as Peer;
     expect(guestTokenPlan(direct)).toEqual({
       type: "AD_HOC_USER",
       push: false,
+      route: null,
     });
-    expect(guestTokenPlan(hub)).toEqual({ type: "AD_HOC_USER", push: true });
+    expect(guestTokenPlan(hub)).toEqual({
+      type: "AD_HOC_USER",
+      push: true,
+      route: "per_party",
+    });
+    expect(guestTokenPlan({ ...hub, hubPushMode: "hub" })).toEqual({
+      type: "AD_HOC_USER",
+      push: true,
+      route: "hub",
+    });
     expect(
       guestTokenPlan({
         ...hub,
         guestTokenPush: false,
         guestTokenType: "APP_USER",
       }),
-    ).toEqual({ type: "APP_USER", push: false });
+    ).toEqual({ type: "APP_USER", push: false, route: null });
     expect(guestTokenPlan({ ...direct, guestTokenPush: true })).toEqual({
       type: "AD_HOC_USER",
       push: true,
+      route: "direct",
     });
   });
 
-  it("is one random NEVER token per charge, recorded with its type, owed to no peer and listed nowhere", async () => {
+  it("is one random NEVER token per charge, made with it, with the plan fixed on it, owed to no peer and listed nowhere", async () => {
     const peer = await connect();
     const { guest } = await newGuest();
     const { command, token } = await guestStart(peer, guest.id);
@@ -411,17 +506,27 @@ describe("the guest token", () => {
       visualNumber: null,
     });
     expect(token.uid).toMatch(/^[0-9A-F]{32}$/);
+    expect(token.groupId).toBe(token.contractId);
     expect(token.expiresAt).not.toBeNull();
     expect(await guests.getChargeById(command.id)).toMatchObject({
       tokenId: token.id,
       tokenType: "AD_HOC_USER",
+      tokenPushRequired: false,
+      tokenPushRoute: null,
+      tokenPushAt: null,
+      tokenPushedAt: null,
     });
-    // Asked again for the same charge: the same token.
-    const again = await issueGuestToken(
+    // Asked again for the same charge: the same token, and no second one.
+    const again = await createGuestCharge(
       { guestId: guest.id, commandId: command.id, peer },
       { tokens, guests },
     );
-    expect(again.id).toBe(token.id);
+    expect(again.token.id).toBe(token.id);
+    expect(tokens.tokens.size).toBe(1);
+    // A second charge: a new uid, contract ID and group ID.
+    const two = await guestStart(peer, (await newGuest()).guest.id);
+    expect(two.token.uid).not.toBe(token.uid);
+    expect(two.token.contractId).not.toBe(token.contractId);
     // Not owed to the peer, not pushed, not in the Tokens Sender.
     expect(tokens.pushes.size).toBe(0);
     expect(
@@ -433,7 +538,7 @@ describe("the guest token", () => {
     ).toEqual([]);
   });
 
-  it("is APP_USER at a peer that refuses AD_HOC_USER, one per charge", async () => {
+  it("is APP_USER at a peer that refuses AD_HOC_USER: two of them for one guest", async () => {
     const peer = await connect();
     peers.peers.get(peer.id)!.guestTokenType = "APP_USER";
     const p = (await peers.getPeer(peer.id))!;
@@ -451,147 +556,376 @@ describe("the guest token", () => {
     );
   });
 
-  it("is pushed before the start to that one peer only when it needs it, and pushed invalid at the end", async () => {
+  it("uses the push fixed on the charge, not the peer's setting changed since", async () => {
     const peer = await connect();
-    const { guest } = await newGuest();
-    const { command, token } = await guestStart(peer, guest.id);
     const tokenCalls = () =>
       cpo.state.requests.filter((r) => r.path.startsWith("/ocpi/2.2.1/tokens"));
-    // A direct CPO: no push.
+    // Made while the direct CPO is not pushed to; switched on afterwards.
+    const { command } = await guestStart(peer, (await newGuest()).guest.id);
+    peers.peers.get(peer.id)!.guestTokenPush = true;
+    const on = (await peers.getPeer(peer.id))!;
     expect(
       await pushGuestTokenBeforeStart(
-        { commandId: command.id, token, peer, party: cpo.party },
-        { peers, guests, client: { retries: 0 } },
+        { commandId: command.id, peer: on, party: cpo.party },
+        { tokens, peers, guests, client: { retries: 0 } },
       ),
     ).toEqual({ ok: true, pushed: false });
     expect(tokenCalls()).toEqual([]);
-    // Switched on for this peer: a PUT with NEVER, awaited, recorded on the charge.
-    const on = { ...peer, guestTokenPush: true };
+    // Made while on; switched off afterwards: it is still pushed.
+    const later = await guestStart(on, (await newGuest()).guest.id);
+    peers.peers.get(peer.id)!.guestTokenPush = false;
+    const off = (await peers.getPeer(peer.id))!;
+    expect(
+      await pushGuestTokenBeforeStart(
+        { commandId: later.command.id, peer: off, party: cpo.party },
+        { tokens, peers, guests, client: { retries: 0 } },
+      ),
+    ).toMatchObject({ ok: true, pushed: true });
+    expect(tokenCalls().map((r) => r.method)).toEqual(["PUT"]);
+  });
+
+  it("direct peer set to push: pushed with NEVER and awaited; at the end pushed invalid to that peer, owed until it lands", async () => {
+    const peer = await connect();
+    peers.peers.get(peer.id)!.guestTokenPush = true;
+    const on = (await peers.getPeer(peer.id))!;
+    const { guest } = await newGuest();
+    const { command, token } = await guestStart(on, guest.id);
+    expect(await guests.getChargeById(command.id)).toMatchObject({
+      tokenPushRequired: true,
+      tokenPushRoute: "direct",
+    });
+    const tokenCalls = () =>
+      cpo.state.requests.filter((r) => r.path.startsWith("/ocpi/2.2.1/tokens"));
     const pushed = await pushGuestTokenBeforeStart(
-      { commandId: command.id, token, peer: on, party: cpo.party },
-      { peers, guests, client: { retries: 0 } },
+      { commandId: command.id, peer: on, party: cpo.party },
+      { tokens, peers, guests, client: { retries: 0 } },
     );
     expect(pushed).toMatchObject({ ok: true, pushed: true });
     expect(tokenCalls().map((r) => r.method)).toEqual(["PUT"]);
-    const held = [...cpo.state.tokens.values()].find(
-      (t) => t.uid === token.uid,
-    );
-    expect(held).toMatchObject({ type: "AD_HOC_USER", whitelist: "NEVER" });
-    expect(
-      (await guests.getChargeById(command.id))!.tokenPushedAt,
-    ).not.toBeNull();
-    // Still nothing in the outbox.
+    const held = () =>
+      [...cpo.state.tokens.values()].find((t) => t.uid === token.uid);
+    expect(held()).toMatchObject({
+      type: "AD_HOC_USER",
+      whitelist: "NEVER",
+      valid: true,
+    });
+    const charge = (await guests.getChargeById(command.id))!;
+    expect(charge.tokenPushAt).not.toBeNull();
+    expect(charge.tokenPushedAt).not.toBeNull();
+    // The push before the start is never queued.
     expect(tokens.pushes.size).toBe(0);
-    // The charge ends: expired, and the peer told valid: false.
+    // The charge ends: expired, the peer told valid: false, nothing left owed.
     const ended = await endGuestToken(
-      { commandId: command.id, peer: on, party: cpo.party },
-      { tokens, guests, peers, client: { retries: 0 } },
+      { commandId: command.id },
+      { tokens, guests, peers, commands, client: { retries: 0 } },
     );
     expect(ended?.status).toBe("expired");
-    expect(tokenCalls().map((r) => r.method)).toEqual(["PUT", "PATCH"]);
+    expect(tokenCalls().map((r) => r.method)).toEqual(["PUT", "PUT"]);
+    expect(held()).toMatchObject({ valid: false });
     expect(tokens.pushes.size).toBe(0);
   });
 
-  it("behind a hub that pushes per party, goes to the start's party only, and never to the outbox", async () => {
+  it("the invalid push is owed when the push before the start got no answer, and retried to that peer only until it lands", async () => {
+    const hub = hubPeer("per_party");
     const { guest } = await newGuest();
-    const peer = await connect();
-    const { command, token } = await guestStart(peer, guest.id);
-    const id = crypto.randomUUID();
-    const hub: Peer = {
-      ...peer,
-      id,
-      roles: [
-        {
-          role: "HUB",
-          country_code: "DE",
-          party_id: "HUB",
-          business_details: { name: "Sample hub" },
-        },
-      ],
-      hubParties: [
-        {
-          countryCode: "NL",
-          partyId: "CPA",
-          status: "trusted",
-          source: "admin",
-        },
-        {
-          countryCode: "BE",
-          partyId: "CPB",
-          status: "trusted",
-          source: "admin",
-        },
-      ] as Peer["hubParties"],
-      hubPushMode: "per_party",
-      endpoints: [
-        {
-          identifier: "tokens",
-          role: "RECEIVER",
-          url: "https://hub.example.test/ocpi/2.2.1/tokens",
-        },
-      ],
-      tokenCiphertext: encryptToken("hub-token-value", id),
-    };
-    const sent: { method: string; url: string; to: string | null }[] = [];
-    const transport = async (url: string, init?: RequestInit) => {
-      const h = new Headers(init?.headers);
-      sent.push({
-        method: init?.method ?? "GET",
-        url,
-        to: `${h.get("OCPI-to-country-code")}-${h.get("OCPI-to-party-id")}`,
-      });
-      return Response.json({
-        status_code: 1000,
-        timestamp: new Date().toISOString(),
-      });
-    };
-    // On by default for a hub.
+    const { command, token } = await guestStart(hub, guest.id, {
+      party: CPB,
+    });
+    const down = recorder(() => new Response("down", { status: 503 }));
     const res = await pushGuestTokenBeforeStart(
-      {
-        commandId: command.id,
-        token,
-        peer: hub,
-        party: { countryCode: "BE", partyId: "CPB" },
-      },
-      { peers, guests, client: { retries: 0, transport } },
+      { commandId: command.id, peer: hub, party: CPB },
+      { tokens, peers, guests, client: { retries: 0, transport: down.transport } },
     );
-    expect(res).toMatchObject({ ok: true, pushed: true });
-    expect(sent).toEqual([
+    expect(res.ok).toBe(false);
+    const charge = (await guests.getChargeById(command.id))!;
+    expect(charge.tokenPushAt).not.toBeNull();
+    expect(charge.tokenPushedAt).toBeNull();
+    // Not queued by the failure itself.
+    expect(tokens.pushes.size).toBe(0);
+    // The start ends: the invalid push fails too, and stays owed to the hub alone.
+    await endGuestToken(
+      { commandId: command.id },
       {
+        tokens,
+        guests,
+        peers,
+        commands,
+        client: { retries: 0, transport: down.transport },
+      },
+    );
+    expect([...tokens.pushes.values()]).toEqual([
+      expect.objectContaining({ peerId: hub.id, tokenId: token.id, attempts: 1 }),
+    ]);
+    // A caller that cannot tell where it goes leaves it owed.
+    const later = () => new Date(Date.now() + 7 * 3600_000);
+    expect(
+      await retryPendingPushes({
+        tokens,
+        peers,
+        now: later,
+        client: { retries: 0, transport: down.transport },
+      }),
+    ).toEqual({ sent: 0, failed: 0, dropped: 0 });
+    expect(tokens.pushes.size).toBe(1);
+    // The retry job sends it to the hub, addressed to the start's party, and clears it.
+    const up = recorder();
+    const r = await retryPendingPushes({
+      tokens,
+      peers,
+      now: later,
+      client: { retries: 0, transport: up.transport },
+      guestTargets: guestPushTargets({ guests, commands }),
+    });
+    expect(r).toEqual({ sent: 1, failed: 0, dropped: 0 });
+    expect(up.sent).toEqual([
+      expect.objectContaining({
         method: "PUT",
         url: expect.stringMatching(
           new RegExp(`/tokens/NL/ABC/${token.uid}\\?type=AD_HOC_USER$`),
         ),
         to: "BE-CPB",
-      },
+        body: expect.objectContaining({ valid: false, whitelist: "NEVER" }),
+      }),
     ]);
     expect(tokens.pushes.size).toBe(0);
-    // A party the hub does not have trusted gets nothing, and the start may not go.
+  });
+
+  it("behind a hub in hub mode: addressed to the hub's own party, and kept that way after a mode switch, which owes it nothing", async () => {
+    const hub = hubPeer("hub");
+    const { guest } = await newGuest();
+    const { command, token } = await guestStart(hub, guest.id, {
+      party: CPB,
+    });
+    expect((await guests.getChargeById(command.id))!.tokenPushRoute).toBe(
+      "hub",
+    );
+    const rec = recorder();
+    expect(
+      await pushGuestTokenBeforeStart(
+        { commandId: command.id, peer: hub, party: CPB },
+        { tokens, peers, guests, client: { retries: 0, transport: rec.transport } },
+      ),
+    ).toMatchObject({ ok: true, pushed: true });
+    expect(rec.sent).toEqual([
+      expect.objectContaining({
+        method: "PUT",
+        url: expect.stringMatching(
+          new RegExp(`/tokens/DE/HUB/${token.uid}\\?type=AD_HOC_USER$`),
+        ),
+        to: "DE-HUB",
+      }),
+    ]);
+    // The hub is switched to per party, then back to hub: the catch-up owes no guest token.
+    const one = await peers.setHubPushMode({
+      peerId: hub.id,
+      mode: "per_party",
+      ifRev: 0,
+      now: NOW.toISOString(),
+      actor: "test",
+    });
+    expect(one).not.toBeNull();
+    const back = await peers.setHubPushMode({
+      peerId: hub.id,
+      mode: "hub",
+      ifRev: one!.peer.rev,
+      now: NOW.toISOString(),
+      actor: "test",
+    });
+    expect(back!.owed).toBe(0);
+    expect(tokens.pushes.size).toBe(0);
+    await peers.setHubPushMode({
+      peerId: hub.id,
+      mode: "per_party",
+      ifRev: back!.peer.rev,
+      now: NOW.toISOString(),
+      actor: "test",
+    });
+    // The end, with the hub now per party: still to the hub's own party, as stored.
+    const end = recorder();
+    await endGuestToken(
+      { commandId: command.id },
+      {
+        tokens,
+        guests,
+        peers,
+        commands,
+        client: { retries: 0, transport: end.transport },
+      },
+    );
+    expect(end.sent).toEqual([
+      expect.objectContaining({
+        url: expect.stringMatching(new RegExp(`/tokens/DE/HUB/${token.uid}`)),
+        to: "DE-HUB",
+        body: expect.objectContaining({ valid: false }),
+      }),
+    ]);
+    expect(tokens.pushes.size).toBe(0);
+  });
+
+  it("an admin's block and the expiry sweep owe a pushed guest token to its peer alone; an unpushed one to nobody", async () => {
+    const other = await connect();
+    const hub = hubPeer("per_party");
+    const rec = recorder();
+    const client = { retries: 0, transport: rec.transport };
+    // Pushed before its start.
+    const a = await guestStart(hub, (await newGuest()).guest.id, { party: CPB });
+    await pushGuestTokenBeforeStart(
+      { commandId: a.command.id, peer: hub, party: CPB },
+      { tokens, peers, guests, client },
+    );
+    // Never pushed (a direct CPO).
+    const b = await guestStart(other, (await newGuest()).guest.id);
+    // An admin blocks both: the general push sends neither anywhere.
+    for (const t of [a.token, b.token])
+      expect(
+        (await blockToken(t.uid, t.type, { tokens, peers, actor: "test", client }))
+          .pushes,
+      ).toEqual([]);
+    expect([...tokens.pushes.values()].map((p) => [p.peerId, p.tokenId])).toEqual(
+      [[hub.id, a.token.id]],
+    );
+    // The retry sends it to the hub only, blocked (valid: false).
+    rec.sent.length = 0;
+    const later = () => new Date(Date.now() + 7 * 3600_000);
+    expect(
+      await retryPendingPushes({
+        tokens,
+        peers,
+        client,
+        now: later,
+        guestTargets: guestPushTargets({ guests, commands }),
+      }),
+    ).toEqual({ sent: 1, failed: 0, dropped: 0 });
+    expect(rec.sent).toEqual([
+      expect.objectContaining({
+        to: "BE-CPB",
+        body: expect.objectContaining({ valid: false }),
+      }),
+    ]);
+    expect(
+      cpo.state.requests.filter((r) => r.path.startsWith("/ocpi/2.2.1/tokens")),
+    ).toEqual([]);
+
+    // The expiry sweep: a pushed guest token past its expiry.
+    const c = await guestStart(hub, (await newGuest()).guest.id, { party: CPB });
+    await pushGuestTokenBeforeStart(
+      { commandId: c.command.id, peer: hub, party: CPB },
+      { tokens, peers, guests, client },
+    );
+    const d = await guestStart(other, (await newGuest()).guest.id);
+    const past = () => new Date(Date.now() + 27 * 3600_000);
+    expect(await expireTokens({ tokens, peers, actor: "cron", now: past })).toBe(
+      2,
+    );
+    expect([...tokens.pushes.values()].map((p) => [p.peerId, p.tokenId])).toEqual(
+      [[hub.id, c.token.id]],
+    );
+    expect(tokens.tokens.get(d.token.id)!.status).toBe("expired");
+  });
+
+  it("an owed guest push naming a peer other than its start's is dropped, never sent", async () => {
+    const other = await connect();
+    const hub = hubPeer("per_party");
+    const { command, token } = await guestStart(hub, (await newGuest()).guest.id, {
+      party: CPB,
+    });
+    await guests.markTokenPushAttempt(command.id, NOW.toISOString());
+    await tokens.pushFailed({
+      peerId: other.id,
+      tokenId: token.id,
+      tokenLastUpdated: token.lastUpdated,
+      error: "x",
+      now: NOW.toISOString(),
+    });
+    const rec = recorder();
+    const r = await retryPendingPushes({
+      tokens,
+      peers,
+      now: () => new Date(NOW.getTime() + 3600_000),
+      client: { retries: 0, transport: rec.transport },
+      guestTargets: guestPushTargets({ guests, commands }),
+    });
+    expect(r).toEqual({ sent: 0, failed: 0, dropped: 1 });
+    expect(rec.sent).toEqual([]);
+    expect(
+      cpo.state.requests.filter((x) => x.path.startsWith("/ocpi/2.2.1/tokens")),
+    ).toEqual([]);
+  });
+
+  it("behind a hub that pushes per party, goes to the start's party only; an untrusted party gets nothing", async () => {
+    const hub = hubPeer("per_party");
+    const { guest } = await newGuest();
+    const { command, token } = await guestStart(hub, guest.id, { party: CPB });
+    const rec = recorder();
+    const res = await pushGuestTokenBeforeStart(
+      { commandId: command.id, peer: hub, party: CPB },
+      { tokens, peers, guests, client: { retries: 0, transport: rec.transport } },
+    );
+    expect(res).toMatchObject({ ok: true, pushed: true });
+    expect(rec.sent).toEqual([
+      expect.objectContaining({
+        method: "PUT",
+        url: expect.stringMatching(
+          new RegExp(`/tokens/NL/ABC/${token.uid}\\?type=AD_HOC_USER$`),
+        ),
+        to: "BE-CPB",
+        body: expect.objectContaining({ valid: true, whitelist: "NEVER" }),
+      }),
+    ]);
+    expect(tokens.pushes.size).toBe(0);
+    const other = await guestStart(hub, (await newGuest()).guest.id, {
+      party: { countryCode: "FR", partyId: "XXX" },
+    });
     const none = await pushGuestTokenBeforeStart(
       {
-        commandId: command.id,
-        token,
+        commandId: other.command.id,
         peer: hub,
         party: { countryCode: "FR", partyId: "XXX" },
       },
-      { peers, guests, client: { retries: 0, transport } },
+      { tokens, peers, guests, client: { retries: 0, transport: rec.transport } },
     );
     expect(none.ok).toBe(false);
-    expect(sent).toHaveLength(1);
+    expect(rec.sent).toHaveLength(1);
+  });
+
+  it("sends nothing valid for a token that has ended, and nothing in demo mode, where the start goes on", async () => {
+    const hub = hubPeer("per_party");
+    const rec = recorder();
+    const client = { retries: 0, transport: rec.transport };
+    const a = await guestStart(hub, (await newGuest()).guest.id, { party: CPB });
+    await endGuestToken(
+      { commandId: a.command.id },
+      { tokens, guests, peers, commands, client },
+    );
+    expect(
+      (
+        await pushGuestTokenBeforeStart(
+          { commandId: a.command.id, peer: hub, party: CPB },
+          { tokens, peers, guests, client },
+        )
+      ).ok,
+    ).toBe(false);
+    expect(rec.sent).toEqual([]);
+    const b = await guestStart(hub, (await newGuest()).guest.id, { party: CPB });
+    process.env.DEMO_MODE = "true";
+    expect(
+      await pushGuestTokenBeforeStart(
+        { commandId: b.command.id, peer: hub, party: CPB },
+        { tokens, peers, guests, client },
+      ),
+    ).toEqual({ ok: true, pushed: false });
+    expect(rec.sent).toEqual([]);
   });
 
   it("a failed push before the start is reported, so the start can end", async () => {
     const peer = await connect();
-    const { guest } = await newGuest();
-    const { command, token } = await guestStart(peer, guest.id);
+    peers.peers.get(peer.id)!.guestTokenPush = true;
+    const on = (await peers.getPeer(peer.id))!;
+    const { command } = await guestStart(on, (await newGuest()).guest.id);
     const res = await pushGuestTokenBeforeStart(
+      { commandId: command.id, peer: on, party: cpo.party },
       {
-        commandId: command.id,
-        token,
-        peer: { ...peer, guestTokenPush: true },
-        party: cpo.party,
-      },
-      {
+        tokens,
         peers,
         guests,
         client: {
@@ -602,6 +936,50 @@ describe("the guest token", () => {
     );
     expect(res.ok).toBe(false);
     expect((await guests.getChargeById(command.id))!.tokenPushedAt).toBeNull();
+  });
+
+  it("the two peer settings are saved by compare-and-set on the peer's revision, audited old and new", async () => {
+    const peer = await connect();
+    const rev = (await peers.getPeer(peer.id))!.rev;
+    expect(
+      await saveGuestTokenSettings(
+        { peerId: peer.id, rev, push: "maybe", type: "APP_USER" },
+        { store: peers, actor: "admin" },
+      ),
+    ).toEqual({ ok: false, error: "invalid" });
+    const saved = await saveGuestTokenSettings(
+      { peerId: peer.id, rev, push: "push", type: "APP_USER" },
+      { store: peers, actor: "admin" },
+    );
+    expect(saved).toMatchObject({
+      ok: true,
+      peer: { guestTokenPush: true, guestTokenType: "APP_USER", rev: rev + 1 },
+    });
+    expect(
+      peers.auditLog.find((e) => e.action === "ocpi.peer.guest_token_set"),
+    ).toMatchObject({
+      actor: "admin",
+      subjectId: peer.id,
+      details: {
+        from: { guest_token_push: null, guest_token_type: "AD_HOC_USER" },
+        to: { guest_token_push: true, guest_token_type: "APP_USER" },
+      },
+    });
+    // The old revision again: refused, nothing written.
+    expect(
+      await saveGuestTokenSettings(
+        { peerId: peer.id, rev, push: "follow", type: "AD_HOC_USER" },
+        { store: peers, actor: "admin" },
+      ),
+    ).toEqual({ ok: false, error: "changed" });
+    expect((await peers.getPeer(peer.id))!.guestTokenPush).toBe(true);
+    // Back to following the kind of peer.
+    expect(
+      await saveGuestTokenSettings(
+        { peerId: peer.id, rev: rev + 1, push: "follow", type: "AD_HOC_USER" },
+        { store: peers, actor: "admin" },
+      ),
+    ).toMatchObject({ ok: true, peer: { guestTokenPush: null } });
   });
 });
 
@@ -722,6 +1100,54 @@ describe("real-time authorization of a guest token: fails closed", () => {
     expect(token.type).toBe("APP_USER");
     expect((await ask(token.uid, "APP_USER")).allowed).toBe("NOT_ALLOWED");
     expect(await driverStanding(token)).toBe("not_allowed");
+  });
+
+  it("an APP_USER guest token is ALLOWED during its own held start, like an AD_HOC_USER one", async () => {
+    const peer = await connect();
+    peers.peers.get(peer.id)!.guestTokenType = "APP_USER";
+    const p = (await peers.getPeer(peer.id))!;
+    const { command, token } = await guestStart(p, (await newGuest()).guest.id);
+    expect(token.type).toBe("APP_USER");
+    expect(await ask(token.uid, "APP_USER")).toMatchObject({
+      allowed: "ALLOWED",
+      authorization_reference: command.authorizationReference,
+    });
+  });
+
+  it("is NOT_ALLOWED during the push before the start, and to another peer or another party", async () => {
+    const peer = await connect();
+    // Held, but START_SESSION not sent yet (the push is under way): claimed.
+    const during = await guestStart(peer, (await newGuest()).guest.id, {
+      status: "claimed",
+    });
+    expect((await ask(during.token.uid, "AD_HOC_USER")).allowed).toBe(
+      "NOT_ALLOWED",
+    );
+    const open = await guestStart(peer, (await newGuest()).guest.id);
+    const deps = { guests, commands, payments };
+    const at = { peerId: peer.id, from: cpo.party, now: new Date() };
+    expect(
+      await guestAuthorization(open.token, at, deps),
+    ).toMatchObject({ allowed: true });
+    // Another peer asks.
+    expect(
+      await guestAuthorization(
+        open.token,
+        { ...at, peerId: crypto.randomUUID() },
+        deps,
+      ),
+    ).toEqual({ allowed: false });
+    // Another party behind the same peer asks, or none is named.
+    expect(
+      await guestAuthorization(
+        open.token,
+        { ...at, from: { countryCode: "FR", partyId: "XXX" } },
+        deps,
+      ),
+    ).toEqual({ allowed: false });
+    expect(
+      await guestAuthorization(open.token, { ...at, from: undefined }, deps),
+    ).toEqual({ allowed: false });
   });
 
   it("is NOT_ALLOWED when its charge cannot be read, and BLOCKED when blocked", async () => {
@@ -923,16 +1349,45 @@ describe("the guest routes", () => {
     expect(
       (await getGuestChargeRoute(req("GET", auth), crypto.randomUUID())).status,
     ).toBe(404);
+    // The CORS preflight too.
+    const pre = guestPreflight(
+      new Request("https://emsp.example.test/api/v1/guest", {
+        method: "OPTIONS",
+        headers: { Origin: "https://app.example.test" },
+      }),
+      "GET, POST",
+    );
+    expect(pre.status).toBe(404);
+    expect(pre.headers.get("Access-Control-Allow-Methods")).toBeNull();
     expect(guests.guests.size).toBe(1);
     // And guest charging is not on until a mode is saved, whatever the variable says.
     expect(await guestChargingOn(guests)).toBe(false);
+    expect(await publicStatus(async () => true)).toMatchObject({
+      mode: "live",
+      guest_charging: false,
+    });
     process.env.GUEST_CHARGING = "on";
     expect(await guestChargingOn(guests)).toBe(false);
+    expect(
+      guestPreflight(
+        new Request("https://emsp.example.test/api/v1/guest", {
+          method: "OPTIONS",
+        }),
+        "GET, POST",
+      ).status,
+    ).toBe(204);
     await saveGuestSettings(
       { rev: 0, mode: "stop_at_hold", limitMultiple: 3, actor: "admin:a" },
       guests,
     );
     expect(await guestChargingOn(guests)).toBe(true);
+    // The status says only that it is on.
+    const status = await publicStatus(async () => true);
+    expect(status.guest_charging).toBe(true);
+    expect(JSON.stringify(status)).not.toContain("stop_at_hold");
+    expect(
+      (await publicStatus(async () => false)).guest_charging,
+    ).toBe(false);
   });
 
   it("a phone gets its secret once in the body; a browser only in an HttpOnly cookie", async () => {

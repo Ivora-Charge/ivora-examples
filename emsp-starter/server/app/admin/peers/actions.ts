@@ -39,6 +39,12 @@ import type {
   PeerStore,
 } from "@/lib/ocpi/store";
 import { refusalListFull } from "@/lib/ocpi/store";
+import {
+  guestPushChoice,
+  saveGuestTokenSettings,
+  type GuestPushChoice,
+  type GuestTokenTypeChoice,
+} from "@/lib/guests/peer-settings";
 import { logText } from "@/lib/server/log-error";
 import { assertLive, isDemo } from "@/lib/server/demo";
 import { ABSENT_CODES, DatabaseRequestError } from "@/lib/server/supabase-rest";
@@ -95,6 +101,10 @@ export type PeerSummary = {
   };
   modules: string[];
   registeredAt: string | null;
+  /** The peer's revision: the compare-and-set token of a settings save. */
+  rev: number;
+  /** How a guest charge's one-time token reaches this peer (lib/guests/peer-settings.ts). */
+  guestToken: { push: GuestPushChoice; type: GuestTokenTypeChoice };
   /** Per module this server pulls; only in the peer list. */
   sync?: ModuleSync[];
   demo?: boolean;
@@ -137,6 +147,8 @@ const DEMO_PEER: PeerSummary = {
   parties: ["CPO ZZ-MCK (Mock CPO)"],
   modules: ["cdrs", "locations", "sessions", "tariffs"],
   registeredAt: null,
+  rev: 0,
+  guestToken: { push: "follow", type: "AD_HOC_USER" },
   demo: true,
 };
 
@@ -177,6 +189,11 @@ function summary(p: Peer): PeerSummary {
     }),
     modules: [...new Set(p.endpoints.map((e) => e.identifier))].sort(),
     registeredAt: p.registeredAt,
+    rev: p.rev,
+    guestToken: {
+      push: guestPushChoice(p),
+      type: p.guestTokenType ?? "AD_HOC_USER",
+    },
   };
 }
 
@@ -517,5 +534,65 @@ export async function hubPartyAction(
       };
     }
     return { ok: false, message: "Unknown action." };
+  });
+}
+
+/**
+ * Saves a peer's two guest token settings (Amendment 1a, section 4): whether a guest
+ * charge's one-time token is pushed to the peer before the start, and its type. A
+ * compare-and-set on the revision the page showed (`rev`), audited with the old and new
+ * values. A change applies to later guest charges only.
+ */
+export async function guestTokenAction(
+  _prev: ActionState,
+  form: FormData,
+): Promise<ActionState> {
+  return asAdmin(form, async () => {
+    const id = field(form, "peerId").trim();
+    if (!/^[0-9a-f-]{36}$/i.test(id))
+      return { ok: false, message: "Peer ID must be a UUID." };
+    let saved: Awaited<ReturnType<typeof saveGuestTokenSettings>>;
+    try {
+      saved = await saveGuestTokenSettings(
+        {
+          peerId: id,
+          rev: Number(field(form, "rev")),
+          push: field(form, "push"),
+          type: field(form, "type"),
+        },
+        { store: peerStore(), actor: "admin" },
+      );
+    } catch (e) {
+      if (
+        e instanceof DatabaseRequestError &&
+        e.code !== null &&
+        ABSENT_CODES.has(e.code)
+      ) {
+        const pending = await databaseCheck({ fresh: true })
+          .then((c) => c.pending)
+          .catch(() => []);
+        return {
+          ok: false,
+          message: `The guest token settings cannot be saved yet: a database migration is pending${pending.length ? ` (${pending.join(", ")})` : ""}.`,
+          code: MIGRATION_PENDING,
+          nextStep:
+            "Apply the pending migration (Setup, stop 2, shows which one), then save again.",
+        };
+      }
+      throw e;
+    }
+    if (!saved.ok)
+      return {
+        ok: false,
+        message:
+          saved.error === "changed"
+            ? "The peer changed since this page read it. Nothing was saved; look again and save."
+            : "Choose a push setting and a token type.",
+      };
+    return {
+      ok: true,
+      message: `Guest token settings saved for ${saved.peer.label}. They apply to guest charges made from now on.`,
+      peer: summary(saved.peer),
+    };
   });
 }

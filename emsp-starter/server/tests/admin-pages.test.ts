@@ -98,6 +98,8 @@ const peer = (over: Partial<PeerSummary> = {}): PeerSummary => ({
   parties: ["HUB NL-ERH (Example Roaming Hub)"],
   modules: ["locations", "tariffs"],
   registeredAt: "2026-11-24T14:07:00.000Z",
+  rev: 3,
+  guestToken: { push: "follow", type: "AD_HOC_USER" },
   ...over,
 });
 

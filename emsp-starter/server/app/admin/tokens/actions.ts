@@ -2,6 +2,9 @@
 
 import { accountStore } from "@/lib/accounts/registry";
 import type { Driver } from "@/lib/accounts/store";
+import { commandStore } from "@/lib/commands/registry";
+import { guestStore } from "@/lib/guests/registry";
+import { guestPushTargets } from "@/lib/guests/token";
 import { peerStore } from "@/lib/ocpi/registry";
 import { asAdmin as gate, field } from "@/lib/server/admin-action";
 import { isDemo } from "@/lib/server/demo";
@@ -209,7 +212,13 @@ export async function retryPushesAction(
     if (isDemo())
       return { ok: true, message: "Demo mode: nothing is pushed to a CPO." };
     const d = deps();
-    const r = await retryPendingPushes(d);
+    const r = await retryPendingPushes({
+      ...d,
+      guestTargets: guestPushTargets({
+        guests: guestStore(),
+        commands: commandStore(),
+      }),
+    });
     const left = await d.tokens.countPendingPushes(1000);
     return {
       ok: true,
