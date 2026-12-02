@@ -12,7 +12,14 @@ import { CommandError, startSession } from "@/lib/commands/manage";
 import { setCommandStoreForTests } from "@/lib/commands/registry";
 import { MemoryCommandStore, type Command } from "@/lib/commands/store";
 import { MemoryDriverAppStore } from "@/lib/driver-app/store";
-import { guestPreflight, resetGuestLimitsForTests } from "@/lib/guests/api";
+import {
+  countWrongSecret,
+  guestPreflight,
+  resetGuestLimitsForTests,
+  WRONG_SECRETS_BEFORE_CEILING,
+  WRONG_SECRETS_PER_CLIENT,
+  WRONG_SECRETS_TOTAL,
+} from "@/lib/guests/api";
 import { publicStatus } from "@/lib/server/status";
 import { START_WINDOW_MS } from "@/lib/guests/authorize";
 import {
@@ -40,7 +47,12 @@ import {
   hashGuestSecret,
   newGuestSecret,
 } from "@/lib/guests/secret";
-import { guestChargingOn, saveGuestSettings } from "@/lib/guests/settings";
+import {
+  cachedGuestChargingOn,
+  guestChargingOn,
+  resetGuestChargingCache,
+  saveGuestSettings,
+} from "@/lib/guests/settings";
 import { MemoryGuestStore } from "@/lib/guests/store";
 import {
   createGuestCharge,
@@ -123,6 +135,7 @@ beforeEach(() => {
   setCommandStoreForTests(commands);
   setPaymentStoreForTests(payments);
   setAccountStoreForTests(new MemoryAccountStore());
+  resetGuestChargingCache();
   resetGuestLimitsForTests();
   net = inProcessNetwork({
     "emsp.example.test": emspHandler,
@@ -1646,6 +1659,52 @@ describe("the guest routes", () => {
     expect((await publicStatus(async () => false)).guest_charging).toBe(false);
   });
 
+  it("the status route reads whether guest charging is on at most once every 30 seconds", async () => {
+    let reads = 0;
+    let on = false;
+    const read = async () => {
+      reads++;
+      return on;
+    };
+    let t = 1_000_000;
+    const now = () => t;
+    // Concurrent callers share one read.
+    expect(
+      await Promise.all([
+        cachedGuestChargingOn(read, now),
+        cachedGuestChargingOn(read, now),
+      ]),
+    ).toEqual([false, false]);
+    expect(reads).toBe(1);
+    on = true;
+    t += 29_000;
+    expect(await cachedGuestChargingOn(read, now)).toBe(false);
+    expect(reads).toBe(1);
+    t += 1_000;
+    expect(await cachedGuestChargingOn(read, now)).toBe(true);
+    expect(reads).toBe(2);
+    // A failed read is off, and kept as briefly.
+    t += 30_000;
+    expect(
+      await cachedGuestChargingOn(async () => {
+        throw new Error("down");
+      }, now),
+    ).toBe(false);
+    // A save on this instance shows at once.
+    expect(await cachedGuestChargingOn(read, now)).toBe(false);
+    await saveGuestSettings(
+      { rev: 0, mode: "stop_at_hold", limitMultiple: 3, actor: "admin:a" },
+      guests,
+    );
+    expect(await cachedGuestChargingOn(read, now)).toBe(true);
+    // With GUEST_CHARGING unset there is no read at all.
+    delete process.env.GUEST_CHARGING;
+    const before = reads;
+    resetGuestChargingCache();
+    expect(await cachedGuestChargingOn(read, now)).toBe(false);
+    expect(reads).toBe(before);
+  });
+
   it("a phone gets its secret once in the body; a browser only in an HttpOnly cookie", async () => {
     const phone = await createGuestRoute(req("POST"));
     expect(phone.status).toBe(201);
@@ -1759,6 +1818,33 @@ describe("the guest routes", () => {
         )
       ).status,
     ).toBe(200);
+  });
+
+  it("counts wrong secrets per client: one client cannot use up the total for everyone", () => {
+    process.env.TRUSTED_PROXY_HEADER = "x-test-client";
+    const from = (ip: string) =>
+      new Request("https://emsp.example.test/api/v1/guest", {
+        headers: { "x-test-client": ip },
+      });
+    // One client, far over its own limit: refused, and only its first 20 count.
+    const one = from("198.51.100.7");
+    for (let i = 0; i < WRONG_SECRETS_PER_CLIENT; i++)
+      expect(countWrongSecret(one)).toBeNull();
+    for (let i = 0; i < 1000; i++) expect(countWrongSecret(one)).not.toBeNull();
+    expect(countWrongSecret(from("198.51.100.8"))).toBeNull();
+    // Many clients reach the total: a client that never failed still gets its first
+    // few, then the ceiling applies to it too.
+    const many = WRONG_SECRETS_TOTAL / WRONG_SECRETS_PER_CLIENT;
+    for (let c = 0; c < many; c++)
+      for (let i = 0; i < WRONG_SECRETS_PER_CLIENT; i++)
+        countWrongSecret(from(`203.0.113.${c}`));
+    const fresh = from("192.0.2.1");
+    for (let i = 0; i < WRONG_SECRETS_BEFORE_CEILING; i++)
+      expect(countWrongSecret(fresh)).toBeNull();
+    expect(countWrongSecret(fresh)).not.toBeNull();
+    // Without a trusted address, only the total applies.
+    delete process.env.TRUSTED_PROXY_HEADER;
+    expect(countWrongSecret(from("192.0.2.2"))).not.toBeNull();
   });
 
   it("a second guest gets 404 on the first guest's charge, and does not see it listed", async () => {

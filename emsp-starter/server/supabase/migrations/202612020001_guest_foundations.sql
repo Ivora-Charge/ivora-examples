@@ -756,8 +756,29 @@ begin
       )
     for update of g
   ) as x;
-  delete from public.emsp_guest_charges where guest_id = any(v_ids);
-  delete from public.emsp_guests where id = any(v_ids);
+  -- The same condition again in both deletes: a charge added to one of them in between
+  -- (with a hold, an open start or an owed push) keeps that guest and all its charges.
+  delete from public.emsp_guest_charges as d
+  where d.guest_id = any(v_ids)
+    and not exists (
+      select 1 from public.emsp_guest_charges as gc
+      join public.emsp_commands as c on c.id = gc.command_id
+      left join public.emsp_payments as p on p.command_id = gc.command_id
+      where gc.guest_id = d.guest_id
+        and (
+          (p.id is not null and p.status <> 'failed')
+          or c.status in ('claimed', 'sending', 'accepted')
+          or exists (
+            select 1 from public.emsp_token_pushes as q where q.token_id = gc.token_id
+          )
+        )
+    );
+  delete from public.emsp_guests as g
+  where g.id = any(v_ids)
+    -- Kept with any charge left (one added since, or kept by the condition above).
+    and not exists (
+      select 1 from public.emsp_guest_charges as gc where gc.guest_id = g.id
+    );
   get diagnostics v_n = row_count;
   v_guests := v_n;
 

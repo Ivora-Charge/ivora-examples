@@ -52,6 +52,7 @@ export async function saveGuestSettings(
     limitMultiple: input.limitMultiple,
     actor: input.actor,
   });
+  if (saved) resetGuestChargingCache();
   return saved
     ? { ok: true, settings: saved }
     : { ok: false, error: "changed" };
@@ -72,6 +73,42 @@ export async function guestChargingOn(
     console.error(`Reading the guest charging setting failed: ${logText(e)}`);
     return false;
   }
+}
+
+/** How long the public status route reuses its read of guestChargingOn. */
+export const GUEST_STATUS_CACHE_MS = 30_000;
+
+type StatusCache = {
+  at: number;
+  value: Promise<boolean>;
+};
+const statusHolder = globalThis as typeof globalThis & {
+  __emspGuestStatusCache?: StatusCache;
+};
+
+/**
+ * guestChargingOn for the public `GET /api/v1/status`, which anyone may call: one
+ * database read per server instance every 30 seconds (concurrent callers share it), so
+ * the route cannot be used to load the database. A save on this instance refreshes it
+ * at once; another instance's save shows within 30 seconds. Off with GUEST_CHARGING
+ * unset, with no read at all.
+ */
+export function cachedGuestChargingOn(
+  read: () => Promise<boolean> = () => guestChargingOn(),
+  now: () => number = Date.now,
+): Promise<boolean> {
+  if (!config.guestCharging) return Promise.resolve(false);
+  const held = statusHolder.__emspGuestStatusCache;
+  const t = now();
+  if (held && t - held.at < GUEST_STATUS_CACHE_MS && t >= held.at)
+    return held.value;
+  const value = read().catch(() => false);
+  statusHolder.__emspGuestStatusCache = { at: t, value };
+  return value;
+}
+
+export function resetGuestChargingCache() {
+  statusHolder.__emspGuestStatusCache = undefined;
 }
 
 /**

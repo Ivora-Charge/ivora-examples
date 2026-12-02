@@ -18,8 +18,9 @@ import type { Guest, GuestStore } from "./store";
  * - **A request that changes something with the cookie** must carry an allowed Origin
  *   (APP_ORIGINS, or this server's own) and a JSON content type. Phones send no Origin
  *   and use `Authorization: Guest <secret>` instead.
- * - **Wrong secrets** are counted, failures only: at most 20 per client and 500 in all in
- *   15 minutes, then 429. A right secret is always accepted.
+ * - **Wrong secrets** are counted per client, failures only: at most 20 per client in 15
+ *   minutes, then 429, and a ceiling of 500 in all that a client's own further tries
+ *   never add to once it is refused. A right secret is always accepted.
  */
 const NO_STORE = { "Cache-Control": "no-store" };
 
@@ -27,10 +28,17 @@ const NO_STORE = { "Cache-Control": "no-store" };
 export const WRONG_SECRET_WINDOW_MS = 15 * 60_000;
 export const WRONG_SECRETS_PER_CLIENT = 20;
 export const WRONG_SECRETS_TOTAL = 500;
+/**
+ * A client with a known address is refused by the total ceiling only after this many
+ * wrong secrets of its own in the window: others' failures never refuse a device that
+ * slipped once or twice.
+ */
+export const WRONG_SECRETS_BEFORE_CEILING = 3;
 
 const holder = globalThis as unknown as {
   __emspGuestWrong?: {
     client: ReturnType<typeof rateLimit>;
+    grace: ReturnType<typeof rateLimit>;
     total: ReturnType<typeof rateLimit>;
   };
 };
@@ -38,6 +46,10 @@ const wrong = () =>
   (holder.__emspGuestWrong ??= {
     client: rateLimit({
       limit: WRONG_SECRETS_PER_CLIENT,
+      windowMs: WRONG_SECRET_WINDOW_MS,
+    }),
+    grace: rateLimit({
+      limit: WRONG_SECRETS_BEFORE_CEILING,
       windowMs: WRONG_SECRET_WINDOW_MS,
     }),
     total: rateLimit({
@@ -48,25 +60,36 @@ const wrong = () =>
 
 export function resetGuestLimitsForTests() {
   wrong().client.reset();
+  wrong().grace.reset();
   wrong().total.reset();
 }
 
 /**
  * Counts one wrong secret or link token; the seconds to wait when the limit is reached,
- * else null.
+ * else null. Keyed per client (its trusted address): a client over its own limit is
+ * refused without counting towards the total, so one client cannot use up the total for
+ * everyone; the total ceiling refuses a client only after its own first few failures.
+ * Without a trusted address clients cannot be told apart, and only the total applies.
  */
 export function countWrongSecret(request: Request): number | null {
   const client = clientAddress(request.headers);
-  const total = wrong().total.check("all");
-  const own = client ? wrong().client.check(client) : null;
-  return total ?? own;
+  const w = wrong();
+  if (!client) return w.total.check("all");
+  const own = w.client.check(client);
+  if (own !== null) return own;
+  const graced = w.grace.check(client) === null;
+  const total = w.total.check("all");
+  return graced ? null : total;
 }
 
 /** True while the wrong-secret limit stands for this client (or for everyone). */
 export function wrongSecretsBlocked(request: Request): number | null {
   const client = clientAddress(request.headers);
+  const w = wrong();
+  if (!client) return w.total.peek("all");
   return (
-    wrong().total.peek("all") ?? (client ? wrong().client.peek(client) : null)
+    w.client.peek(client) ??
+    (w.grace.peek(client) !== null ? w.total.peek("all") : null)
   );
 }
 
