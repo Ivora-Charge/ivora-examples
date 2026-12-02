@@ -1,5 +1,7 @@
 // The price section of the charger's page with what the history adds to it, and the
-// price history page behind it.
+// price history page behind it. The lines on the charger's page use only what the
+// device remembers (the price and day of the last visit); "first listed" dates come from
+// the server's history, so only the price history page, a signed-in read, shows them.
 import { button, card, facts, head, icon, notice, when } from "./parts.mjs";
 
 const now = `
@@ -19,7 +21,7 @@ const PRICE = {
     now +
     changed(
       "Price changed since your last visit",
-      "On 3 Nov it was €0.5900 per kWh. This price was first listed on 18 Nov.",
+      "On 3 Nov it was €0.5900 per kWh.",
     ) +
     history,
   parts:
@@ -29,7 +31,7 @@ const PRICE = {
       "You were last here on 3 Nov. The price has several parts, so the history lists the old and the new one in full.",
     ) +
     history,
-  same: `${now}<p class="small muted">This price since 18 Nov.</p>${history}`,
+  same: `${now}<p class="small muted">The same price as on your last visit, 3 Nov.</p>${history}`,
   often:
     now +
     notice(

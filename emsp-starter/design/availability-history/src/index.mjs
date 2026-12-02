@@ -9,7 +9,7 @@ const ABOUT = {
   search:
     "Ships last. A signed-in driver may choose Likely free first. What is free now always counts before what is usual, and a place never moves past one that is clearly nearer. Signed out, the list is today's.",
   settings:
-    "The operator's side: recording is off until an admin turns it on, each peer's permitted use (Drivers only by default), marking wider use with a name and a time, pull frequency, and deleting a peer's history.",
+    "The operator's side: recording is off until an admin turns it on, each peer's permitted use (Drivers only by default), marking wider use with a name and a time, pull frequency, the size budget that pauses recording, and deleting a peer's history within a stated time.",
 };
 
 export function index(screens, brand) {

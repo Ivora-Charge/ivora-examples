@@ -881,13 +881,13 @@ main {
 }
 </style>
 </head>
-<body data-states="off on peer wider delete deleting">
+<body data-states="off on paused peer wider delete deleting">
 
 
 <div class="mock" role="region" aria-label="Mockup controls, not part of the design">
   <b>MOCKUP</b>
   <a href="index.html">All screens</a>
-  <a href="#off" data-state="off">Off (the default)</a><a href="#on" data-state="on">On</a><a href="#peer" data-state="peer">A peer</a><a href="#wider" data-state="wider">Marking wider use</a><a href="#delete" data-state="delete">Deleting</a><a href="#deleting" data-state="deleting">Being deleted</a>
+  <a href="#off" data-state="off">Off (the default)</a><a href="#on" data-state="on">On</a><a href="#paused" data-state="paused">Paused (over budget)</a><a href="#peer" data-state="peer">A peer</a><a href="#wider" data-state="wider">Marking wider use</a><a href="#delete" data-state="delete">Deleting</a><a href="#deleting" data-state="deleting">Being deleted</a>
   <span class="gap"></span>
   <button type="button" data-theme-set="auto">Auto</button>
   <button type="button" data-theme-set="light">Light</button>
@@ -898,7 +898,7 @@ main {
   <main>
 <div class="page wide">
   
-<header class="head" data-show="off on">
+<header class="head" data-show="off on paused">
   <div class="grow"><p class="crumb">Admin / Settings</p><h1>Availability and price history</h1></div>
   <span class="logo" role="img" aria-label="Kilolane"><svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><g transform="rotate(-12 24 24)"><path fill="var(--c-primary)" fill-rule="evenodd" d="M24 2.5c-9.7 0-17.5 7.6-17.5 17.1 0 12.2 15.1 24.6 16.4 25.6a1.8 1.8 0 0 0 2.2 0c1.3-1 16.4-13.4 16.4-25.6C41.5 10.1 33.7 2.5 24 2.5ZM17.6 12.4a2.4 2.4 0 0 1 2.4 2.4v7.4a2.4 2.4 0 0 1-4.8 0v-7.4a2.4 2.4 0 0 1 2.4-2.4Zm12.8 0a2.4 2.4 0 0 1 2.4 2.4v7.4a2.4 2.4 0 0 1-4.8 0v-7.4a2.4 2.4 0 0 1 2.4-2.4Z"/></g><circle cx="40.5" cy="40.5" r="5" fill="var(--c-flare)"/></svg><span class="word" aria-hidden="true">kilolane</span></span>
 </header>
@@ -910,7 +910,12 @@ main {
   <div class="stack" data-show="deleting">
 <div class="notice info" role="status">
   <p class="t">Deleting the history of Sample Charging Operator</p>
-  <p>298,000 rows left; the scheduled job removes them in steps. Hints for its chargers are already off. Asked for by admin@example.com on 1 Dec 2026 at 14:12 UTC.</p>
+  <p>298,000 rows left. Hints for its chargers are already off. This page removes the rest while it is open; closed, the scheduled job carries on, and all of it is gone by 4 Dec 2026 at 14:12 UTC at the latest. Asked for by admin@example.com on 1 Dec 2026 at 14:12 UTC.</p>
+</div></div>
+  <div class="stack" data-show="paused">
+<div class="notice warning" role="alert">
+  <p class="t">Recording is paused: the store is over its size budget</p>
+  <p>Nothing new has been recorded since 1 Dec 2026 at 09:40 UTC. Live status, today's prices and payments are not affected. Drivers keep the hints they have for 3 days. Shorten how long status changes are kept, set a peer whose chargers your drivers do not use to No history, or raise the budget. Recording starts again by itself, from a fresh reading of every charger.</p>
 </div></div>
   <div class="cols">
     <div class="stack">
@@ -925,8 +930,9 @@ main {
   <p>Roaming agreements commonly allow what you receive to be used only to serve your own drivers. Read your hub's and each operator's terms before you turn this on, and again before any other use.</p>
 </div>
         <button type="button" class="btn primary" data-go="on"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 20V11"/><path d="M9.330 20V5"/><path d="M14.670 20v-7"/><path d="M20 20V8"/></svg><span>Turn on recording</span></button>
+        <p class="small muted">Recorded as admin@example.com. Turning it on needs an admin signed in by email; the shared admin secret can only turn it off.</p>
 </section></div>
-      <div class="stack" data-show="on">
+      <div class="stack" data-show="on paused">
 <section class="card ">
   <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 20V11"/><path d="M9.330 20V5"/><path d="M14.670 20v-7"/><path d="M20 20V8"/></svg></span><h2>Recording</h2></div>
   <dl class="facts"><div><dt>Recording</dt><dd>On</dd></div><div><dt>Turned on</dt><dd>3 Oct 2026, by admin@example.com</dd></div></dl>
@@ -934,7 +940,7 @@ main {
         <button type="button" class="btn secondary" aria-disabled="true" title="Not in this mockup"><span>Turn off</span></button>
 </section>
 <section class="card ">
-  <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z"/><path d="M12 7v5l3 2"/></svg></span><h2>How long it is kept</h2></div>
+  <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z"/><path d="M12 7v5l3 2"/></svg></span><h2>How long it is kept, and how large</h2></div>
   
 <div class="field">
   <label for="raw">Status changes</label>
@@ -953,6 +959,12 @@ main {
   <div class="with-unit"><input id="tariffs" class="mono" inputmode="numeric" value="24" aria-describedby="tariffs-hint"><span>months</span></div>
   <p id="tariffs-hint" class="small muted">1 to 36, and at most 200 versions of one tariff.</p>
 </div>
+  
+<div class="field">
+  <label for="budget">Size budget</label>
+  <div class="with-unit"><input id="budget" class="mono" inputmode="numeric" value="250" aria-describedby="budget-hint"><span>MB</span></div>
+  <p id="budget-hint" class="small muted">50 or more. Recording pauses while the store is larger, so it cannot fill the database it shares with payments.</p>
+</div>
   <button type="button" class="btn primary" aria-disabled="true" title="Not in this mockup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span>Save</span></button>
 </section></div>
       <div class="stack" data-show="peer delete deleting">
@@ -968,7 +980,7 @@ main {
       
 <button type="button" role="radio" aria-checked="false" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>No history</strong></span><span class="small">Record nothing from this peer. Its chargers keep their live status and today's price. What is already stored from it is deleted.</span></span>
+  <span class="grow"><span><strong>No history</strong></span><span class="small">Record nothing from this peer. Its chargers keep their live status and today's price. What is already stored from it is deleted. This choice is kept if the peer is unregistered and registered again.</span></span>
 </button>
       
 <button type="button" role="radio" aria-checked="false" class="choice tall">
@@ -991,7 +1003,7 @@ main {
       
 <button type="button" role="radio" aria-checked="false" class="choice tall">
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>No history</strong></span><span class="small">Record nothing from this peer. Its chargers keep their live status and today's price. What is already stored from it is deleted.</span></span>
+  <span class="grow"><span><strong>No history</strong></span><span class="small">Record nothing from this peer. Its chargers keep their live status and today's price. What is already stored from it is deleted. This choice is kept if the peer is unregistered and registered again.</span></span>
 </button>
       
 <button type="button" role="radio" aria-checked="true" class="choice tall">
@@ -1022,7 +1034,7 @@ main {
 </section></div>
     </div>
     <div class="stack">
-      <div class="stack" data-show="off on">
+      <div class="stack" data-show="off on paused">
 <section class="card ">
   <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3 5 6v5.500c0 4.500 3 7.800 7 9.500 4-1.700 7-5 7-9.500V6l-7-3Z"/></svg></span><h2>Permitted use, by peer</h2></div>
   <ul class="peers">
@@ -1049,7 +1061,13 @@ main {
       <div class="stack" data-show="on">
 <section class="card ">
   <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3.5h12v17l-2-1.5-2 1.5-2-1.5-2 1.5-2-1.5-2 1.5v-17Z"/><path d="M9 8h6"/><path d="M9 12h6"/><path d="M9 16h3"/></svg></span><h2>Stored now</h2></div>
-  <dl class="facts"><div><dt>Status changes</dt><dd>412,300</dd></div><div><dt>Roll-up days</dt><dd>286,000</dd></div><div><dt>Price versions</dt><dd>1,140</dd></div><div><dt>Size</dt><dd>About 96 MB</dd></div><div><dt>Last roll-up</dt><dd>Today 04:12 UTC, nothing waiting</dd></div></dl>
+  <dl class="facts"><div><dt>Status changes</dt><dd>412,300</dd></div><div><dt>Roll-up days</dt><dd>286,000</dd></div><div><dt>Price versions</dt><dd>1,140</dd></div><div><dt>Size</dt><dd>96 MB of 250 MB</dd></div><div><dt>Last roll-up</dt><dd>Today 04:12 UTC, nothing waiting</dd></div></dl>
+  <p class="small muted">Counts only. No page of the admin shows, lists or downloads what is stored.</p>
+</section></div>
+      <div class="stack" data-show="paused">
+<section class="card ">
+  <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3.5h12v17l-2-1.5-2 1.5-2-1.5-2 1.5-2-1.5-2 1.5v-17Z"/><path d="M9 8h6"/><path d="M9 12h6"/><path d="M9 16h3"/></svg></span><h2>Stored now</h2></div>
+  <dl class="facts"><div><dt>Status changes</dt><dd>1,206,800</dd></div><div><dt>Roll-up days</dt><dd>286,000</dd></div><div><dt>Price versions</dt><dd>1,140</dd></div><div><dt>Size</dt><dd>262 MB of 250 MB</dd></div><div><dt>Last roll-up</dt><dd>Today 04:12 UTC, nothing waiting</dd></div></dl>
   <p class="small muted">Counts only. No page of the admin shows, lists or downloads what is stored.</p>
 </section></div>
       <div class="stack" data-show="peer wider">

@@ -37,6 +37,7 @@ const SHOTS = [
   // The operator's settings.
   ["settings", "off", ALL, ALL],
   ["settings", "on", ["light"], ["dark"]],
+  ["settings", "paused", ["dark"], ["light"]],
   ["settings", "peer", ["dark"], ["light"]],
   ["settings", "wider", ["light"], ["dark"]],
   ["settings", "delete", ["dark"], ["light"]],

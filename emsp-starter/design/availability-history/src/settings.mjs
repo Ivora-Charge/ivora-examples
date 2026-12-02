@@ -25,7 +25,8 @@ const recording = (on) =>
       : `${facts([["Recording", "Off"]])}
         <p class="small muted">Nothing is recorded and drivers see no hints. This is how every deployment starts.</p>
         ${terms}
-        ${button("Turn on recording", { icon: "chart", go: "on" })}`,
+        ${button("Turn on recording", { icon: "chart", go: "on" })}
+        <p class="small muted">Recorded as ${ADMIN}. Turning it on needs an admin signed in by email; the shared admin secret can only turn it off.</p>`,
     { title: "Recording", icon: "chart" },
   );
 
@@ -40,8 +41,9 @@ const retention = card(
   `${number("raw", "Status changes", 7, "days", "2 to 90. Every single change, as received. No hint needs them once they are rolled up.")}
   ${number("rollup", "Roll-ups by hour and weekday", 8, "weeks", "4 to 26. What the busy-hours chart is drawn from.")}
   ${number("tariffs", "Price versions", 24, "months", "1 to 36, and at most 200 versions of one tariff.")}
+  ${number("budget", "Size budget", 250, "MB", "50 or more. Recording pauses while the store is larger, so it cannot fill the database it shares with payments.")}
   ${button("Save", { icon: "check" })}`,
-  { title: "How long it is kept", icon: "clock" },
+  { title: "How long it is kept, and how large", icon: "clock" },
 );
 
 const peerRow = (name, role, use, by, go) => `
@@ -60,16 +62,23 @@ const peers = card(
   { title: "Permitted use, by peer", icon: "shield" },
 );
 
-const stored = card(
-  `${facts([
-    ["Status changes", "412,300"],
-    ["Roll-up days", "286,000"],
-    ["Price versions", "1,140"],
-    ["Size", "About 96 MB"],
-    ["Last roll-up", "Today 04:12 UTC, nothing waiting"],
-  ])}
+const stored = (paused) =>
+  card(
+    `${facts([
+      ["Status changes", paused ? "1,206,800" : "412,300"],
+      ["Roll-up days", "286,000"],
+      ["Price versions", "1,140"],
+      ["Size", paused ? "262 MB of 250 MB" : "96 MB of 250 MB"],
+      ["Last roll-up", "Today 04:12 UTC, nothing waiting"],
+    ])}
   <p class="small muted">Counts only. No page of the admin shows, lists or downloads what is stored.</p>`,
-  { title: "Stored now", icon: "receipt" },
+    { title: "Stored now", icon: "receipt" },
+  );
+
+const paused = notice(
+  "warning",
+  "Recording is paused: the store is over its size budget",
+  "Nothing new has been recorded since 1 Dec 2026 at 09:40 UTC. Live status, today's prices and payments are not affected. Drivers keep the hints they have for 3 days. Shorten how long status changes are kept, set a peer whose chargers your drivers do not use to No history, or raise the budget. Recording starts again by itself, from a fresh reading of every charger.",
 );
 
 const USES = {
@@ -79,7 +88,7 @@ const USES = {
   ],
   none: [
     "No history",
-    "Record nothing from this peer. Its chargers keep their live status and today's price. What is already stored from it is deleted.",
+    "Record nothing from this peer. Its chargers keep their live status and today's price. What is already stored from it is deleted. This choice is kept if the peer is unregistered and registered again.",
   ],
   wider: [
     "Wider use",
@@ -160,7 +169,7 @@ const confirmDelete = card(
 const deleting = notice(
   "info",
   `Deleting the history of ${PEER}`,
-  `298,000 rows left; the scheduled job removes them in steps. Hints for its chargers are already off. Asked for by ${ADMIN} on 1 Dec 2026 at 14:12 UTC.`,
+  `298,000 rows left. Hints for its chargers are already off. This page removes the rest while it is open; closed, the scheduled job carries on, and all of it is gone by 4 Dec 2026 at 14:12 UTC at the latest. Asked for by ${ADMIN} on 1 Dec 2026 at 14:12 UTC.`,
 );
 
 const header = (brand, crumb, title, states) => `
@@ -175,6 +184,7 @@ export const settings = {
   states: [
     ["off", "Off (the default)"],
     ["on", "On"],
+    ["paused", "Paused (over budget)"],
     ["peer", "A peer"],
     ["wider", "Marking wider use"],
     ["delete", "Deleting"],
@@ -182,19 +192,21 @@ export const settings = {
   ],
   body: (brand) => `
 <div class="page wide">
-  ${header(brand, "Admin / Settings", "Availability and price history", "off on")}
+  ${header(brand, "Admin / Settings", "Availability and price history", "off on paused")}
   ${header(brand, "Admin / Peers", PEER, "peer wider delete deleting")}
   ${when("deleting", deleting)}
+  ${when("paused", paused)}
   <div class="cols">
     <div class="stack">
       ${when("off", recording(false))}
-      ${when("on", recording(true) + retention)}
+      ${when("on paused", recording(true) + retention)}
       ${when("peer delete deleting", permitted("drivers", button("Save", { icon: "check" })))}
       ${when("wider", permitted("wider", confirmWider))}
     </div>
     <div class="stack">
-      ${when("off on", peers)}
-      ${when("on", stored)}
+      ${when("off on paused", peers)}
+      ${when("on", stored(false))}
+      ${when("paused", stored(true))}
       ${when("peer wider", pulls + remove)}
       ${when("delete", confirmDelete)}
       ${when("deleting", pulls)}
