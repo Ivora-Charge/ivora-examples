@@ -35,6 +35,9 @@ type PeerRow = {
   hub_push_mode?: Peer["hubPushMode"];
   /** Absent before the 202611250001 migration. */
   push_gen?: number | string;
+  /** Absent before the 202612020001 migration. */
+  guest_token_push?: boolean | null;
+  guest_token_type?: "AD_HOC_USER" | "APP_USER";
   token_ciphertext: string | null;
   rev: number;
   created_at: string;
@@ -56,6 +59,8 @@ const toPeer = (r: PeerRow): Peer => ({
   // Before the 202611240001 migration there is no column: every hub pushes per party.
   hubPushMode: r.hub_push_mode ?? "per_party",
   pushGen: r.push_gen === undefined ? null : Number(r.push_gen),
+  guestTokenPush: r.guest_token_push ?? null,
+  guestTokenType: r.guest_token_type ?? "AD_HOC_USER",
   tokenCiphertext: r.token_ciphertext,
   rev: Number(r.rev),
   createdAt: r.created_at,

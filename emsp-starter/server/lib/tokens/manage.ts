@@ -1,5 +1,6 @@
 import "server-only";
 import { brand } from "@/brand";
+import { isGuestRef } from "@/lib/guests/ref";
 import { ourParty } from "@/lib/ocpi/identity";
 import {
   isWhitelistType,
@@ -78,6 +79,10 @@ function driverRef(input: string): string {
     throw new TokenError(
       "Driver reference must be 1 to 64 printable characters without spaces.",
     );
+  // A guest is not an account: it gets one token per charge from its start, never an
+  // app token or a card from here.
+  if (isGuestRef(ref))
+    throw new TokenError("A guest has no account tokens.");
   return ref;
 }
 
@@ -217,6 +222,9 @@ export async function addRfidCard(
   return { token, pushes };
 }
 
+/** What may be done to a guest token here: close it, never open it. */
+const GUEST_TOKEN_ACTIONS = new Set(["token.block", "token.expire"]);
+
 /**
  * Reads, changes and writes a token with compare-and-swap, then pushes the changed
  * fields. `change` returns the patch, or null when there is nothing to change.
@@ -233,6 +241,10 @@ async function changeToken(
   for (let i = 0; i < MAX_ATTEMPTS; i++) {
     const held = await deps.tokens.getToken(key, type);
     if (!held) throw new TokenError("No such token.");
+    // A guest token may be blocked or expired, never opened up: it stays whitelist
+    // NEVER and valid only while its own charge is.
+    if (isGuestRef(held.driverRef) && !GUEST_TOKEN_ACTIONS.has(action))
+      throw new TokenError("A guest token changes only with its charge.");
     const patch = change(held);
     if (!patch) return { token: held, pushes: [] };
     const now = deps.now?.() ?? new Date();

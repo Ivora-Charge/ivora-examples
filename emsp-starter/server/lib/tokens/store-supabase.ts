@@ -176,6 +176,8 @@ export class SupabaseTokenStore implements TokenStore {
 
   async page({ dateFrom, dateTo, offset, limit }: PageQuery) {
     const filters = [
+      // The Tokens Sender lists no guest token (emsp_tokens_count leaves them out too).
+      `driver_ref=not.like.${enc("guest:*")}`,
       dateFrom ? `last_updated=gte.${enc(dateFrom)}` : "",
       dateTo ? `last_updated=lt.${enc(dateTo)}` : "",
     ]

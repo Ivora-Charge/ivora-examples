@@ -1,4 +1,5 @@
 import "server-only";
+import { isGuestRef } from "@/lib/guests/ref";
 import { linkSession } from "@/lib/commands/manage";
 import type { CommandStore } from "@/lib/commands/store";
 import { OcpiProblem } from "@/lib/ocpi/errors";
@@ -165,7 +166,11 @@ async function emit(event: SessionEvent, deps: SessionDeps) {
   await emitSessionEvent(event);
 }
 
-/** The driver of a token we issued, by its uid and type. */
+/**
+ * The driver of an account's token we issued, by its uid and type. Never a guest: a
+ * guest's session links only through its own start (authorization_reference), so a
+ * guest token seen on a session that is not its start's links nobody.
+ */
 async function tokenDriver(
   t: CdrToken,
   deps: SessionDeps,
@@ -175,9 +180,9 @@ async function tokenDriver(
   )
     return null;
   if (t.type !== "APP_USER" && t.type !== "RFID") return null;
-  return (
-    (await deps.tokens.getToken(t.uid.toUpperCase(), t.type))?.driverRef ?? null
-  );
+  const ref =
+    (await deps.tokens.getToken(t.uid.toUpperCase(), t.type))?.driverRef ?? null;
+  return ref && !isGuestRef(ref) ? ref : null;
 }
 
 /**

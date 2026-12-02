@@ -2,6 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { MemoryPeerStore, type PeerStore } from "@/lib/ocpi/store";
 import type { WhitelistType } from "@/lib/ocpi/token-objects";
+import { isGuestRef } from "@/lib/guests/ref";
 import { tokenReceivers } from "./push";
 
 /**
@@ -15,7 +16,13 @@ import { tokenReceivers } from "./push";
  * push clears that; a failed one (or a server that died before pushing) leaves it for
  * the retry job, which sends the token's current version.
  */
-export type DriverTokenType = "APP_USER" | "RFID";
+/**
+ * APP_USER and RFID are accounts' tokens. AD_HOC_USER is a guest charge's one-time token
+ * (lib/guests/token.ts), whose driver reference is `guest:<id>`; a guest token may also be
+ * APP_USER at a hub that refuses AD_HOC_USER. Guest tokens are never owed to the push
+ * outbox and never listed by the Tokens Sender.
+ */
+export type DriverTokenType = "APP_USER" | "RFID" | "AD_HOC_USER";
 export type TokenStatus = "active" | "blocked" | "expired";
 
 export type DriverToken = {
@@ -111,7 +118,10 @@ export interface TokenStore {
     patch: TokenPatch,
     expectedRevision: string,
   ): Promise<DriverToken | null>;
-  /** Tokens with last_updated in [dateFrom, dateTo), oldest first, and how many in all. */
+  /**
+   * Tokens with last_updated in [dateFrom, dateTo), oldest first, and how many in all:
+   * what the Tokens Sender lists. Never a guest token.
+   */
   page(query: PageQuery): Promise<TokenPage>;
   /** Active tokens whose expiresAt has passed, at most `limit`. */
   listExpired(now: string, limit: number): Promise<DriverToken[]>;
@@ -189,6 +199,8 @@ export class MemoryTokenStore implements TokenStore {
     peers: { id: string; gen: number }[],
     dueAt?: string,
   ) {
+    // Like the database's trigger: a guest token is never owed to every peer.
+    if (isGuestRef(t.driverRef)) return;
     const due = dueAt ? ms(dueAt) : ms(t.lastUpdated) + FIRST_PUSH_GRACE_MS;
     for (const { id: peerId, gen } of peers) {
       const key = `${peerId}:${t.id}`;
@@ -218,10 +230,12 @@ export class MemoryTokenStore implements TokenStore {
     for (const held of this.tokens.values()) {
       if (held.uid === t.uid && held.type === t.type) return null;
       // Like the database's unique indexes: one APP_USER per driver, one contract per driver.
+      // A guest has one token per charge, so guests are left out of the first.
       if (
         t.type === "APP_USER" &&
         held.type === "APP_USER" &&
-        (held.driverRef === t.driverRef || held.contractId === t.contractId)
+        ((held.driverRef === t.driverRef && !isGuestRef(t.driverRef)) ||
+          held.contractId === t.contractId)
       )
         throw new Error("duplicate driver or contract");
     }
@@ -272,6 +286,7 @@ export class MemoryTokenStore implements TokenStore {
     const all = [...this.tokens.values()]
       .filter(
         (t) =>
+          !isGuestRef(t.driverRef) &&
           (!dateFrom || ms(t.lastUpdated) >= ms(dateFrom)) &&
           (!dateTo || ms(t.lastUpdated) < ms(dateTo)),
       )

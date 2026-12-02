@@ -72,6 +72,18 @@ export type Peer = {
    * database without the 202611250001 migration.
    */
   pushGen: number | null;
+  /**
+   * Guest charging (lib/guests/token.ts): push a charge's one-time guest token to this
+   * peer before START_SESSION and wait for it to land. Null or absent: by role (on for
+   * a roaming hub, off for a direct CPO); true or false: an admin's choice. Absent on a
+   * database without the 202612020001 migration.
+   */
+  guestTokenPush?: boolean | null;
+  /**
+   * The type of a guest token at this peer: AD_HOC_USER, or APP_USER where a hub
+   * refuses AD_HOC_USER. Absent: AD_HOC_USER.
+   */
+  guestTokenType?: "AD_HOC_USER" | "APP_USER";
   /** The token we send to the peer, encrypted (tokens.ts). Never leaves the server. */
   tokenCiphertext: string | null;
   /**

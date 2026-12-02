@@ -3,6 +3,7 @@ import { expireCommands } from "@/lib/commands/manage";
 import { commandStore } from "@/lib/commands/registry";
 import { locationStore } from "@/lib/locations/registry";
 import { installDriverAppListeners } from "@/lib/driver-app/listen";
+import { guestRetention } from "@/lib/guests/settings";
 import { paymentDeps } from "@/lib/payments/registry";
 import { sweepPayments } from "@/lib/payments/settle";
 import { recordJobRun } from "@/lib/setup/log";
@@ -51,6 +52,11 @@ function authorised(header: string | null): boolean {
  *    still pending that long after their start ended, and marks expired holds (at most
  *    100 of each per call). Session events do this as CDRs arrive; this catches what
  *    they missed.
+ *
+ * 5. Guest data: the retention pass of guest charging (lib/guests/settings.ts, README
+ *    "Guest charging"). It deletes guests that never had a hold after 7 days and clears
+ *    secrets, emails and hashes on their schedule; payments and every other record of
+ *    money stay. Safe to run as often as the job runs, and a no-op before the migration.
  *
  * A failure of one job does not stop the others.
  *
@@ -141,6 +147,13 @@ export async function GET(request: Request) {
     ok = false;
     failed("payment sweep", e);
   }
+  let guests: unknown;
+  try {
+    guests = await guestRetention(startedAt);
+  } catch (e) {
+    ok = false;
+    failed("guest retention", e);
+  }
   await recordJobRun({ peers: peerStore() }, { ok, startedAt, sweptBefore });
   return Response.json(
     ok
@@ -151,6 +164,7 @@ export async function GET(request: Request) {
           tokens,
           commands: { ended: commands },
           payments,
+          guests,
         }
       : {
           error: "Something went wrong",
@@ -159,6 +173,7 @@ export async function GET(request: Request) {
           tokens,
           commands: { ended: commands },
           payments,
+          guests,
         },
     { status: ok ? 200 : 500, headers: NO_STORE },
   );

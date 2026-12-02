@@ -1,4 +1,5 @@
 import "server-only";
+import { isGuestRef } from "@/lib/guests/ref";
 
 /**
  * Driver accounts and admin roles.
@@ -131,6 +132,7 @@ export class MemoryAccountStore implements AccountStore {
   readonly admins = new Map<string, AdminRole>();
 
   async getDriver(id: string) {
+    if (isGuestRef(id)) return null;
     const d = this.drivers.get(id);
     return d ? structuredClone(d) : null;
   }

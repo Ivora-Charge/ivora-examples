@@ -7,6 +7,7 @@ import type { Peer, PeerStore } from "@/lib/ocpi/store";
 import type { Token } from "@/lib/ocpi/token-objects";
 import { decryptToken } from "@/lib/ocpi/tokens";
 import { ocpiTimestamp, type Party } from "@/lib/ocpi/types";
+import { isGuestRef } from "@/lib/guests/ref";
 import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
 import type { DriverToken, TokenStore } from "./store";
@@ -138,7 +139,7 @@ async function send(
   peer: Peer,
   t: DriverToken,
   change: TokenChange,
-  deps: PushDeps,
+  deps: Pick<PushDeps, "client">,
   now: Date,
 ) {
   const url = tokensReceiver(peer)!;
@@ -218,16 +219,55 @@ async function pushTo(
   }
 }
 
-/** Pushes a change of `t` to every peer with a tokens Receiver, at once. */
+/**
+ * Pushes a change of `t` to every peer with a tokens Receiver, at once. Never a guest
+ * token: those go to one peer only, by pushTokenToPeer (lib/guests/token.ts).
+ */
 export async function pushToken(
   t: DriverToken,
   change: TokenChange,
   deps: PushDeps,
 ): Promise<PushOutcome[]> {
-  if (isDemo()) return [];
+  if (isDemo() || isGuestRef(t.driverRef)) return [];
   const now = deps.now?.() ?? new Date();
   const peers = await tokenReceivers(deps.peers);
   return Promise.all(peers.map((p) => pushTo(p, t, change, deps, now)));
+}
+
+/**
+ * Sends one change of `t` to `peer` only, and waits for it: no outbox row is written or
+ * cleared, and no other peer is told. For a guest token, which goes to the one peer its
+ * start is at (and only when that peer needs it before the start). Throws nothing:
+ * the outcome says whether it landed.
+ */
+export async function pushTokenToPeer(
+  peer: Peer,
+  t: DriverToken,
+  change: TokenChange,
+  deps: Omit<PushDeps, "tokens">,
+): Promise<PushOutcome> {
+  if (isDemo())
+    return { peerId: peer.id, label: peer.label, ok: false, error: "demo mode" };
+  if (
+    peer.status !== "registered" ||
+    !peer.tokenCiphertext ||
+    !tokensReceiver(peer) ||
+    recipients(peer).length === 0
+  )
+    return {
+      peerId: peer.id,
+      label: peer.label,
+      ok: false,
+      error: "The peer has no tokens Receiver to push to.",
+    };
+  const now = deps.now?.() ?? new Date();
+  try {
+    await send(peer, t, change, deps, now);
+    return { peerId: peer.id, label: peer.label, ok: true };
+  } catch (e) {
+    console.error(`Token push to peer ${peer.id} failed: ${logText(e)}`);
+    return { peerId: peer.id, label: peer.label, ok: false, error: errorText(e) };
+  }
 }
 
 export type RetryReport = { sent: number; failed: number; dropped: number };
@@ -251,7 +291,9 @@ export async function retryPendingPushes(
   for (const p of due) {
     const peer = peers.get(p.peerId);
     const t = await deps.tokens.getTokenById(p.tokenId);
-    if (!peer || !t) {
+    // A guest token is never owed through the outbox (the trigger skips it); a row
+    // that names one anyway is dropped, never sent.
+    if (!peer || !t || isGuestRef(t.driverRef)) {
       // Cleared whatever version it was owed, in any push generation (null: no
       // generation check, so this works before the 202611250001 migration too).
       await deps.tokens.pushSucceeded(

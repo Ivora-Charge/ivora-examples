@@ -26,6 +26,7 @@ import type { Peer, PeerStore } from "@/lib/ocpi/store";
 import { decryptToken } from "@/lib/ocpi/tokens";
 import { sameParty, type Party } from "@/lib/ocpi/types";
 import { ocpiUrls } from "@/lib/server/config";
+import { isGuestRef } from "@/lib/guests/ref";
 import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
 import { toOcpiToken, tokenValid } from "@/lib/tokens/push";
@@ -669,6 +670,10 @@ export async function startSession(
   deps: CommandDeps,
 ): Promise<CommandOutcome> {
   const ref = driverRef(input.driverRef);
+  // An account's start, with the account's app token. A guest starts only through the
+  // guest charge flow, with its charge's own token and an on-session hold: never here.
+  if (isGuestRef(ref))
+    throw new CommandError("Sign in to the app to charge.", 403);
   const reqId = requestId(input.requestId);
   const key = parseLocationAppId(input.locationId.trim());
   if (!key) throw new CommandError("Unknown location.", 404);
