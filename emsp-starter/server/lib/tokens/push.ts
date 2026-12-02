@@ -294,10 +294,11 @@ const reachable = (peer: Peer) =>
  * Sends one change of guest token `t` to its start's peer alone, addressed by the route
  * stored on its charge (never by the peer's current push mode), and waits. After it
  * lands the token is read again, and a newer version (the token ended meanwhile) goes
- * out too. With `queue` (every push after the start's own), a failure is recorded in
- * the outbox for the retry job, and a landed push clears what the peer is owed; without
- * it (the push before the start, which is never retried later) a failure is only
- * returned. Never another peer. Throws nothing.
+ * out too. A landed push clears what the peer is owed up to the version it carried.
+ * With `queue` (every push after the start's own), a failure is recorded in the outbox
+ * for the retry job; without it (the push before the start, which is never retried
+ * later) a failure of that push is only returned, but a failed follow-up of a newer
+ * version is recorded. Never another peer. Throws nothing.
  */
 export async function pushGuestToken(
   peer: Peer,
@@ -334,13 +335,15 @@ export async function pushGuestToken(
       sent = latest;
       await send(peer, sent, { method: "PUT" }, deps, now, addr.to, addr.toHub);
     }
-    // No generation check: a guest token goes by its stored route, whatever the mode.
-    if (queue)
-      await deps.tokens.pushSucceeded(peer.id, t.id, sent.lastUpdated, null);
+    // Clears what the peer is owed up to the version sent (a newer one stays owed). No
+    // generation check: a guest token goes by its stored route, whatever the mode.
+    await deps.tokens.pushSucceeded(peer.id, t.id, sent.lastUpdated, null);
     return { peerId: peer.id, label: peer.label, ok: true };
   } catch (e) {
     const error = e instanceof GuestPushError ? e.message : errorText(e);
-    if (queue)
+    // A follow-up (a newer version: the token ended while the push before the start
+    // was under way) is a later push: it stays owed until it lands, like the end's own.
+    if (queue || sent !== t)
       await deps.tokens.pushFailed({
         peerId: peer.id,
         tokenId: t.id,

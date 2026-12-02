@@ -929,6 +929,56 @@ describe("the guest token", () => {
     expect(rec.sent).toHaveLength(1);
   });
 
+  it("a charge that ends while its push before the start is under way: the newer version follows, owed until it lands", async () => {
+    const hub = hubPeer("per_party");
+    const { command, token } = await guestStart(
+      hub,
+      (await newGuest()).guest.id,
+      { party: CPB },
+    );
+    let calls = 0;
+    const rec = recorder(async () => {
+      calls++;
+      if (calls === 1) {
+        // The charge ends meanwhile, and its own invalid push lands at once.
+        const held = tokens.tokens.get(token.id)!;
+        const ended = (await tokens.updateToken(
+          token.id,
+          {
+            status: "expired",
+            lastUpdated: new Date(
+              Date.parse(held.lastUpdated) + 1000,
+            ).toISOString(),
+          },
+          held.revision,
+        ))!;
+        await tokens.pushSucceeded(hub.id, token.id, ended.lastUpdated, null);
+        return ok();
+      }
+      return new Response("down", { status: 503 });
+    });
+    const res = await pushGuestTokenBeforeStart(
+      { commandId: command.id, peer: hub, party: CPB },
+      {
+        tokens,
+        peers,
+        guests,
+        client: { retries: 0, transport: rec.transport },
+      },
+    );
+    expect(res.ok).toBe(false);
+    // The valid PUT, then the ended version, which failed: owed to the hub.
+    expect(rec.sent.map((r) => r.body?.valid)).toEqual([true, false]);
+    expect([...tokens.pushes.values()]).toEqual([
+      expect.objectContaining({
+        peerId: hub.id,
+        tokenId: token.id,
+        tokenLastUpdated: tokens.tokens.get(token.id)!.lastUpdated,
+        attempts: 1,
+      }),
+    ]);
+  });
+
   it("sends nothing valid for a token that has ended, and nothing in demo mode, where the start goes on", async () => {
     const hub = hubPeer("per_party");
     const rec = recorder();
