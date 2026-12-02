@@ -5,6 +5,8 @@ import { SupabaseGuestStore } from "@/lib/guests/store-supabase";
 import { saveGuestSettings } from "@/lib/guests/settings";
 import { SupabaseTokenStore } from "@/lib/tokens/store-supabase";
 import type { NewDriverToken } from "@/lib/tokens/store";
+import type { GuestPushRoute, NewGuestCharge } from "@/lib/guests/store";
+import { SupabasePeerStore } from "@/lib/ocpi/store-supabase";
 import { asRole, migratedDatabase } from "./support/pglite";
 import { pgliteRest } from "./support/pglite-rest";
 
@@ -104,6 +106,7 @@ async function guestStart(
     paymentUpdatedAt?: string;
     commandUpdatedAt?: string;
     review?: string | null;
+    peer?: string;
   } = {},
 ): Promise<{ commandId: string; paymentId: string | null }> {
   const {
@@ -117,7 +120,7 @@ async function guestStart(
     [
       `guest:${guestId}`,
       `req-${randomUUID()}`,
-      PEER,
+      o.peer ?? PEER,
       o.status ?? "succeeded",
       o.commandUpdatedAt ?? new Date().toISOString(),
     ],
@@ -144,6 +147,45 @@ async function guestStart(
     paymentId = p.id;
   }
   return { commandId: c.id, paymentId };
+}
+
+/**
+ * A guest charge with its own token, as the guest start's first step makes it: the
+ * token first, then the charge with the push plan fixed on it.
+ */
+async function addCharge(
+  c: Omit<
+    NewGuestCharge,
+    "tokenId" | "tokenType" | "tokenPushRequired" | "tokenPushRoute"
+  >,
+  when: string,
+  plan: { push: boolean; route: GuestPushRoute | null } = {
+    push: false,
+    route: null,
+  },
+) {
+  const t = await tokens.insertToken(
+    token({ driverRef: `guest:${c.guestId}` }),
+  );
+  const charge = await guests.insertCharge(
+    {
+      ...c,
+      tokenId: t!.id,
+      tokenType: "AD_HOC_USER",
+      tokenPushRequired: plan.push,
+      tokenPushRoute: plan.route,
+    },
+    when,
+  );
+  return { charge, token: t! };
+}
+
+/** The retention pass, as if it had not run today. */
+async function retention() {
+  await db.query(
+    "update public.emsp_guest_settings set retention_ran_at = null",
+  );
+  return guests.retention(new Date().toISOString());
 }
 
 describe("guest tokens in emsp_tokens", () => {
@@ -277,6 +319,179 @@ describe("guest tokens in emsp_tokens", () => {
       [HUB],
     );
     expect(again.map((r) => r.token_id)).not.toContain(guestToken!.id);
+  });
+
+  it("owes a guest token's changes to its charge's peer alone, once the push before the start began", async () => {
+    const g = await guests.createGuest({
+      secretHash: "p".repeat(43),
+      clientHash: null,
+      now: new Date().toISOString(),
+    });
+    const { commandId } = await guestStart(g.id, {
+      payment: "held",
+      status: "claimed",
+      peer: HUB,
+    });
+    const { token: t } = await addCharge(
+      { commandId, guestId: g.id },
+      new Date().toISOString(),
+      { push: true, route: "hub" },
+    );
+    const peersOwed = async () =>
+      (
+        await db.query<{ peer_id: string }>(
+          "select peer_id from public.emsp_token_pushes where token_id = $1",
+          [t.id],
+        )
+      ).rows.map((r) => r.peer_id);
+    // Not pushed yet: a change is owed to nobody.
+    let held = (await tokens.getTokenById(t.id))!;
+    held = (await tokens.updateToken(
+      t.id,
+      {
+        status: "active",
+        lastUpdated: new Date(Date.now() + 1000).toISOString(),
+      },
+      held.revision,
+    ))!;
+    expect(await peersOwed()).toEqual([]);
+    // The push before the start begins (and gets no answer): the end is owed to the hub.
+    await guests.markTokenPushAttempt(commandId, new Date().toISOString());
+    const ended = await tokens.updateToken(
+      t.id,
+      {
+        status: "expired",
+        lastUpdated: new Date(Date.now() + 2000).toISOString(),
+      },
+      held.revision,
+    );
+    expect(ended?.status).toBe("expired");
+    expect(await peersOwed()).toEqual([HUB]);
+    // The hub's mode switch neither owes it again nor elsewhere; nor the old catch-up.
+    await db.query("delete from public.emsp_token_pushes where token_id = $1", [
+      t.id,
+    ]);
+    for (const mode of ["per_party", "hub"]) {
+      const {
+        rows: [peer],
+      } = await db.query<{ rev: number }>(
+        "select rev from public.emsp_ocpi_peers where id = $1",
+        [HUB],
+      );
+      await asRole(db, "service_role", () =>
+        db.query(
+          "select * from public.emsp_ocpi_hub_set_push_mode($1, $2, $3, now(), 'test')",
+          [HUB, mode, peer.rev],
+        ),
+      );
+    }
+    await asRole(db, "service_role", () =>
+      db.query("select * from public.emsp_token_owe_active($1, now())", [PEER]),
+    );
+    expect(await peersOwed()).toEqual([]);
+  });
+
+  it("keeps one APP_USER per account contract, leaving guest tokens out", async () => {
+    const contractId = "NLABCC" + randomUUID().slice(0, 8).toUpperCase();
+    await tokens.insertToken(
+      token({
+        type: "APP_USER",
+        driverRef: randomUUID(),
+        whitelist: "ALLOWED",
+        contractId,
+      }),
+    );
+    expect(
+      await tokens.insertToken(
+        token({
+          type: "APP_USER",
+          driverRef: `guest:${randomUUID()}`,
+          contractId,
+        }),
+      ),
+    ).not.toBeNull();
+    await expect(
+      tokens.insertToken(
+        token({
+          type: "APP_USER",
+          driverRef: randomUUID(),
+          whitelist: "ALLOWED",
+          contractId,
+        }),
+      ),
+    ).rejects.toThrow();
+  });
+
+  it("saves a peer's guest token settings by compare-and-set on its revision, audited", async () => {
+    const store = new SupabasePeerStore(
+      "https://db.example.test",
+      "key",
+      pgliteRest(db),
+    );
+    const before = (await store.getPeer(PEER))!;
+    const saved = await store.setGuestTokenSettings({
+      peerId: PEER,
+      push: true,
+      type: "APP_USER",
+      ifRev: before.rev,
+      actor: "admin",
+    });
+    expect(saved).toMatchObject({
+      guestTokenPush: true,
+      guestTokenType: "APP_USER",
+      rev: before.rev + 1,
+    });
+    const { rows } = await db.query<{ actor: string; details: unknown }>(
+      "select actor, details from public.emsp_audit_log where action = 'ocpi.peer.guest_token_set' and subject_id = $1",
+      [PEER],
+    );
+    expect(rows).toEqual([
+      {
+        actor: "admin",
+        details: {
+          from: { guest_token_push: null, guest_token_type: "AD_HOC_USER" },
+          to: { guest_token_push: true, guest_token_type: "APP_USER" },
+        },
+      },
+    ]);
+    // A stale revision writes nothing.
+    expect(
+      await store.setGuestTokenSettings({
+        peerId: PEER,
+        push: null,
+        type: "AD_HOC_USER",
+        ifRev: before.rev,
+        actor: "admin",
+      }),
+    ).toBeNull();
+    // Back to the defaults.
+    expect(
+      await store.setGuestTokenSettings({
+        peerId: PEER,
+        push: null,
+        type: "AD_HOC_USER",
+        ifRev: before.rev + 1,
+        actor: "admin",
+      }),
+    ).toMatchObject({ guestTokenPush: null, guestTokenType: "AD_HOC_USER" });
+    await expect(
+      store.setGuestTokenSettings({
+        peerId: PEER,
+        push: null,
+        type: "RFID" as never,
+        ifRev: before.rev + 2,
+        actor: "admin",
+      }),
+    ).rejects.toThrow();
+    for (const role of ["anon", "authenticated"] as const)
+      await expect(
+        asRole(db, role, () =>
+          db.query(
+            "select * from public.emsp_ocpi_peer_set_guest_token($1, 0, null, 'AD_HOC_USER', 'x')",
+            [PEER],
+          ),
+        ),
+      ).rejects.toThrow();
   });
 
   it("gives a peer the guest token settings: by role, AD_HOC_USER", async () => {
@@ -549,7 +764,7 @@ describe("retention", () => {
       status: "hold_failed",
       payment: "failed",
     });
-    await guests.insertCharge({ commandId, guestId: old.id }, ago(8));
+    await addCharge({ commandId, guestId: old.id }, ago(8));
     const fresh = await guests.createGuest({
       secretHash: randomUUID().replace(/-/g, "").padEnd(43, "y"),
       clientHash: null,
@@ -561,10 +776,7 @@ describe("retention", () => {
       now: ago(8),
     });
     const held = await guestStart(paid.id, { payment: "held" });
-    await guests.insertCharge(
-      { commandId: held.commandId, guestId: paid.id },
-      ago(8),
-    );
+    await addCharge({ commandId: held.commandId, guestId: paid.id }, ago(8));
     const open = await guests.createGuest({
       secretHash: randomUUID().replace(/-/g, "").padEnd(43, "w"),
       clientHash: null,
@@ -574,12 +786,9 @@ describe("retention", () => {
       status: "claimed",
       payment: "pending",
     });
-    await guests.insertCharge(
-      { commandId: claimed.commandId, guestId: open.id },
-      ago(8),
-    );
+    await addCharge({ commandId: claimed.commandId, guestId: open.id }, ago(8));
 
-    const report = await guests.retention(new Date().toISOString());
+    const report = await retention();
     expect(report!.guestsDeleted).toBeGreaterThanOrEqual(1);
     expect(await guests.getGuest(old.id)).toBeNull();
     expect(await guests.getChargeById(commandId)).toBeNull();
@@ -604,7 +813,7 @@ describe("retention", () => {
       payment: "captured",
       paymentUpdatedAt: ago(31),
     });
-    await guests.insertCharge(
+    await addCharge(
       {
         commandId: settled.commandId,
         guestId: g.id,
@@ -622,7 +831,7 @@ describe("retention", () => {
       payment: "captured",
       paymentUpdatedAt: ago(10),
     });
-    await guests.insertCharge(
+    await addCharge(
       {
         commandId: r.commandId,
         guestId: recent.id,
@@ -631,7 +840,7 @@ describe("retention", () => {
       ago(60),
     );
 
-    await guests.retention(new Date().toISOString());
+    await retention();
     const after = await guests.getGuest(g.id);
     expect(after).toMatchObject({ secretHash: null, clientHash: null });
     expect(after!.secretClearedAt).not.toBeNull();
@@ -656,7 +865,7 @@ describe("retention", () => {
       paymentUpdatedAt: ago(40),
       review: "cdr_above_hold",
     });
-    await guests.insertCharge(
+    await addCharge(
       {
         commandId: review.commandId,
         guestId: g.id,
@@ -668,7 +877,7 @@ describe("retention", () => {
       status: "hold_failed",
       payment: "failed",
     });
-    await guests.insertCharge(
+    await addCharge(
       {
         commandId: noHold.commandId,
         guestId: g.id,
@@ -676,11 +885,54 @@ describe("retention", () => {
       },
       ago(8),
     );
-    await guests.retention(new Date().toISOString());
+    await retention();
     expect((await guests.getChargeById(review.commandId))!.email).toBe(
       "review@example.com",
     );
     expect((await guests.getChargeById(noHold.commandId))!.email).toBeNull();
+  });
+
+  it("runs once a day, and keeps a guest whose token still owes a push", async () => {
+    const g = await guests.createGuest({
+      secretHash: randomUUID().replace(/-/g, "").padEnd(43, "q"),
+      clientHash: null,
+      now: ago(8),
+    });
+    const { commandId } = await guestStart(g.id, {
+      status: "hold_failed",
+      payment: "failed",
+    });
+    const { token: t } = await addCharge({ commandId, guestId: g.id }, ago(8), {
+      push: true,
+      route: "direct",
+    });
+    await db.query(
+      `insert into public.emsp_token_pushes (peer_id, token_id, token_last_updated, next_attempt_at)
+       values ($1, $2, now(), now())`,
+      [PEER, t.id],
+    );
+    expect(await retention()).toMatchObject({ ran: true });
+    expect(await guests.getGuest(g.id)).not.toBeNull();
+    // Within 23 hours of that run: nothing, even with the push landed.
+    await db.query("delete from public.emsp_token_pushes where token_id = $1", [
+      t.id,
+    ]);
+    expect(await guests.retention(new Date().toISOString())).toEqual({
+      ran: false,
+      guestsDeleted: 0,
+      secretsCleared: 0,
+      emailsCleared: 0,
+      clientHashesCleared: 0,
+      fingerprintsCleared: 0,
+    });
+    expect(await guests.getGuest(g.id)).not.toBeNull();
+    // A day later it runs again.
+    expect(
+      await guests.retention(
+        new Date(Date.now() + 24 * 3600_000).toISOString(),
+      ),
+    ).toMatchObject({ ran: true });
+    expect(await guests.getGuest(g.id)).toBeNull();
   });
 
   it("clears card fingerprint hashes after 180 days", async () => {
@@ -690,15 +942,12 @@ describe("retention", () => {
       now: ago(200),
     });
     const s = await guestStart(g.id, { payment: "captured" });
-    await guests.insertCharge(
-      { commandId: s.commandId, guestId: g.id },
-      ago(181),
-    );
+    await addCharge({ commandId: s.commandId, guestId: g.id }, ago(181));
     await db.query(
       "update public.emsp_guest_charges set fingerprint_hash = $2 where command_id = $1",
       [s.commandId, "f".repeat(43)],
     );
-    await guests.retention(new Date().toISOString());
+    await retention();
     expect(
       (await guests.getChargeById(s.commandId))!.fingerprintHash,
     ).toBeNull();
@@ -718,10 +967,7 @@ describe("the guest store over the Data API", () => {
       now: new Date().toISOString(),
     });
     const { commandId } = await guestStart(a.id, { payment: "held" });
-    await guests.insertCharge(
-      { commandId, guestId: a.id },
-      new Date().toISOString(),
-    );
+    await addCharge({ commandId, guestId: a.id }, new Date().toISOString());
     expect(await guests.getCharge(a.id, commandId)).not.toBeNull();
     expect(await guests.getCharge(b.id, commandId)).toBeNull();
     expect(await guests.listCharges(b.id, 20)).toEqual([]);
@@ -730,36 +976,81 @@ describe("the guest store over the Data API", () => {
     ).toEqual([commandId]);
     // One charge per start.
     expect(
-      await guests.insertCharge(
-        { commandId, guestId: b.id },
-        new Date().toISOString(),
-      ),
+      (await addCharge({ commandId, guestId: b.id }, new Date().toISOString()))
+        .charge,
     ).toBeNull();
   });
 
-  it("sets a charge's token once and finds the charge by it", async () => {
+  it("makes a charge with its token and push plan, one token per charge, and finds the charge by it", async () => {
     const g = await guests.createGuest({
       secretHash: "3".repeat(43),
       clientHash: null,
       now: new Date().toISOString(),
     });
     const { commandId } = await guestStart(g.id, { payment: "held" });
-    await guests.insertCharge(
+    const { charge, token: t } = await addCharge(
       { commandId, guestId: g.id },
       new Date().toISOString(),
+      { push: true, route: "per_party" },
     );
-    const t = await tokens.insertToken(token({ driverRef: `guest:${g.id}` }));
+    expect(charge).toMatchObject({
+      tokenId: t.id,
+      tokenType: "AD_HOC_USER",
+      tokenPushRequired: true,
+      tokenPushRoute: "per_party",
+      tokenPushAt: null,
+      tokenPushedAt: null,
+    });
+    expect((await guests.getChargeByToken(t.id))?.commandId).toBe(commandId);
+    // The pushed stamp needs the attempt first; the attempt is kept once set.
+    await guests.markTokenPushed(commandId, new Date().toISOString());
+    expect((await guests.getChargeById(commandId))!.tokenPushedAt).toBeNull();
+    const first = new Date(Date.now() - 5000).toISOString();
+    await guests.markTokenPushAttempt(commandId, first);
+    await guests.markTokenPushAttempt(commandId, new Date().toISOString());
+    await guests.markTokenPushed(commandId, new Date().toISOString());
+    const after = (await guests.getChargeById(commandId))!;
+    expect(after.tokenPushAt).toBe(first);
+    expect(after.tokenPushedAt).not.toBeNull();
+    // Another start may not take the same token; a charge needs one.
+    const two = await guestStart(g.id, { payment: "held" });
+    await expect(
+      guests.insertCharge(
+        {
+          commandId: two.commandId,
+          guestId: g.id,
+          tokenId: t.id,
+          tokenType: "AD_HOC_USER",
+          tokenPushRequired: false,
+          tokenPushRoute: null,
+        },
+        new Date().toISOString(),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      db.query(
+        `insert into public.emsp_guest_charges (command_id, guest_id, token_type, token_push_required)
+         values ($1, $2, 'AD_HOC_USER', false)`,
+        [two.commandId, g.id],
+      ),
+    ).rejects.toThrow();
+    // A push needs its route; no route without a push; no attempt without a push.
     const other = await tokens.insertToken(
       token({ driverRef: `guest:${g.id}` }),
     );
-    const now = new Date().toISOString();
-    expect(
-      await guests.setChargeToken(commandId, t!.id, "AD_HOC_USER", now),
-    ).toMatchObject({ tokenId: t!.id, tokenType: "AD_HOC_USER" });
-    expect(
-      await guests.setChargeToken(commandId, other!.id, "AD_HOC_USER", now),
-    ).toBeNull();
-    expect((await guests.getChargeByToken(t!.id))?.commandId).toBe(commandId);
+    for (const [required, route, at] of [
+      [true, null, null],
+      [false, "direct", null],
+      [false, null, "now()"],
+    ] as const)
+      await expect(
+        db.query(
+          `insert into public.emsp_guest_charges
+             (command_id, guest_id, token_id, token_type, token_push_required, token_push_route, token_push_at)
+           values ($1, $2, $3, 'AD_HOC_USER', $4, $5, ${at ?? "null"})`,
+          [two.commandId, g.id, other!.id, required, route],
+        ),
+      ).rejects.toThrow();
   });
 
   it("counts new guests per client and in total", async () => {

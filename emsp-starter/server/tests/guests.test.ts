@@ -453,7 +453,10 @@ function recorder(answer: () => Response | Promise<Response> = ok) {
   return { sent, transport };
 }
 function ok() {
-  return Response.json({ status_code: 1000, timestamp: new Date().toISOString() });
+  return Response.json({
+    status_code: 1000,
+    timestamp: new Date().toISOString(),
+  });
 }
 const CPB = { countryCode: "BE", partyId: "CPB" };
 
@@ -634,7 +637,12 @@ describe("the guest token", () => {
     const down = recorder(() => new Response("down", { status: 503 }));
     const res = await pushGuestTokenBeforeStart(
       { commandId: command.id, peer: hub, party: CPB },
-      { tokens, peers, guests, client: { retries: 0, transport: down.transport } },
+      {
+        tokens,
+        peers,
+        guests,
+        client: { retries: 0, transport: down.transport },
+      },
     );
     expect(res.ok).toBe(false);
     const charge = (await guests.getChargeById(command.id))!;
@@ -654,7 +662,11 @@ describe("the guest token", () => {
       },
     );
     expect([...tokens.pushes.values()]).toEqual([
-      expect.objectContaining({ peerId: hub.id, tokenId: token.id, attempts: 1 }),
+      expect.objectContaining({
+        peerId: hub.id,
+        tokenId: token.id,
+        attempts: 1,
+      }),
     ]);
     // A caller that cannot tell where it goes leaves it owed.
     const later = () => new Date(Date.now() + 7 * 3600_000);
@@ -703,7 +715,12 @@ describe("the guest token", () => {
     expect(
       await pushGuestTokenBeforeStart(
         { commandId: command.id, peer: hub, party: CPB },
-        { tokens, peers, guests, client: { retries: 0, transport: rec.transport } },
+        {
+          tokens,
+          peers,
+          guests,
+          client: { retries: 0, transport: rec.transport },
+        },
       ),
     ).toMatchObject({ ok: true, pushed: true });
     expect(rec.sent).toEqual([
@@ -768,7 +785,9 @@ describe("the guest token", () => {
     const rec = recorder();
     const client = { retries: 0, transport: rec.transport };
     // Pushed before its start.
-    const a = await guestStart(hub, (await newGuest()).guest.id, { party: CPB });
+    const a = await guestStart(hub, (await newGuest()).guest.id, {
+      party: CPB,
+    });
     await pushGuestTokenBeforeStart(
       { commandId: a.command.id, peer: hub, party: CPB },
       { tokens, peers, guests, client },
@@ -778,12 +797,18 @@ describe("the guest token", () => {
     // An admin blocks both: the general push sends neither anywhere.
     for (const t of [a.token, b.token])
       expect(
-        (await blockToken(t.uid, t.type, { tokens, peers, actor: "test", client }))
-          .pushes,
+        (
+          await blockToken(t.uid, t.type, {
+            tokens,
+            peers,
+            actor: "test",
+            client,
+          })
+        ).pushes,
       ).toEqual([]);
-    expect([...tokens.pushes.values()].map((p) => [p.peerId, p.tokenId])).toEqual(
-      [[hub.id, a.token.id]],
-    );
+    expect(
+      [...tokens.pushes.values()].map((p) => [p.peerId, p.tokenId]),
+    ).toEqual([[hub.id, a.token.id]]);
     // The retry sends it to the hub only, blocked (valid: false).
     rec.sent.length = 0;
     const later = () => new Date(Date.now() + 7 * 3600_000);
@@ -807,28 +832,34 @@ describe("the guest token", () => {
     ).toEqual([]);
 
     // The expiry sweep: a pushed guest token past its expiry.
-    const c = await guestStart(hub, (await newGuest()).guest.id, { party: CPB });
+    const c = await guestStart(hub, (await newGuest()).guest.id, {
+      party: CPB,
+    });
     await pushGuestTokenBeforeStart(
       { commandId: c.command.id, peer: hub, party: CPB },
       { tokens, peers, guests, client },
     );
     const d = await guestStart(other, (await newGuest()).guest.id);
     const past = () => new Date(Date.now() + 27 * 3600_000);
-    expect(await expireTokens({ tokens, peers, actor: "cron", now: past })).toBe(
-      2,
-    );
-    expect([...tokens.pushes.values()].map((p) => [p.peerId, p.tokenId])).toEqual(
-      [[hub.id, c.token.id]],
-    );
+    expect(
+      await expireTokens({ tokens, peers, actor: "cron", now: past }),
+    ).toBe(2);
+    expect(
+      [...tokens.pushes.values()].map((p) => [p.peerId, p.tokenId]),
+    ).toEqual([[hub.id, c.token.id]]);
     expect(tokens.tokens.get(d.token.id)!.status).toBe("expired");
   });
 
   it("an owed guest push naming a peer other than its start's is dropped, never sent", async () => {
     const other = await connect();
     const hub = hubPeer("per_party");
-    const { command, token } = await guestStart(hub, (await newGuest()).guest.id, {
-      party: CPB,
-    });
+    const { command, token } = await guestStart(
+      hub,
+      (await newGuest()).guest.id,
+      {
+        party: CPB,
+      },
+    );
     await guests.markTokenPushAttempt(command.id, NOW.toISOString());
     await tokens.pushFailed({
       peerId: other.id,
@@ -859,7 +890,12 @@ describe("the guest token", () => {
     const rec = recorder();
     const res = await pushGuestTokenBeforeStart(
       { commandId: command.id, peer: hub, party: CPB },
-      { tokens, peers, guests, client: { retries: 0, transport: rec.transport } },
+      {
+        tokens,
+        peers,
+        guests,
+        client: { retries: 0, transport: rec.transport },
+      },
     );
     expect(res).toMatchObject({ ok: true, pushed: true });
     expect(rec.sent).toEqual([
@@ -882,7 +918,12 @@ describe("the guest token", () => {
         peer: hub,
         party: { countryCode: "FR", partyId: "XXX" },
       },
-      { tokens, peers, guests, client: { retries: 0, transport: rec.transport } },
+      {
+        tokens,
+        peers,
+        guests,
+        client: { retries: 0, transport: rec.transport },
+      },
     );
     expect(none.ok).toBe(false);
     expect(rec.sent).toHaveLength(1);
@@ -892,7 +933,9 @@ describe("the guest token", () => {
     const hub = hubPeer("per_party");
     const rec = recorder();
     const client = { retries: 0, transport: rec.transport };
-    const a = await guestStart(hub, (await newGuest()).guest.id, { party: CPB });
+    const a = await guestStart(hub, (await newGuest()).guest.id, {
+      party: CPB,
+    });
     await endGuestToken(
       { commandId: a.command.id },
       { tokens, guests, peers, commands, client },
@@ -906,7 +949,9 @@ describe("the guest token", () => {
       ).ok,
     ).toBe(false);
     expect(rec.sent).toEqual([]);
-    const b = await guestStart(hub, (await newGuest()).guest.id, { party: CPB });
+    const b = await guestStart(hub, (await newGuest()).guest.id, {
+      party: CPB,
+    });
     process.env.DEMO_MODE = "true";
     expect(
       await pushGuestTokenBeforeStart(
@@ -1126,9 +1171,9 @@ describe("real-time authorization of a guest token: fails closed", () => {
     const open = await guestStart(peer, (await newGuest()).guest.id);
     const deps = { guests, commands, payments };
     const at = { peerId: peer.id, from: cpo.party, now: new Date() };
-    expect(
-      await guestAuthorization(open.token, at, deps),
-    ).toMatchObject({ allowed: true });
+    expect(await guestAuthorization(open.token, at, deps)).toMatchObject({
+      allowed: true,
+    });
     // Another peer asks.
     expect(
       await guestAuthorization(
@@ -1385,9 +1430,7 @@ describe("the guest routes", () => {
     const status = await publicStatus(async () => true);
     expect(status.guest_charging).toBe(true);
     expect(JSON.stringify(status)).not.toContain("stop_at_hold");
-    expect(
-      (await publicStatus(async () => false)).guest_charging,
-    ).toBe(false);
+    expect((await publicStatus(async () => false)).guest_charging).toBe(false);
   });
 
   it("a phone gets its secret once in the body; a browser only in an HttpOnly cookie", async () => {

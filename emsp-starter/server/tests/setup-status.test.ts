@@ -392,7 +392,12 @@ describe("the public status API", () => {
       const status = await publicStatus();
       expect(status.mode, state).toBe("setup");
       // The same three fields as ever: nothing about the database but that word.
-      expect(Object.keys(status).sort()).toEqual(["mode", "name", "ocpi"]);
+      expect(Object.keys(status).sort()).toEqual([
+        "guest_charging",
+        "mode",
+        "name",
+        "ocpi",
+      ]);
     }
     setDatabaseCheckForTests(async () => {
       throw new Error("boom");

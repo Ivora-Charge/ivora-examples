@@ -286,7 +286,9 @@ function guestRecipients(
 
 /** Whether a peer can take a push at all: registered, with our token and a Receiver. */
 const reachable = (peer: Peer) =>
-  peer.status === "registered" && !!peer.tokenCiphertext && !!tokensReceiver(peer);
+  peer.status === "registered" &&
+  !!peer.tokenCiphertext &&
+  !!tokensReceiver(peer);
 
 /**
  * Sends one change of guest token `t` to its start's peer alone, addressed by the route

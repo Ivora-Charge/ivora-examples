@@ -61,7 +61,10 @@ export type GuestTokenPlan = {
 };
 
 export function guestTokenPlan(
-  peer: Pick<Peer, "roles" | "hubPushMode" | "guestTokenPush" | "guestTokenType">,
+  peer: Pick<
+    Peer,
+    "roles" | "hubPushMode" | "guestTokenPush" | "guestTokenType"
+  >,
 ): GuestTokenPlan {
   const hub = isHubPeer(peer);
   const push = peer.guestTokenPush ?? hub;

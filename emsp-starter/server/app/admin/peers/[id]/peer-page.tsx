@@ -210,7 +210,9 @@ export function GuestTokenSettings({
             }
           >
             <option value="AD_HOC_USER">AD_HOC_USER</option>
-            <option value="APP_USER">APP_USER (if the peer refuses the first)</option>
+            <option value="APP_USER">
+              APP_USER (if the peer refuses the first)
+            </option>
           </select>
         </div>
         <div>
