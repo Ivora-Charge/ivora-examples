@@ -5,6 +5,8 @@ vi.mock(
   async () => (await import("./support/request")).nextHeaders,
 );
 
+import { setGuestStoreForTests } from "@/lib/guests/registry";
+import { MemoryGuestStore } from "@/lib/guests/store";
 import * as cronRoute from "@/app/api/cron/ocpi-sync/route";
 import * as searchRoute from "@/app/api/v1/locations/route";
 import { syncPeerAction } from "@/app/admin/peers/actions";
@@ -88,6 +90,7 @@ beforeEach(() => {
   setTokenStoreForTests(new MemoryTokenStore());
   setCommandStoreForTests(new MemoryCommandStore());
   setPaymentStoreForTests(new MemoryPaymentStore());
+  setGuestStoreForTests(new MemoryGuestStore());
   net = inProcessNetwork({
     "emsp.example.test": emspHandler,
     "mock-cpo.example.test": (r) => cpo.handle(r),
@@ -104,6 +107,7 @@ afterEach(() => {
   setTokenStoreForTests(undefined);
   setCommandStoreForTests(undefined);
   setPaymentStoreForTests(undefined);
+  setGuestStoreForTests(undefined);
   resetRequest();
   process.env = { ...saved };
   vi.restoreAllMocks();
@@ -188,6 +192,14 @@ describe("scheduled pull (cron)", () => {
       tokens: { expired: 0, pushes: { sent: 0, failed: 0, dropped: 0 } },
       commands: { ended: 0 },
       payments: { settled: 0, released: 0, expired: 0 },
+      // The guest retention pass runs with every call; nothing to clear here.
+      guests: {
+        guestsDeleted: 0,
+        secretsCleared: 0,
+        emailsCleared: 0,
+        clientHashesCleared: 0,
+        fingerprintsCleared: 0,
+      },
       results: [
         expect.objectContaining({
           peerId: peer.id,

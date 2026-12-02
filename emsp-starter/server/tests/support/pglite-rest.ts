@@ -2,11 +2,11 @@ import type { PGlite, Transaction } from "@electric-sql/pglite";
 
 /**
  * Just enough of Supabase's Data API (PostgREST) over PGlite for the stores' requests:
- * GET, PATCH and DELETE with eq/lt/gte/lte/ilike/in/is/not.is filters, an `or=(...)`
+ * GET, PATCH and DELETE with eq/lt/gte/lte/ilike/in/is/not.is/not.like filters, an `or=(...)`
  * of ilike filters (on a column or a `column->>key` of a json one) or of a keyset
  * cursor (`a.lt."x",and(a.eq."x",b.lt.y)`), and `select` (GET also with
  * `order`, `limit` and `offset`); HEAD with `Prefer: count=exact`, answered in
- * Content-Range with no body; POST inserts with `on_conflict` and
+ * Content-Range with no body; POST inserts, plain or with `on_conflict` and
  * `resolution=ignore-duplicates`; and POST rpc/<function> with named arguments. Each request runs in its own transaction as service_role, like PostgREST,
  * so grants and row locks are Postgres's own. Requests from concurrent callers
  * interleave between requests, which is where lost updates happen.
@@ -132,6 +132,10 @@ function where(params: URLSearchParams, args: unknown[]): string {
     else if (op === "ilike")
       out.push(`${col} ilike $${args.push(value.replaceAll("*", "%"))}`);
     else if (filter === "not.is.null") out.push(`${col} is not null`);
+    else if (filter.startsWith("not.like."))
+      out.push(
+        `${col} not like $${args.push(filter.slice("not.like.".length).replaceAll("*", "%"))}`,
+      );
     else if (op === "is") {
       if (!["null", "true", "false"].includes(value))
         throw new Error(`Bad is.${value}`);
@@ -191,9 +195,15 @@ async function table(
     const cols = Object.keys(rows[0]).map(ident);
     args.push(JSON.stringify(rows));
     const conflict = params.get("on_conflict");
-    if (!conflict || !prefer.includes("resolution=ignore-duplicates"))
+    if (!conflict)
+      sql =
+        `insert into ${t} (${cols.join(", ")}) select ${cols.join(", ")} ` +
+        `from jsonb_populate_recordset(null::${t}, $1::jsonb)` +
+        returning(params);
+    else if (!prefer.includes("resolution=ignore-duplicates"))
       throw new Error("Only inserts that ignore duplicates are emulated");
-    sql =
+    else
+      sql =
       `insert into ${t} (${cols.join(", ")}) select ${cols.join(", ")} ` +
       `from jsonb_populate_recordset(null::${t}, $1::jsonb) ` +
       `on conflict (${conflict.split(",").map(ident).join(", ")}) do nothing` +

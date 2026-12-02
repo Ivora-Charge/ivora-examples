@@ -75,6 +75,8 @@ import {
   type SetupDeps,
 } from "@/lib/setup/status";
 import { setSessionStoreForTests } from "@/lib/sessions/registry";
+import { setGuestStoreForTests } from "@/lib/guests/registry";
+import { MemoryGuestStore } from "@/lib/guests/store";
 import { MemorySessionStore } from "@/lib/sessions/store";
 import { setTokenStoreForTests } from "@/lib/tokens/registry";
 import { MemoryTokenStore } from "@/lib/tokens/store";
@@ -189,6 +191,7 @@ afterEach(() => {
   setCommandStoreForTests(undefined);
   setLocationStoreForTests(undefined);
   setSessionStoreForTests(undefined);
+  setGuestStoreForTests(undefined);
   vi.useRealTimers();
   process.env = { ...saved };
 });
@@ -791,6 +794,7 @@ describe("the scheduled job's route", () => {
     setCommandStoreForTests(new MemoryCommandStore());
     setLocationStoreForTests(new MemoryLocationStore());
     setSessionStoreForTests(new MemorySessionStore());
+    setGuestStoreForTests(new MemoryGuestStore());
     payments.sweptAt = new Date(Date.now() - 61_000).toISOString();
     expect((await call()).status).toBe(200);
     expect((await call()).status).toBe(200);

@@ -280,8 +280,11 @@ declare
   held public.emsp_payment_refunds;
   reserved bigint;
   refundable bigint;
+  v_charge text;
 begin
-  if p_charge is null or p_charge not in ('hold', 'rest') then
+  -- A null charge is the hold's, like an absent one.
+  v_charge := coalesce(p_charge, 'hold');
+  if v_charge not in ('hold', 'rest') then
     raise exception 'charge must be hold or rest';
   end if;
   select * into pay from public.emsp_payments where id = p_payment_id for update;
@@ -290,25 +293,25 @@ begin
     return;
   end if;
   select * into held from public.emsp_payment_refunds
-  where payment_id = p_payment_id and request_id = p_request_id and charge = p_charge;
+  where payment_id = p_payment_id and request_id = p_request_id and charge = v_charge;
   if found then
     return query select 'replayed'::text, to_jsonb(held);
     return;
   end if;
-  if p_charge = 'hold' then
+  if v_charge = 'hold' then
     refundable := case when pay.status = 'captured' then pay.captured_amount else 0 end;
   else
     select * into rest from public.emsp_payment_rest_charges where payment_id = p_payment_id;
     refundable := case when found and rest.status = 'succeeded' then rest.amount else 0 end;
   end if;
   select coalesce(sum(amount), 0) into reserved from public.emsp_payment_refunds
-  where payment_id = p_payment_id and charge = p_charge and status <> 'failed';
+  where payment_id = p_payment_id and charge = v_charge and status <> 'failed';
   if refundable <= 0 or reserved + p_amount > refundable then
     return query select 'exceeds'::text, null::jsonb;
     return;
   end if;
   insert into public.emsp_payment_refunds (payment_id, request_id, amount, reason, actor, charge)
-  values (p_payment_id, p_request_id, p_amount, p_reason, p_actor, p_charge)
+  values (p_payment_id, p_request_id, p_amount, p_reason, p_actor, v_charge)
   returning * into held;
   return query select 'created'::text, to_jsonb(held);
 end;
