@@ -74,7 +74,8 @@ const token = (o: Partial<NewDriverToken> = {}): NewDriverToken => ({
   partyId: "ABC",
   uid: randomUUID().replace(/-/g, "").toUpperCase(),
   type: "AD_HOC_USER",
-  contractId: "NLABCC" + randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase(),
+  contractId:
+    "NLABCC" + randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase(),
   driverRef: `guest:${randomUUID()}`,
   visualNumber: null,
   groupId: "NLABCC12345678",
@@ -153,14 +154,21 @@ describe("guest tokens in emsp_tokens", () => {
     // A change of it is not owed either.
     const changed = await tokens.updateToken(
       t!.id,
-      { status: "expired", lastUpdated: new Date(Date.now() + 1000).toISOString() },
+      {
+        status: "expired",
+        lastUpdated: new Date(Date.now() + 1000).toISOString(),
+      },
       t!.revision,
     );
     expect(changed?.status).toBe("expired");
     expect(await owed(t!.id)).toBe(0);
     // An account's token is owed to both receivers, as before.
     const app = await tokens.insertToken(
-      token({ type: "APP_USER", driverRef: randomUUID(), whitelist: "ALLOWED" }),
+      token({
+        type: "APP_USER",
+        driverRef: randomUUID(),
+        whitelist: "ALLOWED",
+      }),
     );
     expect(await owed(app!.id)).toBe(2);
   });
@@ -172,9 +180,7 @@ describe("guest tokens in emsp_tokens", () => {
     await expect(
       tokens.insertToken(token({ whitelist: "ALLOWED" })),
     ).rejects.toThrow();
-    await expect(
-      tokens.insertToken(token({ type: "RFID" })),
-    ).rejects.toThrow();
+    await expect(tokens.insertToken(token({ type: "RFID" }))).rejects.toThrow();
   });
 
   it("lets a guest hold several APP_USER tokens (a hub that refuses AD_HOC_USER), an account one", async () => {
@@ -199,7 +205,11 @@ describe("guest tokens in emsp_tokens", () => {
     const at = new Date(Date.now() + 120_000).toISOString();
     await tokens.insertToken(token({ lastUpdated: at }));
     await tokens.insertToken(
-      token({ type: "APP_USER", driverRef: `guest:${randomUUID()}`, lastUpdated: at }),
+      token({
+        type: "APP_USER",
+        driverRef: `guest:${randomUUID()}`,
+        lastUpdated: at,
+      }),
     );
     const app = await tokens.insertToken(
       token({
@@ -217,7 +227,11 @@ describe("guest tokens in emsp_tokens", () => {
   it("the hub push-mode catch-up owes the hub every account token and no guest token", async () => {
     const guestToken = await tokens.insertToken(token());
     const app = await tokens.insertToken(
-      token({ type: "APP_USER", driverRef: randomUUID(), whitelist: "ALLOWED" }),
+      token({
+        type: "APP_USER",
+        driverRef: randomUUID(),
+        whitelist: "ALLOWED",
+      }),
     );
     const {
       rows: [peer],
@@ -609,7 +623,11 @@ describe("retention", () => {
       paymentUpdatedAt: ago(10),
     });
     await guests.insertCharge(
-      { commandId: r.commandId, guestId: recent.id, email: "other@example.com" },
+      {
+        commandId: r.commandId,
+        guestId: recent.id,
+        email: "other@example.com",
+      },
       ago(60),
     );
 
@@ -651,7 +669,11 @@ describe("retention", () => {
       payment: "failed",
     });
     await guests.insertCharge(
-      { commandId: noHold.commandId, guestId: g.id, email: "nohold@example.com" },
+      {
+        commandId: noHold.commandId,
+        guestId: g.id,
+        email: "nohold@example.com",
+      },
       ago(8),
     );
     await guests.retention(new Date().toISOString());
@@ -668,13 +690,18 @@ describe("retention", () => {
       now: ago(200),
     });
     const s = await guestStart(g.id, { payment: "captured" });
-    await guests.insertCharge({ commandId: s.commandId, guestId: g.id }, ago(181));
+    await guests.insertCharge(
+      { commandId: s.commandId, guestId: g.id },
+      ago(181),
+    );
     await db.query(
       "update public.emsp_guest_charges set fingerprint_hash = $2 where command_id = $1",
       [s.commandId, "f".repeat(43)],
     );
     await guests.retention(new Date().toISOString());
-    expect((await guests.getChargeById(s.commandId))!.fingerprintHash).toBeNull();
+    expect(
+      (await guests.getChargeById(s.commandId))!.fingerprintHash,
+    ).toBeNull();
   });
 });
 
@@ -691,16 +718,22 @@ describe("the guest store over the Data API", () => {
       now: new Date().toISOString(),
     });
     const { commandId } = await guestStart(a.id, { payment: "held" });
-    await guests.insertCharge({ commandId, guestId: a.id }, new Date().toISOString());
+    await guests.insertCharge(
+      { commandId, guestId: a.id },
+      new Date().toISOString(),
+    );
     expect(await guests.getCharge(a.id, commandId)).not.toBeNull();
     expect(await guests.getCharge(b.id, commandId)).toBeNull();
     expect(await guests.listCharges(b.id, 20)).toEqual([]);
-    expect((await guests.listCharges(a.id, 20)).map((c) => c.commandId)).toEqual([
-      commandId,
-    ]);
+    expect(
+      (await guests.listCharges(a.id, 20)).map((c) => c.commandId),
+    ).toEqual([commandId]);
     // One charge per start.
     expect(
-      await guests.insertCharge({ commandId, guestId: b.id }, new Date().toISOString()),
+      await guests.insertCharge(
+        { commandId, guestId: b.id },
+        new Date().toISOString(),
+      ),
     ).toBeNull();
   });
 
@@ -711,9 +744,14 @@ describe("the guest store over the Data API", () => {
       now: new Date().toISOString(),
     });
     const { commandId } = await guestStart(g.id, { payment: "held" });
-    await guests.insertCharge({ commandId, guestId: g.id }, new Date().toISOString());
+    await guests.insertCharge(
+      { commandId, guestId: g.id },
+      new Date().toISOString(),
+    );
     const t = await tokens.insertToken(token({ driverRef: `guest:${g.id}` }));
-    const other = await tokens.insertToken(token({ driverRef: `guest:${g.id}` }));
+    const other = await tokens.insertToken(
+      token({ driverRef: `guest:${g.id}` }),
+    );
     const now = new Date().toISOString();
     expect(
       await guests.setChargeToken(commandId, t!.id, "AD_HOC_USER", now),

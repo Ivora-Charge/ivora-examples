@@ -81,8 +81,7 @@ function driverRef(input: string): string {
     );
   // A guest is not an account: it gets one token per charge from its start, never an
   // app token or a card from here.
-  if (isGuestRef(ref))
-    throw new TokenError("A guest has no account tokens.");
+  if (isGuestRef(ref)) throw new TokenError("A guest has no account tokens.");
   return ref;
 }
 

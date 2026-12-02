@@ -105,7 +105,8 @@ const holder = globalThis as unknown as { __emspGuestFallbackKey?: Buffer };
  * (demo mode) a random key for this process: nothing it hashes outlives the process.
  */
 export function derivedKey(label: string): Buffer {
-  const root = config.tokenEncryptionKey ??
+  const root =
+    config.tokenEncryptionKey ??
     (holder.__emspGuestFallbackKey ??= randomBytes(32));
   return Buffer.from(
     hkdfSync("sha256", root, Buffer.alloc(0), `emsp-starter ${label}`, 32),

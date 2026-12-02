@@ -315,9 +315,9 @@ describe("charge links", () => {
     expect(linkTokenValid(charge.toUpperCase(), 1, t)).toBe(true);
     // Version 2 (Turn the link off) ends version 1's link.
     expect(linkTokenValid(charge, 2, t)).toBe(false);
-    expect(
-      linkTokenValid("1b5c1f7e-2d3a-4e5f-9a8b-7c6d5e4f3a21", 1, t),
-    ).toBe(false);
+    expect(linkTokenValid("1b5c1f7e-2d3a-4e5f-9a8b-7c6d5e4f3a21", 1, t)).toBe(
+      false,
+    );
     expect(linkUrl("https://drive.example.com", charge, 1)).toBe(
       `https://drive.example.com/c/${charge}#${t}`,
     );
@@ -379,7 +379,10 @@ describe("the guest token", () => {
   it("is AD_HOC_USER by default, pushed before the start at a roaming hub only, per-peer choices win", () => {
     const hub = { roles: [{ role: "HUB" }] } as unknown as Peer;
     const direct = { roles: [{ role: "CPO" }] } as unknown as Peer;
-    expect(guestTokenPlan(direct)).toEqual({ type: "AD_HOC_USER", push: false });
+    expect(guestTokenPlan(direct)).toEqual({
+      type: "AD_HOC_USER",
+      push: false,
+    });
     expect(guestTokenPlan(hub)).toEqual({ type: "AD_HOC_USER", push: true });
     expect(
       guestTokenPlan({
@@ -420,9 +423,9 @@ describe("the guest token", () => {
     expect(again.id).toBe(token.id);
     // Not owed to the peer, not pushed, not in the Tokens Sender.
     expect(tokens.pushes.size).toBe(0);
-    expect(await pushToken(token, { method: "PUT" }, { tokens, peers })).toEqual(
-      [],
-    );
+    expect(
+      await pushToken(token, { method: "PUT" }, { tokens, peers }),
+    ).toEqual([]);
     expect((await tokens.page({ offset: 0, limit: 100 })).tokens).toEqual([]);
     expect(
       cpo.state.requests.filter((r) => r.path.startsWith("/ocpi/2.2.1/tokens")),
@@ -434,7 +437,10 @@ describe("the guest token", () => {
     peers.peers.get(peer.id)!.guestTokenType = "APP_USER";
     const p = (await peers.getPeer(peer.id))!;
     const { guest } = await newGuest();
-    const one = await guestStart(p, guest.id, { payment: "captured", status: "succeeded" });
+    const one = await guestStart(p, guest.id, {
+      payment: "captured",
+      status: "succeeded",
+    });
     const two = await guestStart(p, guest.id);
     expect(one.token.type).toBe("APP_USER");
     expect(two.token.type).toBe("APP_USER");
@@ -466,9 +472,13 @@ describe("the guest token", () => {
     );
     expect(pushed).toMatchObject({ ok: true, pushed: true });
     expect(tokenCalls().map((r) => r.method)).toEqual(["PUT"]);
-    const held = [...cpo.state.tokens.values()].find((t) => t.uid === token.uid);
+    const held = [...cpo.state.tokens.values()].find(
+      (t) => t.uid === token.uid,
+    );
     expect(held).toMatchObject({ type: "AD_HOC_USER", whitelist: "NEVER" });
-    expect((await guests.getChargeById(command.id))!.tokenPushedAt).not.toBeNull();
+    expect(
+      (await guests.getChargeById(command.id))!.tokenPushedAt,
+    ).not.toBeNull();
     // Still nothing in the outbox.
     expect(tokens.pushes.size).toBe(0);
     // The charge ends: expired, and the peer told valid: false.
@@ -487,7 +497,14 @@ describe("the guest token", () => {
     const { command, token } = await guestStart(peer, guest.id);
     const res = await pushGuestTokenBeforeStart(
       { commandId: command.id, token, peer: { ...peer, guestTokenPush: true } },
-      { peers, guests, client: { retries: 0, transport: async () => new Response("down", { status: 503 }) } },
+      {
+        peers,
+        guests,
+        client: {
+          retries: 0,
+          transport: async () => new Response("down", { status: 503 }),
+        },
+      },
     );
     expect(res.ok).toBe(false);
     expect((await guests.getChargeById(command.id))!.tokenPushedAt).toBeNull();
@@ -495,8 +512,11 @@ describe("the guest token", () => {
 });
 
 describe("real-time authorization of a guest token: fails closed", () => {
-  const ask = (uid: string, type: "AD_HOC_USER" | "APP_USER", location?: object) =>
-    cpo.authorize(uid, { type, location: location as never });
+  const ask = (
+    uid: string,
+    type: "AD_HOC_USER" | "APP_USER",
+    location?: object,
+  ) => cpo.authorize(uid, { type, location: location as never });
 
   it("remote start: ALLOWED only during its own open start with a held payment, with that start's reference", async () => {
     const peer = await connect();
@@ -512,9 +532,19 @@ describe("real-time authorization of a guest token: fails closed", () => {
       token: { uid: token.uid, type: "AD_HOC_USER", whitelist: "NEVER" },
     });
     // Accepted and succeeded (not plugged in yet) too, without a location.
-    await commands.transition(command.id, ["sending"], { status: "accepted" }, NOW.toISOString());
+    await commands.transition(
+      command.id,
+      ["sending"],
+      { status: "accepted" },
+      NOW.toISOString(),
+    );
     expect((await ask(token.uid, "AD_HOC_USER")).allowed).toBe("ALLOWED");
-    await commands.transition(command.id, ["accepted"], { status: "succeeded" }, NOW.toISOString());
+    await commands.transition(
+      command.id,
+      ["accepted"],
+      { status: "succeeded" },
+      NOW.toISOString(),
+    );
     expect((await ask(token.uid, "AD_HOC_USER")).allowed).toBe("ALLOWED");
     expect(
       peers.auditLog.find((e) => e.action === "token.authorize")?.details,
@@ -534,7 +564,8 @@ describe("real-time authorization of a guest token: fails closed", () => {
     // Its own start is open, but at another charger.
     const open = await guestStart(peer, (await newGuest()).guest.id);
     expect(
-      (await ask(open.token.uid, "AD_HOC_USER", { location_id: "LOC9" })).allowed,
+      (await ask(open.token.uid, "AD_HOC_USER", { location_id: "LOC9" }))
+        .allowed,
     ).toBe("NOT_ALLOWED");
     expect(
       (
@@ -575,7 +606,11 @@ describe("real-time authorization of a guest token: fails closed", () => {
       "NOT_ALLOWED",
     );
     const linked = await guestStart(peer, await fresh());
-    await commands.linkSession(linked.command.id, "SESSION-1", NOW.toISOString());
+    await commands.linkSession(
+      linked.command.id,
+      "SESSION-1",
+      NOW.toISOString(),
+    );
     expect((await ask(linked.token.uid, "AD_HOC_USER")).allowed).toBe(
       "NOT_ALLOWED",
     );
@@ -603,7 +638,11 @@ describe("real-time authorization of a guest token: fails closed", () => {
       new Error("database down"),
     );
     expect((await ask(token.uid, "AD_HOC_USER")).allowed).toBe("NOT_ALLOWED");
-    await blockToken(token.uid, "AD_HOC_USER", { tokens, peers, actor: "test" });
+    await blockToken(token.uid, "AD_HOC_USER", {
+      tokens,
+      peers,
+      actor: "test",
+    });
     expect((await ask(token.uid, "AD_HOC_USER")).allowed).toBe("BLOCKED");
   });
 
@@ -627,22 +666,33 @@ describe("every account lookup refuses a guest", () => {
         { driverRef: ref, requestId: "request-1", locationId: "x" },
         {} as never,
       ),
-    ).rejects.toMatchObject({ httpStatus: 403 } satisfies Partial<CommandError>);
+    ).rejects.toMatchObject({
+      httpStatus: 403,
+    } satisfies Partial<CommandError>);
     const accounts = new MemoryAccountStore();
     const getDriver = vi.spyOn(accounts, "getDriver");
     expect(
-      await placeHold({ driverRef: ref } as Command, {
-        accounts,
-      } as unknown as PaymentDeps),
+      await placeHold(
+        { driverRef: ref } as Command,
+        {
+          accounts,
+        } as unknown as PaymentDeps,
+      ),
     ).toMatchObject({ ok: false, code: "error" });
     expect(getDriver).not.toHaveBeenCalled();
     const store = new MemoryDriverAppStore();
     const list = vi.spyOn(store, "listPushTokens");
     expect(
-      await notifyDriver(ref, "charging_done", () => ({}), {}, {
-        store,
-        sender: { send: vi.fn() } as never,
-      }),
+      await notifyDriver(
+        ref,
+        "charging_done",
+        () => ({}),
+        {},
+        {
+          store,
+          sender: { send: vi.fn() } as never,
+        },
+      ),
     ).toBe(0);
     expect(list).not.toHaveBeenCalled();
     const mailer = { name: "test", send: vi.fn() };
@@ -657,9 +707,9 @@ describe("every account lookup refuses a guest", () => {
   it("no app token or card for a guest, and a guest token is never opened up", async () => {
     const deps = { tokens, peers, actor: "test" };
     const ref = guestRef(crypto.randomUUID());
-    await expect(createAppToken({ driverRef: ref }, deps)).rejects.toBeInstanceOf(
-      TokenError,
-    );
+    await expect(
+      createAppToken({ driverRef: ref }, deps),
+    ).rejects.toBeInstanceOf(TokenError);
     const peer = await connect();
     const { guest } = await newGuest();
     const { token } = await guestStart(peer, guest.id);
@@ -736,7 +786,8 @@ describe("every account route refuses a guest", () => {
             },
           );
           expect([401, 404], `${method} ${file}`).toContain(res.status);
-          if (res.status === 404) expect(await res.text()).not.toContain(guest.id);
+          if (res.status === 404)
+            expect(await res.text()).not.toContain(guest.id);
         }
         checked.push(`${method} ${file}`);
       }
@@ -825,7 +876,9 @@ describe("the guest routes", () => {
     expect(browser.headers.get("access-control-allow-origin")).toBe(
       "https://drive.example.com",
     );
-    expect(browser.headers.get("access-control-allow-credentials")).toBe("true");
+    expect(browser.headers.get("access-control-allow-credentials")).toBe(
+      "true",
+    );
     const read = await getGuestRoute(
       req("GET", { Cookie: `__Secure-emsp_guest=${secret}` }),
     );
@@ -910,7 +963,10 @@ describe("the guest routes", () => {
     const { command } = await guestStart(peer, first.guest.id);
     const as = (secret: string) => ({ Authorization: `Guest ${secret}` });
 
-    const own = await getGuestChargeRoute(req("GET", as(first.secret)), command.id);
+    const own = await getGuestChargeRoute(
+      req("GET", as(first.secret)),
+      command.id,
+    );
     expect(own.status).toBe(200);
     expect(await own.json()).toMatchObject({ id: command.id });
     const other = await getGuestChargeRoute(
@@ -933,15 +989,20 @@ describe("the guest routes", () => {
     expect(
       (await getGuestChargeRoute(req("GET", as(first.secret)), "x")).status,
     ).toBe(404);
-    expect((await getGuestChargeRoute(req("GET"), command.id)).status).toBe(401);
+    expect((await getGuestChargeRoute(req("GET"), command.id)).status).toBe(
+      401,
+    );
     // A guest's secret is not an account's either way round: the account route says 401.
     const account = (await import("@/app/api/v1/charges/[id]/route")).GET;
     expect(
       (
         await account(
-          new Request(`https://emsp.example.test/api/v1/charges/${command.id}`, {
-            headers: as(first.secret),
-          }),
+          new Request(
+            `https://emsp.example.test/api/v1/charges/${command.id}`,
+            {
+              headers: as(first.secret),
+            },
+          ),
           { params: Promise.resolve({ id: command.id }) },
         )
       ).status,

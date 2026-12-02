@@ -150,7 +150,9 @@ export async function pushGuestTokenBeforeStart(
  */
 export async function endGuestToken(
   input: { commandId: string; peer: Peer | null },
-  deps: IssueDeps & Omit<PushDeps, "tokens" | "peers"> & Pick<PushDeps, "peers">,
+  deps: IssueDeps &
+    Omit<PushDeps, "tokens" | "peers"> &
+    Pick<PushDeps, "peers">,
 ): Promise<DriverToken | null> {
   const charge = await deps.guests.getChargeById(input.commandId);
   if (!charge?.tokenId) return null;

@@ -181,7 +181,8 @@ async function tokenDriver(
     return null;
   if (t.type !== "APP_USER" && t.type !== "RFID") return null;
   const ref =
-    (await deps.tokens.getToken(t.uid.toUpperCase(), t.type))?.driverRef ?? null;
+    (await deps.tokens.getToken(t.uid.toUpperCase(), t.type))?.driverRef ??
+    null;
   return ref && !isGuestRef(ref) ? ref : null;
 }
 

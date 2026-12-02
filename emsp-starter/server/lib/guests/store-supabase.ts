@@ -294,13 +294,13 @@ export class SupabaseGuestStore implements GuestStore {
     let rows;
     try {
       rows = await this.rest<
-      {
-        guests_deleted: number;
-        secrets_cleared: number;
-        emails_cleared: number;
-        client_hashes_cleared: number;
-        fingerprints_cleared: number;
-      }[]
+        {
+          guests_deleted: number;
+          secrets_cleared: number;
+          emails_cleared: number;
+          client_hashes_cleared: number;
+          fingerprints_cleared: number;
+        }[]
       >("POST", "rpc/emsp_guest_retention", { p_now: now });
     } catch (e) {
       // Before the migration there is nothing to keep or clear.

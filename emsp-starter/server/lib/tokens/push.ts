@@ -247,7 +247,12 @@ export async function pushTokenToPeer(
   deps: Omit<PushDeps, "tokens">,
 ): Promise<PushOutcome> {
   if (isDemo())
-    return { peerId: peer.id, label: peer.label, ok: false, error: "demo mode" };
+    return {
+      peerId: peer.id,
+      label: peer.label,
+      ok: false,
+      error: "demo mode",
+    };
   if (
     peer.status !== "registered" ||
     !peer.tokenCiphertext ||
@@ -266,7 +271,12 @@ export async function pushTokenToPeer(
     return { peerId: peer.id, label: peer.label, ok: true };
   } catch (e) {
     console.error(`Token push to peer ${peer.id} failed: ${logText(e)}`);
-    return { peerId: peer.id, label: peer.label, ok: false, error: errorText(e) };
+    return {
+      peerId: peer.id,
+      label: peer.label,
+      ok: false,
+      error: errorText(e),
+    };
   }
 }
 

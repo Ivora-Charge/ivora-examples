@@ -473,7 +473,11 @@ export function configErrors(): string[] {
   if (flag && !FLAG_ON.has(flag) && !["false", "0", "no", "off"].includes(flag))
     errors.push("STRIPE_INCREMENTAL_AUTH must be on or off");
   const guest = env("GUEST_CHARGING")?.toLowerCase();
-  if (guest && !FLAG_ON.has(guest) && !["false", "0", "no", "off"].includes(guest))
+  if (
+    guest &&
+    !FLAG_ON.has(guest) &&
+    !["false", "0", "no", "off"].includes(guest)
+  )
     errors.push("GUEST_CHARGING must be on or off");
   return errors;
 }

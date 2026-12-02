@@ -313,7 +313,10 @@ export class MemoryGuestStore implements GuestStore {
     actor: string;
   }) {
     if (input.rev !== this.settings.rev) return null;
-    if (!isSettlementMode(input.mode) || !validLimitMultiple(input.limitMultiple))
+    if (
+      !isSettlementMode(input.mode) ||
+      !validLimitMultiple(input.limitMultiple)
+    )
       throw new Error("Invalid guest charging setting.");
     const from = structuredClone(this.settings);
     this.settings = {

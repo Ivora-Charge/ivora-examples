@@ -46,8 +46,7 @@ export const START_WINDOW_MS = 30 * 60_000;
 const OPEN_FOR_SESSION = new Set(["sending", "accepted", "succeeded"]);
 
 export type GuestAuthAnswer =
-  | { allowed: true; authorizationReference: string }
-  | { allowed: false };
+  { allowed: true; authorizationReference: string } | { allowed: false };
 
 const NO: GuestAuthAnswer = { allowed: false };
 

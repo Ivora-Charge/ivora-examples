@@ -204,10 +204,10 @@ async function table(
       throw new Error("Only inserts that ignore duplicates are emulated");
     else
       sql =
-      `insert into ${t} (${cols.join(", ")}) select ${cols.join(", ")} ` +
-      `from jsonb_populate_recordset(null::${t}, $1::jsonb) ` +
-      `on conflict (${conflict.split(",").map(ident).join(", ")}) do nothing` +
-      returning(params);
+        `insert into ${t} (${cols.join(", ")}) select ${cols.join(", ")} ` +
+        `from jsonb_populate_recordset(null::${t}, $1::jsonb) ` +
+        `on conflict (${conflict.split(",").map(ident).join(", ")}) do nothing` +
+        returning(params);
   } else throw new Error(`Unsupported method ${method}`);
   const { rows } = await tx.query(sql, args);
   return prefer.includes("return=minimal") ? undefined : rows;

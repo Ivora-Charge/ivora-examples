@@ -52,7 +52,9 @@ export async function saveGuestSettings(
     limitMultiple: input.limitMultiple,
     actor: input.actor,
   });
-  return saved ? { ok: true, settings: saved } : { ok: false, error: "changed" };
+  return saved
+    ? { ok: true, settings: saved }
+    : { ok: false, error: "changed" };
 }
 
 /**

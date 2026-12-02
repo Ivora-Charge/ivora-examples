@@ -82,7 +82,10 @@ export function linkExpiresAt(input: {
   if (input.underReview) return null;
   const cap = Date.parse(input.startedAt) + LINK_MAX_DAYS * DAY;
   const end = input.settledAt
-    ? Math.min(cap, Date.parse(input.settledAt) + LINK_DAYS_AFTER_SETTLEMENT * DAY)
+    ? Math.min(
+        cap,
+        Date.parse(input.settledAt) + LINK_DAYS_AFTER_SETTLEMENT * DAY,
+      )
     : cap;
   return new Date(end).toISOString();
 }
