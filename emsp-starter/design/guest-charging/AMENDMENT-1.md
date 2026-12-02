@@ -43,6 +43,8 @@ Everything the accepted design says that this amendment does not mention stays a
 
 **Decided by the owner on 1 December 2026.** Decision 4 and the [Token type](README.md#token-type) section of the README are updated to match.
 
+**Changed for roaming hub peers by [Amendment 1a](AMENDMENT-1a.md)** (decision 4): there the token is pushed to the hub before START_SESSION. Where this section differs from it, Amendment 1a governs.
+
 - Each guest charge gets its own token: type `AD_HOC_USER`, a random UID (a version 4 UUID, which fits OCPI's 36 characters), `whitelist: NEVER`, valid only while its charge is open.
 - Nothing in the token comes from the guest: no email, no device, no card.
 - It is sent inside START_SESSION. It is **not pushed** to anyone and **not listed** by the Tokens Sender.

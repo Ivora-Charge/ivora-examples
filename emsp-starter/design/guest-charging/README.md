@@ -2,7 +2,7 @@
 
 A driver starts and pays for a charge **without an account and without signing in**, on the web build and on phones.
 
-**Amended by [Amendment 1](AMENDMENT-1.md)** (1 December 2026): the guest token is decided (decision 4, [Token type](#token-type)), and decision 6 becomes an operator setting, "Settlement mode", with a session limit. Where this page and the amendment differ on cost above the hold, the saved card, decision 12 or the builds, the amendment is the later text; it waits for the owner too.
+**Amended by [Amendment 1](AMENDMENT-1.md)** (1 December 2026): the guest token is decided (decision 4, [Token type](#token-type)), and decision 6 becomes an operator setting, "Settlement mode", with a session limit. Where this page and the amendment differ on cost above the hold, the saved card, decision 12 or the builds, the amendment is the later text; it waits for the owner too. [Amendment 1a](AMENDMENT-1a.md) changes decision 4 for roaming hub peers: the guest token is pushed to the hub before each start.
 
 **Status: design only, waiting for the owner.** Nothing here is part of the shipped app: no page, route, migration or test uses these files, and none of what is described is built. It touches payments and sign-in, so the owner agrees it, and the owner merges the builds. Builds are filed only after that. Sample data only; every name, address, price and ID is invented.
 
