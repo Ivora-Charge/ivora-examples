@@ -4,6 +4,7 @@ import { brand } from "@/brand";
 import { ourParty } from "@/lib/ocpi/identity";
 import { isHubPeer } from "@/lib/ocpi/parties";
 import type { Peer } from "@/lib/ocpi/store";
+import type { Party } from "@/lib/ocpi/types";
 import { newContractId } from "@/lib/tokens/contract-id";
 import {
   pushTokenToPeer,
@@ -121,11 +122,12 @@ export async function issueGuestToken(
 
 /**
  * Pushes a guest token to the one peer its start is at, when that peer needs it before
- * the start (guestTokenPlan), and waits for the answer. `ok: true` with `pushed: false`
- * when the peer does not need it. The start sends START_SESSION only after `ok`.
+ * the start (guestTokenPlan), and waits for the answer: behind a hub that pushes per
+ * party, to the start's CPO party only (`party`). `ok: true` with `pushed: false` when
+ * the peer does not need it. The start sends START_SESSION only after `ok`.
  */
 export async function pushGuestTokenBeforeStart(
-  input: { commandId: string; token: DriverToken; peer: Peer },
+  input: { commandId: string; token: DriverToken; peer: Peer; party: Party },
   deps: Omit<PushDeps, "tokens"> & { guests: GuestStore },
 ): Promise<{ ok: boolean; pushed: boolean; outcome?: PushOutcome }> {
   if (!guestTokenPlan(input.peer).push) return { ok: true, pushed: false };
@@ -134,6 +136,7 @@ export async function pushGuestTokenBeforeStart(
     input.token,
     { method: "PUT" },
     deps,
+    input.party,
   );
   if (outcome.ok)
     await deps.guests.markTokenPushed(
@@ -149,7 +152,7 @@ export async function pushGuestTokenBeforeStart(
  * that misses it still gets NOT_ALLOWED from real-time authorization).
  */
 export async function endGuestToken(
-  input: { commandId: string; peer: Peer | null },
+  input: { commandId: string; peer: Peer | null; party?: Party },
   deps: IssueDeps &
     Omit<PushDeps, "tokens" | "peers"> &
     Pick<PushDeps, "peers">,
@@ -176,6 +179,7 @@ export async function endGuestToken(
         ended,
         { method: "PATCH", fields: ["valid"] },
         deps,
+        input.party,
       );
     return ended;
   }

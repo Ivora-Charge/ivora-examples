@@ -51,6 +51,7 @@ import { createMockCpo, type MockCpo } from "@/lib/mock-cpo";
 import { connectToCpo } from "@/lib/ocpi/handshake";
 import { setPeerStoreForTests } from "@/lib/ocpi/registry";
 import { MemoryPeerStore, type Peer } from "@/lib/ocpi/store";
+import { encryptToken } from "@/lib/ocpi/tokens";
 import { placeHold } from "@/lib/payments/hold";
 import type { PaymentDeps } from "@/lib/payments/registry";
 import { setPaymentStoreForTests } from "@/lib/payments/registry";
@@ -459,7 +460,7 @@ describe("the guest token", () => {
     // A direct CPO: no push.
     expect(
       await pushGuestTokenBeforeStart(
-        { commandId: command.id, token, peer },
+        { commandId: command.id, token, peer, party: cpo.party },
         { peers, guests, client: { retries: 0 } },
       ),
     ).toEqual({ ok: true, pushed: false });
@@ -467,7 +468,7 @@ describe("the guest token", () => {
     // Switched on for this peer: a PUT with NEVER, awaited, recorded on the charge.
     const on = { ...peer, guestTokenPush: true };
     const pushed = await pushGuestTokenBeforeStart(
-      { commandId: command.id, token, peer: on },
+      { commandId: command.id, token, peer: on, party: cpo.party },
       { peers, guests, client: { retries: 0 } },
     );
     expect(pushed).toMatchObject({ ok: true, pushed: true });
@@ -483,7 +484,7 @@ describe("the guest token", () => {
     expect(tokens.pushes.size).toBe(0);
     // The charge ends: expired, and the peer told valid: false.
     const ended = await endGuestToken(
-      { commandId: command.id, peer: on },
+      { commandId: command.id, peer: on, party: cpo.party },
       { tokens, guests, peers, client: { retries: 0 } },
     );
     expect(ended?.status).toBe("expired");
@@ -491,12 +492,105 @@ describe("the guest token", () => {
     expect(tokens.pushes.size).toBe(0);
   });
 
+  it("behind a hub that pushes per party, goes to the start's party only, and never to the outbox", async () => {
+    const { guest } = await newGuest();
+    const peer = await connect();
+    const { command, token } = await guestStart(peer, guest.id);
+    const id = crypto.randomUUID();
+    const hub: Peer = {
+      ...peer,
+      id,
+      roles: [
+        {
+          role: "HUB",
+          country_code: "DE",
+          party_id: "HUB",
+          business_details: { name: "Sample hub" },
+        },
+      ],
+      hubParties: [
+        {
+          countryCode: "NL",
+          partyId: "CPA",
+          status: "trusted",
+          source: "admin",
+        },
+        {
+          countryCode: "BE",
+          partyId: "CPB",
+          status: "trusted",
+          source: "admin",
+        },
+      ] as Peer["hubParties"],
+      hubPushMode: "per_party",
+      endpoints: [
+        {
+          identifier: "tokens",
+          role: "RECEIVER",
+          url: "https://hub.example.test/ocpi/2.2.1/tokens",
+        },
+      ],
+      tokenCiphertext: encryptToken("hub-token-value", id),
+    };
+    const sent: { method: string; url: string; to: string | null }[] = [];
+    const transport = async (url: string, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      sent.push({
+        method: init?.method ?? "GET",
+        url,
+        to: `${h.get("OCPI-to-country-code")}-${h.get("OCPI-to-party-id")}`,
+      });
+      return Response.json({
+        status_code: 1000,
+        timestamp: new Date().toISOString(),
+      });
+    };
+    // On by default for a hub.
+    const res = await pushGuestTokenBeforeStart(
+      {
+        commandId: command.id,
+        token,
+        peer: hub,
+        party: { countryCode: "BE", partyId: "CPB" },
+      },
+      { peers, guests, client: { retries: 0, transport } },
+    );
+    expect(res).toMatchObject({ ok: true, pushed: true });
+    expect(sent).toEqual([
+      {
+        method: "PUT",
+        url: expect.stringMatching(
+          new RegExp(`/tokens/NL/ABC/${token.uid}\\?type=AD_HOC_USER$`),
+        ),
+        to: "BE-CPB",
+      },
+    ]);
+    expect(tokens.pushes.size).toBe(0);
+    // A party the hub does not have trusted gets nothing, and the start may not go.
+    const none = await pushGuestTokenBeforeStart(
+      {
+        commandId: command.id,
+        token,
+        peer: hub,
+        party: { countryCode: "FR", partyId: "XXX" },
+      },
+      { peers, guests, client: { retries: 0, transport } },
+    );
+    expect(none.ok).toBe(false);
+    expect(sent).toHaveLength(1);
+  });
+
   it("a failed push before the start is reported, so the start can end", async () => {
     const peer = await connect();
     const { guest } = await newGuest();
     const { command, token } = await guestStart(peer, guest.id);
     const res = await pushGuestTokenBeforeStart(
-      { commandId: command.id, token, peer: { ...peer, guestTokenPush: true } },
+      {
+        commandId: command.id,
+        token,
+        peer: { ...peer, guestTokenPush: true },
+        party: cpo.party,
+      },
       {
         peers,
         guests,

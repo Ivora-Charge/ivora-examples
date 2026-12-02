@@ -6,7 +6,7 @@ import { hubParty, isHubPeer, trustedParties } from "@/lib/ocpi/parties";
 import type { Peer, PeerStore } from "@/lib/ocpi/store";
 import type { Token } from "@/lib/ocpi/token-objects";
 import { decryptToken } from "@/lib/ocpi/tokens";
-import { ocpiTimestamp, type Party } from "@/lib/ocpi/types";
+import { ocpiTimestamp, sameParty, type Party } from "@/lib/ocpi/types";
 import { isGuestRef } from "@/lib/guests/ref";
 import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
@@ -141,6 +141,7 @@ async function send(
   change: TokenChange,
   deps: Pick<PushDeps, "client">,
   now: Date,
+  to: Party[] = recipients(peer),
 ) {
   const url = tokensReceiver(peer)!;
   const full = toOcpiToken(t, now);
@@ -152,9 +153,11 @@ async function send(
         );
   // One request per recipient; the first failure fails the push and it is all retried.
   const toHub = isHubPeer(peer) && peer.hubPushMode === "hub";
-  for (const to of recipients(peer)) {
+  for (const party of to) {
     // In hub mode the path names the hub's own party; otherwise the token's own.
-    const at = toHub ? to : { countryCode: t.countryCode, partyId: t.partyId };
+    const at = toHub
+      ? party
+      : { countryCode: t.countryCode, partyId: t.partyId };
     await ocpiRequest(
       {
         method: change.method,
@@ -162,7 +165,7 @@ async function send(
         query: { type: t.type },
         token: decryptToken(peer.tokenCiphertext!, peer.id),
         body,
-        routing: { from: ourParty(), to },
+        routing: { from: ourParty(), to: party },
         // The same PUT or PATCH again changes nothing: safe to repeat.
         retry: true,
       },
@@ -237,14 +240,16 @@ export async function pushToken(
 /**
  * Sends one change of `t` to `peer` only, and waits for it: no outbox row is written or
  * cleared, and no other peer is told. For a guest token, which goes to the one peer its
- * start is at (and only when that peer needs it before the start). Throws nothing:
- * the outcome says whether it landed.
+ * start is at (and only when that peer needs it before the start). Behind a hub that
+ * pushes per party, it goes to `only` (the start's CPO party, when it is trusted), not
+ * to every trusted party. Throws nothing: the outcome says whether it landed.
  */
 export async function pushTokenToPeer(
   peer: Peer,
   t: DriverToken,
   change: TokenChange,
   deps: Omit<PushDeps, "tokens">,
+  only?: Party,
 ): Promise<PushOutcome> {
   if (isDemo())
     return {
@@ -253,11 +258,17 @@ export async function pushTokenToPeer(
       ok: false,
       error: "demo mode",
     };
+  const to = only
+    ? recipients(peer).filter(
+        (r) =>
+          !isHubPeer(peer) || peer.hubPushMode === "hub" || sameParty(r, only),
+      )
+    : recipients(peer);
   if (
     peer.status !== "registered" ||
     !peer.tokenCiphertext ||
     !tokensReceiver(peer) ||
-    recipients(peer).length === 0
+    to.length === 0
   )
     return {
       peerId: peer.id,
@@ -267,7 +278,7 @@ export async function pushTokenToPeer(
     };
   const now = deps.now?.() ?? new Date();
   try {
-    await send(peer, t, change, deps, now);
+    await send(peer, t, change, deps, now, to);
     return { peerId: peer.id, label: peer.label, ok: true };
   } catch (e) {
     console.error(`Token push to peer ${peer.id} failed: ${logText(e)}`);

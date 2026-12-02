@@ -428,11 +428,13 @@ alter table public.emsp_tokens add constraint emsp_tokens_type_check
 
 -- AD_HOC_USER is a guest's only, and every guest token is whitelist NEVER: a CPO always
 -- asks us, and we answer NOT_ALLOWED except during that token's own held start.
+-- NOT VALID: enforced for every row written from now on, without checking the rows
+-- already there (none is a guest's), so the migration cannot fail on old data.
 alter table public.emsp_tokens add constraint emsp_tokens_guest_check
   check (
     (type <> 'AD_HOC_USER' or driver_ref like 'guest:%')
     and (driver_ref not like 'guest:%' or (whitelist = 'NEVER' and type in ('AD_HOC_USER', 'APP_USER')))
-  );
+  ) not valid;
 
 -- One APP_USER token per account. A guest has one token per charge, of the type its
 -- peer takes (APP_USER at a hub that refuses AD_HOC_USER), so guests are left out.

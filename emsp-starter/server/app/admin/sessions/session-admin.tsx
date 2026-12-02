@@ -13,6 +13,7 @@ import {
   type SessionsState,
 } from "./actions";
 import type { STATUS_FILTERS } from "./filters";
+import { isGuestRef } from "@/lib/guests/ref";
 import { filterCount } from "@/lib/sessions/statuses";
 
 type Status = (typeof STATUS_FILTERS)[number];
@@ -66,7 +67,10 @@ function Row({ s }: { s: SessionRow }) {
       </td>
       <td className="c-kv" data-l="Driver">
         {s.driverRef ? (
-          <span className="mono">{s.driverRef}</span>
+          <>
+            {isGuestRef(s.driverRef) && "Guest "}
+            <span className="mono">{s.driverRef}</span>
+          </>
         ) : (
           <span className="muted">not our token</span>
         )}

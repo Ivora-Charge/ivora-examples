@@ -1,3 +1,4 @@
+import { isGuestRef } from "@/lib/guests/ref";
 import { formatMinorAmount } from "@/lib/locations/pricing";
 import { utc } from "../ui/kit";
 import { CommandFacts } from "./command-outcome";
@@ -38,7 +39,7 @@ export function PaymentFacts({ p }: { p: PaymentSummary }) {
   const rows: [string, string | number | null][] = [
     ["Payment", p.id],
     ["Charge", p.commandId],
-    ["Driver", p.driverRef],
+    [isGuestRef(p.driverRef) ? "Guest" : "Driver", p.driverRef],
     ["Status", p.status],
     ["Hold", formatMinorAmount(p.holdAmount, p.currency)],
     ["Authorised", formatMinorAmount(p.authorizedAmount, p.currency)],
@@ -77,7 +78,10 @@ export function PaymentFacts({ p }: { p: PaymentSummary }) {
             <div key={k} style={{ display: "contents" }}>
               <dt>{k}</dt>
               <dd>
-                {k === "Payment" || k === "Charge" || k === "Driver" ? (
+                {k === "Payment" ||
+                k === "Charge" ||
+                k === "Driver" ||
+                k === "Guest" ? (
                   <code>{v}</code>
                 ) : (
                   v
