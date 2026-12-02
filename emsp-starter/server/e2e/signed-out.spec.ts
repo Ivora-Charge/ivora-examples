@@ -372,11 +372,14 @@ test("the status API says live only where the database check passes, and nothing
   for (const setup of SETUPS) {
     const body = await (await request.get(`${setup.url}/api/v1/status`)).json();
     expect(Object.keys(body).sort(), setup.name).toEqual([
+      "guest_charging",
       "mode",
       "name",
       "ocpi",
     ]);
     expect(body.mode, setup.name).toBe(setup.mode);
+    // Guest charging stays off by default (GUEST_CHARGING unset).
+    expect(body.guest_charging, setup.name).toBe(false);
   }
 });
 
