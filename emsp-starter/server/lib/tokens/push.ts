@@ -363,7 +363,9 @@ export type RetryReport = { sent: number; failed: number; dropped: number };
  * to a peer that is no longer registered, or no longer has a tokens Receiver, is
  * dropped: it pulls our tokens if it registers again. A guest token's push goes to its
  * start's peer alone, by the route stored on its charge (deps.guestTargets); one owed
- * to any other peer is dropped, never sent.
+ * to any other peer, or with no target, is dropped, never sent. One owed to its start's
+ * peer while that peer is unregistered or has no Tokens Receiver stays owed (counted as
+ * failed, retried with the backoff), and so does one whose target lookup fails.
  */
 export async function retryPendingPushes(
   deps: PushDeps,
@@ -394,10 +396,32 @@ export async function retryPendingPushes(
     if (t && isGuestRef(t.driverRef)) {
       // Left owed when this caller cannot tell where it goes.
       if (!deps.guestTargets) continue;
-      const target = await deps.guestTargets(t.id);
-      const peer = byId.get(p.peerId);
-      if (!target || target.peerId !== p.peerId || !peer || !reachable(peer)) {
+      let target: GuestPushTarget | null;
+      try {
+        target = await deps.guestTargets(t.id);
+      } catch (e) {
+        // Left owed; the other rows (account tokens too) still go out.
+        console.error(`Guest token push target lookup failed: ${logText(e)}`);
+        report.failed++;
+        continue;
+      }
+      // Only a row with no target, or one naming another peer, is dropped.
+      if (!target || target.peerId !== p.peerId) {
         await drop(p);
+        continue;
+      }
+      const peer = byId.get(p.peerId);
+      if (!peer || !reachable(peer)) {
+        // The start's peer is unregistered or has lost its Tokens Receiver for now:
+        // the token's end is still owed to it, so it waits with the usual backoff.
+        await deps.tokens.pushFailed({
+          peerId: p.peerId,
+          tokenId: t.id,
+          tokenLastUpdated: t.lastUpdated,
+          error: "The peer is not registered or has no Tokens Receiver.",
+          now: now.toISOString(),
+        });
+        report.failed++;
         continue;
       }
       const outcome = await pushGuestToken(

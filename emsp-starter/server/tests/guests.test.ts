@@ -570,7 +570,7 @@ describe("the guest token", () => {
     expect(
       await pushGuestTokenBeforeStart(
         { commandId: command.id, peer: on, party: cpo.party },
-        { tokens, peers, guests, client: { retries: 0 } },
+        { tokens, peers, guests, commands, client: { retries: 0 } },
       ),
     ).toEqual({ ok: true, pushed: false });
     expect(tokenCalls()).toEqual([]);
@@ -581,7 +581,7 @@ describe("the guest token", () => {
     expect(
       await pushGuestTokenBeforeStart(
         { commandId: later.command.id, peer: off, party: cpo.party },
-        { tokens, peers, guests, client: { retries: 0 } },
+        { tokens, peers, guests, commands, client: { retries: 0 } },
       ),
     ).toMatchObject({ ok: true, pushed: true });
     expect(tokenCalls().map((r) => r.method)).toEqual(["PUT"]);
@@ -601,7 +601,7 @@ describe("the guest token", () => {
       cpo.state.requests.filter((r) => r.path.startsWith("/ocpi/2.2.1/tokens"));
     const pushed = await pushGuestTokenBeforeStart(
       { commandId: command.id, peer: on, party: cpo.party },
-      { tokens, peers, guests, client: { retries: 0 } },
+      { tokens, peers, guests, commands, client: { retries: 0 } },
     );
     expect(pushed).toMatchObject({ ok: true, pushed: true });
     expect(tokenCalls().map((r) => r.method)).toEqual(["PUT"]);
@@ -639,6 +639,7 @@ describe("the guest token", () => {
       { commandId: command.id, peer: hub, party: CPB },
       {
         tokens,
+        commands,
         peers,
         guests,
         client: { retries: 0, transport: down.transport },
@@ -717,6 +718,7 @@ describe("the guest token", () => {
         { commandId: command.id, peer: hub, party: CPB },
         {
           tokens,
+          commands,
           peers,
           guests,
           client: { retries: 0, transport: rec.transport },
@@ -790,7 +792,7 @@ describe("the guest token", () => {
     });
     await pushGuestTokenBeforeStart(
       { commandId: a.command.id, peer: hub, party: CPB },
-      { tokens, peers, guests, client },
+      { tokens, peers, guests, commands, client },
     );
     // Never pushed (a direct CPO).
     const b = await guestStart(other, (await newGuest()).guest.id);
@@ -837,7 +839,7 @@ describe("the guest token", () => {
     });
     await pushGuestTokenBeforeStart(
       { commandId: c.command.id, peer: hub, party: CPB },
-      { tokens, peers, guests, client },
+      { tokens, peers, guests, commands, client },
     );
     const d = await guestStart(other, (await newGuest()).guest.id);
     const past = () => new Date(Date.now() + 27 * 3600_000);
@@ -883,6 +885,163 @@ describe("the guest token", () => {
     ).toEqual([]);
   });
 
+  it("an owed guest push stays owed while its start's peer is unregistered or has no Tokens Receiver, and lands once it is back", async () => {
+    const hub = hubPeer("per_party");
+    const { command, token } = await guestStart(
+      hub,
+      (await newGuest()).guest.id,
+      { party: CPB },
+    );
+    await guests.markTokenPushAttempt(command.id, NOW.toISOString());
+    await tokens.pushFailed({
+      peerId: hub.id,
+      tokenId: token.id,
+      tokenLastUpdated: token.lastUpdated,
+      error: "x",
+      now: NOW.toISOString(),
+    });
+    const rec = recorder();
+    const deps = (at: number) => ({
+      tokens,
+      peers,
+      now: () => new Date(NOW.getTime() + at * 3600_000),
+      client: { retries: 0, transport: rec.transport },
+      guestTargets: guestPushTargets({ guests, commands }),
+    });
+    // Unregistered: kept, counted as failed, its next attempt pushed back.
+    peers.peers.get(hub.id)!.status = "unregistered" as Peer["status"];
+    expect(await retryPendingPushes(deps(1))).toEqual({
+      sent: 0,
+      failed: 1,
+      dropped: 0,
+    });
+    expect([...tokens.pushes.values()]).toEqual([
+      expect.objectContaining({ peerId: hub.id, attempts: 2 }),
+    ]);
+    // Registered again but with no Tokens Receiver: still kept.
+    peers.peers.get(hub.id)!.status = "registered";
+    peers.peers.get(hub.id)!.endpoints = [];
+    expect(await retryPendingPushes(deps(3))).toEqual({
+      sent: 0,
+      failed: 1,
+      dropped: 0,
+    });
+    expect(tokens.pushes.size).toBe(1);
+    expect(rec.sent).toEqual([]);
+    // The Receiver is back: it lands at the start's party and is cleared.
+    peers.peers.get(hub.id)!.endpoints = hub.endpoints;
+    expect(await retryPendingPushes(deps(8))).toEqual({
+      sent: 1,
+      failed: 0,
+      dropped: 0,
+    });
+    expect(rec.sent).toEqual([
+      expect.objectContaining({ method: "PUT", to: "BE-CPB" }),
+    ]);
+    expect(tokens.pushes.size).toBe(0);
+  });
+
+  it("a guest target lookup that fails leaves that row owed, and the account retries still run", async () => {
+    await connect();
+    // An account token, owed to the direct CPO only (made before the hub is known).
+    const account = (await tokens.insertToken({
+      countryCode: "NL",
+      partyId: "ABC",
+      uid: "SAMPLE0001",
+      type: "RFID",
+      contractId: "NL-ABC-C00000001-0",
+      driverRef: "user:00000000-0000-4000-8000-0000000000a1",
+      visualNumber: null,
+      groupId: "NL-ABC-C00000001-0",
+      issuer: "Sample eMSP",
+      whitelist: "ALLOWED",
+      language: null,
+      expiresAt: null,
+      lastUpdated: NOW.toISOString(),
+    }))!;
+    const hub = hubPeer("per_party");
+    const { command, token } = await guestStart(
+      hub,
+      (await newGuest()).guest.id,
+      { party: CPB },
+    );
+    await guests.markTokenPushAttempt(command.id, NOW.toISOString());
+    await tokens.pushFailed({
+      peerId: hub.id,
+      tokenId: token.id,
+      tokenLastUpdated: token.lastUpdated,
+      error: "x",
+      now: NOW.toISOString(),
+    });
+    expect(tokens.pushes.size).toBe(2);
+    const r = await retryPendingPushes({
+      tokens,
+      peers,
+      now: () => new Date(NOW.getTime() + 3600_000),
+      client: { retries: 0 },
+      guestTargets: async () => {
+        throw new Error("database down");
+      },
+    });
+    expect(r).toEqual({ sent: 1, failed: 1, dropped: 0 });
+    expect(
+      cpo.state.requests.filter(
+        (x) => x.method === "PUT" && x.path.includes(`/${account.uid}`),
+      ),
+    ).toHaveLength(1);
+    expect([...tokens.pushes.values()]).toEqual([
+      expect.objectContaining({ peerId: hub.id, tokenId: token.id }),
+    ]);
+  });
+
+  it("the push before the start goes to its command's peer and party, and refuses a caller naming others", async () => {
+    const hub = hubPeer("per_party");
+    const other = hubPeer("per_party");
+    const { command, token } = await guestStart(
+      hub,
+      (await newGuest()).guest.id,
+      { party: CPB },
+    );
+    const rec = recorder();
+    const deps = {
+      tokens,
+      commands,
+      peers,
+      guests,
+      client: { retries: 0, transport: rec.transport },
+    };
+    // Another peer, or another (trusted) party at the same peer: nothing sent.
+    expect(
+      await pushGuestTokenBeforeStart(
+        { commandId: command.id, peer: other, party: CPB },
+        deps,
+      ),
+    ).toMatchObject({ ok: false, pushed: false });
+    expect(
+      await pushGuestTokenBeforeStart(
+        {
+          commandId: command.id,
+          peer: hub,
+          party: { countryCode: "NL", partyId: "CPA" },
+        },
+        deps,
+      ),
+    ).toMatchObject({ ok: false, pushed: false });
+    expect(rec.sent).toEqual([]);
+    expect((await guests.getChargeById(command.id))!.tokenPushAt).toBeNull();
+    // Named by its command alone: the start's peer and party.
+    expect(
+      await pushGuestTokenBeforeStart({ commandId: command.id }, deps),
+    ).toMatchObject({ ok: true, pushed: true });
+    expect(rec.sent).toEqual([
+      expect.objectContaining({
+        method: "PUT",
+        url: expect.stringContaining(`/tokens/NL/ABC/${token.uid}?`),
+        to: "BE-CPB",
+      }),
+    ]);
+  });
+
   it("behind a hub that pushes per party, goes to the start's party only; an untrusted party gets nothing", async () => {
     const hub = hubPeer("per_party");
     const { guest } = await newGuest();
@@ -892,6 +1051,7 @@ describe("the guest token", () => {
       { commandId: command.id, peer: hub, party: CPB },
       {
         tokens,
+        commands,
         peers,
         guests,
         client: { retries: 0, transport: rec.transport },
@@ -920,6 +1080,7 @@ describe("the guest token", () => {
       },
       {
         tokens,
+        commands,
         peers,
         guests,
         client: { retries: 0, transport: rec.transport },
@@ -961,6 +1122,7 @@ describe("the guest token", () => {
       { commandId: command.id, peer: hub, party: CPB },
       {
         tokens,
+        commands,
         peers,
         guests,
         client: { retries: 0, transport: rec.transport },
@@ -994,7 +1156,7 @@ describe("the guest token", () => {
       (
         await pushGuestTokenBeforeStart(
           { commandId: a.command.id, peer: hub, party: CPB },
-          { tokens, peers, guests, client },
+          { tokens, peers, guests, commands, client },
         )
       ).ok,
     ).toBe(false);
@@ -1006,7 +1168,7 @@ describe("the guest token", () => {
     expect(
       await pushGuestTokenBeforeStart(
         { commandId: b.command.id, peer: hub, party: CPB },
-        { tokens, peers, guests, client },
+        { tokens, peers, guests, commands, client },
       ),
     ).toEqual({ ok: true, pushed: false });
     expect(rec.sent).toEqual([]);
@@ -1021,6 +1183,7 @@ describe("the guest token", () => {
       { commandId: command.id, peer: on, party: cpo.party },
       {
         tokens,
+        commands,
         peers,
         guests,
         client: {

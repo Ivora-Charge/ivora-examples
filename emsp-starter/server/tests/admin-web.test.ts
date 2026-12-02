@@ -7,6 +7,7 @@ vi.mock(
 );
 
 import {
+  guestTokenAction,
   hubPartyAction,
   listPeersAction,
   syncPeerAction,
@@ -1117,13 +1118,14 @@ describe("refunds: partial or full, with a reason and an audit log", () => {
   });
 });
 
-describe("the admin gate on reconciliation, audit, driver, refund and holds-left-behind actions", () => {
+describe("the admin gate on reconciliation, audit, driver, refund, holds-left-behind and guest token actions", () => {
   const actions = {
     reconcileAction,
     paymentAuditAction,
     driverAccountAction,
     refundAction,
     leftBehindAction,
+    guestTokenAction,
   };
   const raw = (fields: Record<string, string>) => {
     const f = new FormData();
@@ -1282,6 +1284,56 @@ describe("the admin gate on reconciliation, audit, driver, refund and holds-left
       setDatabaseCheckForTests(undefined);
       setTokenStoreForTests(undefined);
     }
+  });
+
+  it("guestTokenAction: a viewer saves nothing, an admin saves, a pending migration is named", async () => {
+    process.env.DEMO_MODE = "false";
+    Object.assign(process.env, LIVE_ENV);
+    const peer = await peers.createPeer({
+      label: "Sample CPO",
+      direction: "outbound",
+    });
+    const save = () =>
+      guestTokenAction(
+        {},
+        raw({ peerId: peer.id, rev: "0", push: "push", type: "APP_USER" }),
+      );
+    resetRequest();
+    delete process.env.ADMIN_SECRET;
+    signIn("viewer");
+    expect(await save()).toMatchObject({ ok: false, code: "read_only" });
+    expect(
+      (await peers.getPeer(peer.id))!.guestTokenType ?? "AD_HOC_USER",
+    ).toBe("AD_HOC_USER");
+
+    // The save function of the guest foundations migration is missing.
+    const held = peers.setGuestTokenSettings.bind(peers);
+    peers.setGuestTokenSettings = async () => {
+      throw new DatabaseRequestError("no such function", 404, "PGRST202");
+    };
+    setDatabaseCheckForTests(async () => ({
+      state: "pending",
+      shipped: 2,
+      applied: 1,
+      pending: ["202612020001_guest_foundations.sql"],
+      newest: "202612020001_guest_foundations.sql",
+    }));
+    try {
+      signIn("admin");
+      const r = await save();
+      expect(r).toMatchObject({ ok: false, code: "migration_pending" });
+      expect(r.message).toContain("202612020001_guest_foundations.sql");
+      expect(r.nextStep).toContain("Setup");
+    } finally {
+      setDatabaseCheckForTests(undefined);
+      peers.setGuestTokenSettings = held;
+    }
+
+    expect(await save()).toMatchObject({ ok: true });
+    expect(await peers.getPeer(peer.id)).toMatchObject({
+      guestTokenPush: true,
+      guestTokenType: "APP_USER",
+    });
   });
 
   it("records the signed-in admin, not the secret, on a refund", async () => {

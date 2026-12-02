@@ -180,18 +180,21 @@ export async function createGuestCharge(
 export type GuestPushDeps = Omit<PushDeps, "tokens" | "guestTargets"> & {
   tokens: TokenStore;
   guests: GuestStore;
+  commands: CommandStore;
 };
 
 /**
  * The push before the start (Amendment 1a, section 1): pushes the charge's token, valid
- * and NEVER, to the start's peer alone (`peer`, the command's; `party`, the start's CPO
- * party), as fixed on the charge, and waits for the answer. Records that a push is about
- * to be made before the first attempt, so the token's end is owed to that peer from then
- * on. `ok: true` with `pushed: false` when the charge needs no push, and in demo mode.
- * The start sends START_SESSION only after `ok`; a failure is not retried later.
+ * and NEVER, to the start's peer alone, as fixed on the charge, and waits for the
+ * answer. The peer and the CPO party are the charge's start command's own (never the
+ * caller's): a caller that names them must name the same ones, or nothing is sent.
+ * Records that a push is about to be made before the first attempt, so the token's end
+ * is owed to that peer from then on. `ok: true` with `pushed: false` when the charge
+ * needs no push, and in demo mode. The start sends START_SESSION only after `ok`; a
+ * failure is not retried later.
  */
 export async function pushGuestTokenBeforeStart(
-  input: { commandId: string; peer: Peer; party: Party },
+  input: { commandId: string; peer?: Peer; party?: Party },
   deps: GuestPushDeps,
 ): Promise<{ ok: boolean; pushed: boolean; outcome?: PushOutcome }> {
   const charge = await deps.guests.getChargeById(input.commandId);
@@ -199,20 +202,27 @@ export async function pushGuestTokenBeforeStart(
   if (!charge.tokenPushRequired || !charge.tokenPushRoute)
     return { ok: true, pushed: false };
   if (isDemo()) return { ok: true, pushed: false };
+  const command = await deps.commands.get(charge.commandId);
+  const peer = command ? await deps.peers.getPeer(command.peerId) : null;
+  if (!command || !peer) return { ok: false, pushed: false };
+  const party: Party = {
+    countryCode: command.toCountryCode,
+    partyId: command.toPartyId,
+  };
   const refuse = (error: string) => ({
     ok: false,
     pushed: false,
-    outcome: {
-      peerId: input.peer.id,
-      label: input.peer.label,
-      ok: false,
-      error,
-    },
+    outcome: { peerId: peer.id, label: peer.label, ok: false, error },
   });
+  if (
+    (input.peer && input.peer.id !== peer.id) ||
+    (input.party && !sameParty(input.party, party))
+  )
+    return refuse("The peer or party is not the start's.");
   // A valid token goes to a party behind a hub only while that party is trusted.
   if (
     charge.tokenPushRoute === "per_party" &&
-    !trustedParties(input.peer).some((p) => sameParty(p, input.party))
+    !trustedParties(peer).some((p) => sameParty(p, party))
   )
     return refuse("The start's party is not trusted at the peer.");
   const now = deps.now?.() ?? new Date();
@@ -222,10 +232,10 @@ export async function pushGuestTokenBeforeStart(
   if (!token || !tokenValid(token, now))
     return refuse("The guest token has ended.");
   const outcome = await pushGuestToken(
-    input.peer,
+    peer,
     token,
     { method: "PUT" },
-    { route: charge.tokenPushRoute, party: input.party },
+    { route: charge.tokenPushRoute, party },
     deps,
     { queue: false },
   );
