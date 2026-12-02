@@ -19,8 +19,9 @@ import { tokenReceivers } from "./push";
 /**
  * APP_USER and RFID are accounts' tokens. AD_HOC_USER is a guest charge's one-time token
  * (lib/guests/token.ts), whose driver reference is `guest:<id>`; a guest token may also be
- * APP_USER at a hub that refuses AD_HOC_USER. Guest tokens are never owed to the push
- * outbox and never listed by the Tokens Sender.
+ * APP_USER at a hub that refuses AD_HOC_USER. Guest tokens are never owed to every peer
+ * and never listed by the Tokens Sender: a guest token whose charge began the push before
+ * the start is owed to that charge's own peer only (emsp_tokens_owe_push).
  */
 export type DriverTokenType = "APP_USER" | "RFID" | "AD_HOC_USER";
 export type TokenStatus = "active" | "blocked" | "expired";
@@ -162,6 +163,12 @@ const ms = (iso: string) => Date.parse(iso);
 export class MemoryTokenStore implements TokenStore {
   readonly tokens = new Map<string, DriverToken>();
   readonly pushes = new Map<string, PendingPush>();
+  /**
+   * The database trigger's guest rule: the peer a guest token is owed to (its charge's
+   * start's peer, once the push before the start began), or null. Set by whoever keeps
+   * the guest charges and commands (tests); unset, a guest token is owed to nobody.
+   */
+  guestPushPeer?: (tokenId: string) => string | null;
 
   constructor(private readonly peers?: PeerStore) {
     // The hub push-mode switch owes through this outbox in its own step (MemoryPeerStore).
@@ -185,9 +192,14 @@ export class MemoryTokenStore implements TokenStore {
     for (const p of this.pushes.values())
       if (p.peerId === peerId) p.pushGen = gen;
     if (!owe) return 0;
+    // Like the database function: the catch-up leaves guest tokens out.
+    let owed = 0;
     for (const t of this.tokens.values())
-      this.owe(t, [{ id: peerId, gen }], now);
-    return this.tokens.size;
+      if (!isGuestRef(t.driverRef)) {
+        this.owe(t, [{ id: peerId, gen }], now);
+        owed++;
+      }
+    return owed;
   }
 
   /**
@@ -199,8 +211,13 @@ export class MemoryTokenStore implements TokenStore {
     peers: { id: string; gen: number }[],
     dueAt?: string,
   ) {
-    // Like the database's trigger: a guest token is never owed to every peer.
-    if (isGuestRef(t.driverRef)) return;
+    // Like the database's trigger: a guest token is never owed to every peer, only to
+    // its charge's peer once the push before the start began.
+    if (isGuestRef(t.driverRef)) {
+      const peerId = this.guestPushPeer?.(t.id);
+      if (!peerId) return;
+      peers = [{ id: peerId, gen: 0 }];
+    }
     const due = dueAt ? ms(dueAt) : ms(t.lastUpdated) + FIRST_PUSH_GRACE_MS;
     for (const { id: peerId, gen } of peers) {
       const key = `${peerId}:${t.id}`;

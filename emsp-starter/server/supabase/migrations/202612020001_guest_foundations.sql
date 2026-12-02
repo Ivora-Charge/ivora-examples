@@ -45,11 +45,25 @@ create table public.emsp_guest_charges (
   -- The start. Its driver_ref is 'guest:' || guest_id.
   command_id uuid primary key references public.emsp_commands (id),
   guest_id uuid not null references public.emsp_guests (id),
-  -- The charge's own OCPI token, and the type it was issued with: AD_HOC_USER, or
-  -- APP_USER at a roaming hub that refuses AD_HOC_USER (the peer's guest_token_type).
-  token_id uuid unique references public.emsp_tokens (id),
-  token_type text check (token_type in ('AD_HOC_USER', 'APP_USER')),
-  -- When the token was pushed to the peer before the start (hubs that need it), if it was.
+  -- The charge's own OCPI token, made with the charge (the guest start's first step),
+  -- and the type it was issued with: AD_HOC_USER, or APP_USER at a roaming hub that
+  -- refuses AD_HOC_USER (the peer's guest_token_type).
+  token_id uuid not null unique references public.emsp_tokens (id),
+  token_type text not null check (token_type in ('AD_HOC_USER', 'APP_USER')),
+  -- Whether the token is pushed to the start's peer before START_SESSION (Amendment 1a):
+  -- fixed at the first step from the peer's setting; a later change of the setting
+  -- applies to later charges only.
+  token_push_required boolean not null,
+  -- How the push is addressed, fixed with it: 'direct' (the CPO's own party), 'hub'
+  -- (the roaming hub's own party) or 'per_party' (the start's CPO party behind a hub).
+  -- Every later push of this token (the invalid one at the end, and its retries) goes
+  -- to the start's peer alone, the same way. Null when no push is made.
+  token_push_route text check (token_push_route in ('direct', 'hub', 'per_party')),
+  -- Set before the first attempt of the push before the start. From then on every
+  -- change of the token is owed to the start's peer (emsp_tokens_owe_push), also when
+  -- that push got no answer: we do not guess what the peer kept.
+  token_push_at timestamptz,
+  -- When a push before the start was accepted, if one was.
   token_pushed_at timestamptz,
   -- Optional, unverified, typed by the guest. Cleared by the retention pass.
   email text check (char_length(email) between 3 and 254),
@@ -78,7 +92,9 @@ create table public.emsp_guest_charges (
     (agreement_version is null) = (agreed_at is null)
     and (agreed_at is null) = (agreed_max_rest is null)
   ),
-  check ((token_id is null) = (token_type is null))
+  check ((token_push_route is not null) = token_push_required),
+  check (token_push_at is null or token_push_required),
+  check (token_pushed_at is null or token_push_at is not null)
 );
 
 create index emsp_guest_charges_guest_idx
@@ -128,6 +144,9 @@ create table public.emsp_guest_settings (
   rev bigint not null default 0,
   saved_at timestamptz,
   saved_by text check (char_length(saved_by) between 1 and 100),
+  -- When the retention pass last ran (emsp_guest_retention): it runs once a day, however
+  -- often the cron job calls it.
+  retention_ran_at timestamptz,
   check ((saved_at is null) = (saved_by is null))
 );
 
@@ -436,15 +455,22 @@ alter table public.emsp_tokens add constraint emsp_tokens_guest_check
     and (driver_ref not like 'guest:%' or (whitelist = 'NEVER' and type in ('AD_HOC_USER', 'APP_USER')))
   ) not valid;
 
--- One APP_USER token per account. A guest has one token per charge, of the type its
--- peer takes (APP_USER at a hub that refuses AD_HOC_USER), so guests are left out.
+-- One APP_USER token per account, and per contract. A guest has one token per charge,
+-- of the type its peer takes (APP_USER at a hub that refuses AD_HOC_USER), each with a
+-- new random contract ID, so guests are left out of both (Amendment 1a, section 6).
 drop index public.emsp_tokens_app_user_driver_idx;
 create unique index emsp_tokens_app_user_driver_idx
   on public.emsp_tokens (driver_ref) where type = 'APP_USER' and driver_ref not like 'guest:%';
+drop index public.emsp_tokens_app_user_contract_idx;
+create unique index emsp_tokens_app_user_contract_idx
+  on public.emsp_tokens (contract_id) where type = 'APP_USER' and driver_ref not like 'guest:%';
 
--- Guest tokens are never owed to every peer: the outbox trigger skips them. A roaming
--- hub that needs the token before the start gets it pushed by the start itself, to that
--- hub only (a later build), not through this outbox.
+-- Guest tokens are never owed to every peer. A guest token whose charge made (or began)
+-- the push before the start (token_push_at set) is owed to that charge's own peer only,
+-- on every change: the push of the token as no longer valid when the charge ends is
+-- retried until it lands (Amendment 1a, section 2). The retry job sends it the way the
+-- charge stored (token_push_route), whatever the peer's push mode is by then. A guest
+-- token never pushed is owed to nobody: it only ever travels inside START_SESSION.
 create or replace function public.emsp_tokens_owe_push() returns trigger
 language plpgsql
 security invoker
@@ -452,6 +478,20 @@ set search_path = ''
 as $$
 begin
   if new.driver_ref like 'guest:%' then
+    insert into public.emsp_token_pushes as q (
+      peer_id, token_id, token_last_updated, attempts, last_error, next_attempt_at, updated_at, push_gen
+    )
+    select p.id, new.id, new.last_updated, 0, '', new.last_updated + interval '1 minute', now(), p.push_gen
+    from public.emsp_guest_charges as gc
+    join public.emsp_commands as c on c.id = gc.command_id
+    join public.emsp_ocpi_peers as p on p.id = c.peer_id
+    where gc.token_id = new.id
+      and gc.token_push_at is not null
+    for share of p
+    on conflict (peer_id, token_id) do update set
+      token_last_updated = greatest(q.token_last_updated, excluded.token_last_updated),
+      next_attempt_at = least(q.next_attempt_at, excluded.next_attempt_at),
+      updated_at = excluded.updated_at;
     return null;
   end if;
   insert into public.emsp_token_pushes as q (
@@ -603,11 +643,60 @@ alter table public.emsp_ocpi_peers add column guest_token_push boolean;
 alter table public.emsp_ocpi_peers add column guest_token_type text not null
   default 'AD_HOC_USER' check (guest_token_type in ('AD_HOC_USER', 'APP_USER'));
 
+-- Saves a peer's two guest token settings if the peer's revision is still
+-- p_expected_rev (compare-and-set; the peer's rev trigger raises it), and audits the old
+-- and new values in the same transaction (Amendment 1a, section 4). p_push null:
+-- follow the kind of peer. Returns the saved peer; no row when the peer changed or is
+-- not found.
+create function public.emsp_ocpi_peer_set_guest_token(
+  p_peer_id uuid,
+  p_expected_rev bigint,
+  p_push boolean,
+  p_type text,
+  p_actor text
+) returns table (peer_row jsonb)
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_old public.emsp_ocpi_peers;
+  v_new public.emsp_ocpi_peers;
+begin
+  if p_type is null or p_type not in ('AD_HOC_USER', 'APP_USER') then
+    raise exception 'guest token type must be AD_HOC_USER or APP_USER';
+  end if;
+  select * into v_old from public.emsp_ocpi_peers as p
+  where p.id = p_peer_id and p.rev = p_expected_rev
+  for no key update;
+  if not found then
+    return;
+  end if;
+  update public.emsp_ocpi_peers as p
+  set guest_token_push = p_push, guest_token_type = p_type, updated_at = now()
+  where p.id = p_peer_id
+  returning p.* into v_new;
+  insert into public.emsp_audit_log (actor, action, subject_type, subject_id, details)
+  values (
+    p_actor, 'ocpi.peer.guest_token_set', 'ocpi_peer', p_peer_id::text,
+    jsonb_build_object(
+      'from', jsonb_build_object('guest_token_push', v_old.guest_token_push, 'guest_token_type', v_old.guest_token_type),
+      'to', jsonb_build_object('guest_token_push', v_new.guest_token_push, 'guest_token_type', v_new.guest_token_type)
+    )
+  );
+  return query select to_jsonb(v_new);
+end;
+$$;
+revoke execute on function public.emsp_ocpi_peer_set_guest_token(uuid, bigint, boolean, text, text) from public, anon, authenticated;
+grant execute on function public.emsp_ocpi_peer_set_guest_token(uuid, bigint, boolean, text, text) to service_role;
+
 -- 11. Retention (README, Retention), run by the daily pass in the cron job ----------------
 
--- In one transaction:
+-- Once a day: a call within 23 hours of the last run that ran changes nothing and
+-- answers ran = false (the cron job calls it on every run). In one transaction:
 -- - a guest that never had a hold (every charge's payment absent or failed, no start
---   still open) is deleted 7 days after it was made, with its charges;
+--   still open, and no push of a charge's token still owed to a peer) is deleted 7 days
+--   after it was made, with its charges;
 -- - a guest's secret hash is cleared 30 days after its last charge settled;
 -- - a charge's email is cleared 30 days after settlement (never while its payment is
 --   under review or disputed), or 7 days after a charge that ended with no hold;
@@ -617,6 +706,7 @@ alter table public.emsp_ocpi_peers add column guest_token_type text not null
 -- when it has no payment). Returns what it did.
 create function public.emsp_guest_retention(p_now timestamptz)
 returns table (
+  ran boolean,
   guests_deleted integer,
   secrets_cleared integer,
   emails_cleared integer,
@@ -635,7 +725,17 @@ declare
   v_cards integer := 0;
   v_n integer;
   v_ids uuid[];
+  v_last timestamptz;
 begin
+  -- Once a day. The lock also keeps two overlapping cron runs from both running it.
+  select s.retention_ran_at into v_last from public.emsp_guest_settings as s
+  where s.id for update;
+  if not found or (v_last is not null and v_last > p_now - interval '23 hours') then
+    return query select false, 0, 0, 0, 0, 0;
+    return;
+  end if;
+  update public.emsp_guest_settings set retention_ran_at = p_now where id;
+
   -- Guests without money, locked first so no charge is added to one meanwhile.
   select coalesce(array_agg(x.id), '{}') into v_ids from (
     select g.id from public.emsp_guests as g
@@ -648,6 +748,10 @@ begin
           and (
             (p.id is not null and p.status <> 'failed')
             or c.status in ('claimed', 'sending', 'accepted')
+            -- Its route is on the charge: kept until the push lands.
+            or exists (
+              select 1 from public.emsp_token_pushes as q where q.token_id = gc.token_id
+            )
           )
       )
     for update of g
@@ -721,7 +825,7 @@ begin
   get diagnostics v_n = row_count;
   v_cards := v_n;
 
-  return query select v_guests, v_secrets, v_emails, v_clients, v_cards;
+  return query select true, v_guests, v_secrets, v_emails, v_clients, v_cards;
 end;
 $$;
 revoke execute on function public.emsp_guest_retention(timestamptz) from public, anon, authenticated;

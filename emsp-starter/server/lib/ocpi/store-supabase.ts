@@ -211,6 +211,27 @@ export class SupabasePeerStore implements PeerStore {
       : null;
   }
 
+  async setGuestTokenSettings(input: {
+    peerId: string;
+    push: boolean | null;
+    type: "AD_HOC_USER" | "APP_USER";
+    ifRev: number;
+    actor: string;
+  }) {
+    const [row] = await this.rest<{ peer_row: PeerRow }[]>(
+      "POST",
+      "rpc/emsp_ocpi_peer_set_guest_token",
+      {
+        p_peer_id: input.peerId,
+        p_expected_rev: Math.trunc(input.ifRev),
+        p_push: input.push,
+        p_type: input.type,
+        p_actor: input.actor,
+      },
+    );
+    return row ? toPeer(row.peer_row) : null;
+  }
+
   async issueToken(token: NewToken) {
     await this.rest("POST", "emsp_ocpi_issued_tokens", {
       token_hash: token.hash,

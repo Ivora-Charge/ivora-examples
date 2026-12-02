@@ -106,6 +106,6 @@ export const MIGRATIONS: readonly ShippedMigration[] = [
   },
   {
     file: "202612020001_guest_foundations.sql",
-    probe: { table: "emsp_guest_charges", column: "command_id" },
+    probe: { table: "emsp_guest_charges", column: "token_push_route" },
   },
 ];

@@ -1,5 +1,6 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
+import type { GuestPushRoute } from "@/lib/tokens/push";
 
 /**
  * Guests, their charges and the guest charging setting (emsp_guests,
@@ -22,12 +23,26 @@ export type Guest = {
 /** AD_HOC_USER by default; APP_USER at a roaming hub that refuses AD_HOC_USER. */
 export type GuestTokenType = "AD_HOC_USER" | "APP_USER";
 
+/** How a guest token is pushed to its start's peer: fixed on the charge (push.ts). */
+export type { GuestPushRoute };
+
 export type GuestCharge = {
   /** The START_SESSION command: also the charge's ID. */
   commandId: string;
   guestId: string;
-  tokenId: string | null;
-  tokenType: GuestTokenType | null;
+  /** The charge's own one-time token, made with the charge. */
+  tokenId: string;
+  tokenType: GuestTokenType;
+  /** Whether the token is pushed to the peer before the start: fixed at the first step. */
+  tokenPushRequired: boolean;
+  /** How it is pushed; null when it is not. */
+  tokenPushRoute: GuestPushRoute | null;
+  /**
+   * Set before the first attempt of the push before the start. From then on every
+   * change of the token is owed to the start's peer, by tokenPushRoute.
+   */
+  tokenPushAt: string | null;
+  /** When a push before the start was accepted. */
   tokenPushedAt: string | null;
   email: string | null;
   emailSends: number;
@@ -47,7 +62,15 @@ export type GuestCharge = {
   updatedAt: string;
 };
 
-export type NewGuestCharge = Pick<GuestCharge, "commandId" | "guestId"> &
+export type NewGuestCharge = Pick<
+  GuestCharge,
+  | "commandId"
+  | "guestId"
+  | "tokenId"
+  | "tokenType"
+  | "tokenPushRequired"
+  | "tokenPushRoute"
+> &
   Partial<
     Pick<
       GuestCharge,
@@ -87,6 +110,8 @@ export type GuestSettings = {
 };
 
 export type RetentionReport = {
+  /** False when the pass ran less than 23 hours ago: it runs once a day. */
+  ran: boolean;
   guestsDeleted: number;
   secretsCleared: number;
   emailsCleared: number;
@@ -117,13 +142,12 @@ export interface GuestStore {
 
   /** Null when the command has a charge already. */
   insertCharge(c: NewGuestCharge, now: string): Promise<GuestCharge | null>;
-  /** Sets the charge's token once; null when it has one already (or no such charge). */
-  setChargeToken(
-    commandId: string,
-    tokenId: string,
-    tokenType: GuestTokenType,
-    now: string,
-  ): Promise<GuestCharge | null>;
+  /**
+   * Records, before the first attempt, that the charge's token is about to be pushed to
+   * its peer (the first time only; later calls keep it). From then on every change of
+   * the token is owed to that peer.
+   */
+  markTokenPushAttempt(commandId: string, now: string): Promise<void>;
   /** Records that the charge's token was pushed to its peer before the start. */
   markTokenPushed(commandId: string, now: string): Promise<void>;
   /** The guest's own charge; null for another guest's (answer 404). */
@@ -144,13 +168,15 @@ export interface GuestStore {
   }): Promise<GuestSettings | null>;
 
   /**
-   * The retention pass (README, Retention). Null on a database without the guest
-   * tables yet (the 202612020001 migration not run): nothing to keep or clear.
+   * The retention pass (README, Retention), once a day: `ran: false` within 23 hours of
+   * the last run. Null on a database without the guest tables yet (the 202612020001
+   * migration not run): nothing to keep or clear.
    */
   retention(now: string): Promise<RetentionReport | null>;
 }
 
-const DAY = 86_400_000;
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 const ms = (iso: string) => Date.parse(iso);
 
 export function validLimitMultiple(n: unknown): n is number {
@@ -177,6 +203,8 @@ export class MemoryGuestStore implements GuestStore {
     savedAt: null,
     savedBy: null,
   };
+  /** When the retention pass last ran. */
+  retentionRanAt: string | null = null;
   /** The audit rows saveSettings wrote, for tests. */
   readonly audits: { actor: string; from: unknown; to: unknown }[] = [];
 
@@ -232,11 +260,17 @@ export class MemoryGuestStore implements GuestStore {
   async insertCharge(c: NewGuestCharge, now: string) {
     if (this.charges.has(c.commandId)) return null;
     if (!this.guests.has(c.guestId)) throw new Error("No such guest.");
+    for (const other of this.charges.values())
+      if (other.tokenId === c.tokenId)
+        throw new Error("The token belongs to another charge.");
     const charge: GuestCharge = {
       commandId: c.commandId,
       guestId: c.guestId,
-      tokenId: null,
-      tokenType: null,
+      tokenId: c.tokenId,
+      tokenType: c.tokenType,
+      tokenPushRequired: c.tokenPushRequired,
+      tokenPushRoute: c.tokenPushRequired ? c.tokenPushRoute : null,
+      tokenPushAt: null,
       tokenPushedAt: null,
       email: c.email ?? null,
       emailSends: 0,
@@ -259,23 +293,16 @@ export class MemoryGuestStore implements GuestStore {
     return structuredClone(charge);
   }
 
-  async setChargeToken(
-    commandId: string,
-    tokenId: string,
-    tokenType: GuestTokenType,
-    now: string,
-  ) {
+  async markTokenPushAttempt(commandId: string, now: string) {
     const c = this.charges.get(commandId);
-    if (!c || c.tokenId !== null) return null;
-    for (const other of this.charges.values())
-      if (other.tokenId === tokenId) return null;
-    Object.assign(c, { tokenId, tokenType, updatedAt: now });
-    return structuredClone(c);
+    if (c && c.tokenPushRequired && c.tokenPushAt === null)
+      Object.assign(c, { tokenPushAt: now, updatedAt: now });
   }
 
   async markTokenPushed(commandId: string, now: string) {
     const c = this.charges.get(commandId);
-    if (c) Object.assign(c, { tokenPushedAt: now, updatedAt: now });
+    if (c && c.tokenPushAt !== null)
+      Object.assign(c, { tokenPushedAt: now, updatedAt: now });
   }
 
   async getCharge(guestId: string, commandId: string) {
@@ -342,7 +369,18 @@ export class MemoryGuestStore implements GuestStore {
 
   async retention(now: string): Promise<RetentionReport> {
     const t = ms(now);
+    if (this.retentionRanAt && ms(this.retentionRanAt) > t - 23 * HOUR)
+      return {
+        ran: false,
+        guestsDeleted: 0,
+        secretsCleared: 0,
+        emailsCleared: 0,
+        clientHashesCleared: 0,
+        fingerprintsCleared: 0,
+      };
+    this.retentionRanAt = now;
     const report: RetentionReport = {
+      ran: true,
       guestsDeleted: 0,
       secretsCleared: 0,
       emailsCleared: 0,

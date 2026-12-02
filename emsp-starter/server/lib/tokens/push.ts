@@ -6,7 +6,7 @@ import { hubParty, isHubPeer, trustedParties } from "@/lib/ocpi/parties";
 import type { Peer, PeerStore } from "@/lib/ocpi/store";
 import type { Token } from "@/lib/ocpi/token-objects";
 import { decryptToken } from "@/lib/ocpi/tokens";
-import { ocpiTimestamp, sameParty, type Party } from "@/lib/ocpi/types";
+import { ocpiTimestamp, type Party } from "@/lib/ocpi/types";
 import { isGuestRef } from "@/lib/guests/ref";
 import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
@@ -40,7 +40,32 @@ export type PushDeps = {
   peers: PeerStore;
   client?: ClientOptions;
   now?: () => Date;
+  /**
+   * Where a guest token owed through the outbox goes (lib/guests/token.ts,
+   * guestPushTargets). Without it the retry job leaves guest tokens' pushes owed.
+   */
+  guestTargets?: GuestPushTargets;
 };
+
+/**
+ * How a guest token is addressed, fixed on its charge (Amendment 1a): to a direct CPO's
+ * own party ("direct"), to a roaming hub's own party ("hub"), or to the start's CPO
+ * party behind a hub ("per_party").
+ */
+export type GuestPushRoute = "direct" | "hub" | "per_party";
+
+/** Where a guest token goes: its start's peer alone, by the charge's stored route. */
+export type GuestPushTarget = {
+  peerId: string;
+  route: GuestPushRoute;
+  /** The start's CPO party. */
+  party: Party;
+};
+
+/** The target of a guest token by its ID; null when it was never pushed. */
+export type GuestPushTargets = (
+  tokenId: string,
+) => Promise<GuestPushTarget | null>;
 
 export type PushOutcome = {
   peerId: string;
@@ -142,6 +167,8 @@ async function send(
   deps: Pick<PushDeps, "client">,
   now: Date,
   to: Party[] = recipients(peer),
+  // In hub mode the path names the hub's own party; otherwise the token's own.
+  toHub: boolean = isHubPeer(peer) && peer.hubPushMode === "hub",
 ) {
   const url = tokensReceiver(peer)!;
   const full = toOcpiToken(t, now);
@@ -152,9 +179,7 @@ async function send(
           [...change.fields, "last_updated" as const].map((f) => [f, full[f]]),
         );
   // One request per recipient; the first failure fails the push and it is all retried.
-  const toHub = isHubPeer(peer) && peer.hubPushMode === "hub";
   for (const party of to) {
-    // In hub mode the path names the hub's own party; otherwise the token's own.
     const at = toHub
       ? party
       : { countryCode: t.countryCode, partyId: t.partyId };
@@ -237,57 +262,92 @@ export async function pushToken(
   return Promise.all(peers.map((p) => pushTo(p, t, change, deps, now)));
 }
 
+class GuestPushError extends Error {}
+
+/** Whom a guest token goes to at `peer`, by its stored route; null: nobody there. */
+function guestRecipients(
+  peer: Peer,
+  target: Pick<GuestPushTarget, "route" | "party">,
+): { to: Party[]; toHub: boolean } | null {
+  if (target.route === "hub") {
+    const hub = isHubPeer(peer) ? hubParty(peer) : undefined;
+    return hub ? { to: [hub], toHub: true } : null;
+  }
+  if (target.route === "per_party")
+    return isHubPeer(peer) ? { to: [target.party], toHub: false } : null;
+  const cpo = peer.roles.find((r) => r.role === "CPO") ?? peer.roles[0];
+  return cpo
+    ? {
+        to: [{ countryCode: cpo.country_code, partyId: cpo.party_id }],
+        toHub: false,
+      }
+    : null;
+}
+
+/** Whether a peer can take a push at all: registered, with our token and a Receiver. */
+const reachable = (peer: Peer) =>
+  peer.status === "registered" && !!peer.tokenCiphertext && !!tokensReceiver(peer);
+
 /**
- * Sends one change of `t` to `peer` only, and waits for it: no outbox row is written or
- * cleared, and no other peer is told. For a guest token, which goes to the one peer its
- * start is at (and only when that peer needs it before the start). Behind a hub that
- * pushes per party, it goes to `only` (the start's CPO party, when it is trusted), not
- * to every trusted party. Throws nothing: the outcome says whether it landed.
+ * Sends one change of guest token `t` to its start's peer alone, addressed by the route
+ * stored on its charge (never by the peer's current push mode), and waits. After it
+ * lands the token is read again, and a newer version (the token ended meanwhile) goes
+ * out too. With `queue` (every push after the start's own), a failure is recorded in
+ * the outbox for the retry job, and a landed push clears what the peer is owed; without
+ * it (the push before the start, which is never retried later) a failure is only
+ * returned. Never another peer. Throws nothing.
  */
-export async function pushTokenToPeer(
+export async function pushGuestToken(
   peer: Peer,
   t: DriverToken,
   change: TokenChange,
-  deps: Omit<PushDeps, "tokens">,
-  only?: Party,
+  target: Pick<GuestPushTarget, "route" | "party">,
+  deps: PushDeps,
+  { queue }: { queue: boolean },
 ): Promise<PushOutcome> {
-  if (isDemo())
-    return {
-      peerId: peer.id,
-      label: peer.label,
-      ok: false,
-      error: "demo mode",
-    };
-  const to = only
-    ? recipients(peer).filter(
-        (r) =>
-          !isHubPeer(peer) || peer.hubPushMode === "hub" || sameParty(r, only),
-      )
-    : recipients(peer);
-  if (
-    peer.status !== "registered" ||
-    !peer.tokenCiphertext ||
-    !tokensReceiver(peer) ||
-    to.length === 0
-  )
-    return {
-      peerId: peer.id,
-      label: peer.label,
-      ok: false,
-      error: "The peer has no tokens Receiver to push to.",
-    };
+  const fail = (error: string): PushOutcome => ({
+    peerId: peer.id,
+    label: peer.label,
+    ok: false,
+    error,
+  });
+  if (isDemo()) return fail("demo mode");
+  if (!isGuestRef(t.driverRef)) return fail("Not a guest token.");
   const now = deps.now?.() ?? new Date();
+  const addr = guestRecipients(peer, target);
+  let sent = t;
   try {
-    await send(peer, t, change, deps, now, to);
+    if (!reachable(peer))
+      throw new GuestPushError("The peer has no tokens Receiver to push to.");
+    if (!addr)
+      throw new GuestPushError("The peer has nobody to address the token to.");
+    await send(peer, sent, change, deps, now, addr.to, addr.toHub);
+    for (let i = 0; i < MAX_FOLLOW_UPS; i++) {
+      const latest = await deps.tokens.getTokenById(t.id);
+      if (
+        !latest ||
+        Date.parse(latest.lastUpdated) <= Date.parse(sent.lastUpdated)
+      )
+        break;
+      sent = latest;
+      await send(peer, sent, { method: "PUT" }, deps, now, addr.to, addr.toHub);
+    }
+    // No generation check: a guest token goes by its stored route, whatever the mode.
+    if (queue)
+      await deps.tokens.pushSucceeded(peer.id, t.id, sent.lastUpdated, null);
     return { peerId: peer.id, label: peer.label, ok: true };
   } catch (e) {
-    console.error(`Token push to peer ${peer.id} failed: ${logText(e)}`);
-    return {
-      peerId: peer.id,
-      label: peer.label,
-      ok: false,
-      error: errorText(e),
-    };
+    const error = e instanceof GuestPushError ? e.message : errorText(e);
+    if (queue)
+      await deps.tokens.pushFailed({
+        peerId: peer.id,
+        tokenId: t.id,
+        tokenLastUpdated: sent.lastUpdated,
+        error,
+        now: now.toISOString(),
+      });
+    console.error(`Guest token push to peer ${peer.id} failed: ${logText(e)}`);
+    return fail(error);
   }
 }
 
@@ -296,7 +356,9 @@ export type RetryReport = { sent: number; failed: number; dropped: number };
 /**
  * Retries due pushes: each peer gets the token's current version with a PUT. A push
  * to a peer that is no longer registered, or no longer has a tokens Receiver, is
- * dropped: it pulls our tokens if it registers again.
+ * dropped: it pulls our tokens if it registers again. A guest token's push goes to its
+ * start's peer alone, by the route stored on its charge (deps.guestTargets); one owed
+ * to any other peer is dropped, never sent.
  */
 export async function retryPendingPushes(
   deps: PushDeps,
@@ -306,24 +368,48 @@ export async function retryPendingPushes(
   if (isDemo()) return report;
   const now = deps.now?.() ?? new Date();
   const due = await deps.tokens.duePushes(now.toISOString(), limit);
-  const peers = new Map(
+  const all = await deps.peers.listPeers();
+  const byId = new Map(all.map((p) => [p.id, p]));
+  const receivers = new Map(
     (await tokenReceivers(deps.peers)).map((p) => [p.id, p]),
   );
+  // Clears whatever version it was owed, in any push generation (null: no generation
+  // check, so this works before the 202611250001 migration too).
+  const drop = async (p: { peerId: string; tokenId: string }) => {
+    await deps.tokens.pushSucceeded(
+      p.peerId,
+      p.tokenId,
+      "9999-12-31T23:59:59.000Z",
+      null,
+    );
+    report.dropped++;
+  };
   for (const p of due) {
-    const peer = peers.get(p.peerId);
     const t = await deps.tokens.getTokenById(p.tokenId);
-    // A guest token is never owed through the outbox (the trigger skips it); a row
-    // that names one anyway is dropped, never sent.
-    if (!peer || !t || isGuestRef(t.driverRef)) {
-      // Cleared whatever version it was owed, in any push generation (null: no
-      // generation check, so this works before the 202611250001 migration too).
-      await deps.tokens.pushSucceeded(
-        p.peerId,
-        p.tokenId,
-        "9999-12-31T23:59:59.000Z",
-        null,
+    if (t && isGuestRef(t.driverRef)) {
+      // Left owed when this caller cannot tell where it goes.
+      if (!deps.guestTargets) continue;
+      const target = await deps.guestTargets(t.id);
+      const peer = byId.get(p.peerId);
+      if (!target || target.peerId !== p.peerId || !peer || !reachable(peer)) {
+        await drop(p);
+        continue;
+      }
+      const outcome = await pushGuestToken(
+        peer,
+        t,
+        { method: "PUT" },
+        target,
+        deps,
+        { queue: true },
       );
-      report.dropped++;
+      if (outcome.ok) report.sent++;
+      else report.failed++;
+      continue;
+    }
+    const peer = receivers.get(p.peerId);
+    if (!peer || !t) {
+      await drop(p);
       continue;
     }
     const outcome = await pushTo(peer, t, { method: "PUT" }, deps, now);

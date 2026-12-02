@@ -10,6 +10,7 @@ import {
   LIMIT_MULTIPLE_DEFAULT,
   type Guest,
   type GuestCharge,
+  type GuestPushRoute,
   type GuestSettings,
   type GuestStore,
   type GuestTokenType,
@@ -30,8 +31,11 @@ type GuestRow = {
 type ChargeRow = {
   command_id: string;
   guest_id: string;
-  token_id: string | null;
-  token_type: GuestTokenType | null;
+  token_id: string;
+  token_type: GuestTokenType;
+  token_push_required: boolean;
+  token_push_route: GuestPushRoute | null;
+  token_push_at: string | null;
   token_pushed_at: string | null;
   email: string | null;
   email_sends: number;
@@ -76,6 +80,9 @@ const charge = (r: ChargeRow): GuestCharge => ({
   guestId: r.guest_id,
   tokenId: r.token_id,
   tokenType: r.token_type,
+  tokenPushRequired: r.token_push_required,
+  tokenPushRoute: r.token_push_route,
+  tokenPushAt: isoOrNull(r.token_push_at),
   tokenPushedAt: isoOrNull(r.token_pushed_at),
   email: r.email,
   emailSends: r.email_sends,
@@ -184,6 +191,10 @@ export class SupabaseGuestStore implements GuestStore {
       {
         command_id: c.commandId,
         guest_id: c.guestId,
+        token_id: c.tokenId,
+        token_type: c.tokenType,
+        token_push_required: c.tokenPushRequired,
+        token_push_route: c.tokenPushRequired ? c.tokenPushRoute : null,
         email: c.email ?? null,
         price_shown: c.priceShown ?? null,
         consent_at: c.consentAt ?? null,
@@ -199,25 +210,19 @@ export class SupabaseGuestStore implements GuestStore {
     return row ? charge(row) : null;
   }
 
-  async setChargeToken(
-    commandId: string,
-    tokenId: string,
-    tokenType: GuestTokenType,
-    now: string,
-  ) {
-    const [row] = await this.rest<ChargeRow[]>(
+  async markTokenPushAttempt(commandId: string, now: string) {
+    await this.rest(
       "PATCH",
-      `emsp_guest_charges?command_id=${eq(commandId)}&token_id=is.null&select=*`,
-      { token_id: tokenId, token_type: tokenType, updated_at: now },
-      "return=representation",
+      `emsp_guest_charges?command_id=${eq(commandId)}&token_push_required=is.true&token_push_at=is.null`,
+      { token_push_at: now, updated_at: now },
+      "return=minimal",
     );
-    return row ? charge(row) : null;
   }
 
   async markTokenPushed(commandId: string, now: string) {
     await this.rest(
       "PATCH",
-      `emsp_guest_charges?command_id=${eq(commandId)}`,
+      `emsp_guest_charges?command_id=${eq(commandId)}&token_push_at=not.is.null`,
       { token_pushed_at: now, updated_at: now },
       "return=minimal",
     );
@@ -295,6 +300,7 @@ export class SupabaseGuestStore implements GuestStore {
     try {
       rows = await this.rest<
         {
+          ran: boolean;
           guests_deleted: number;
           secrets_cleared: number;
           emails_cleared: number;
@@ -314,6 +320,7 @@ export class SupabaseGuestStore implements GuestStore {
     }
     const [row] = rows;
     return {
+      ran: row?.ran ?? false,
       guestsDeleted: row?.guests_deleted ?? 0,
       secretsCleared: row?.secrets_cleared ?? 0,
       emailsCleared: row?.emails_cleared ?? 0,
