@@ -87,6 +87,20 @@ export const underReviewForDriver = (
 ): boolean => reviewShownToDriver(p.review) && !p.reviewedAt;
 
 /**
+ * The reviews of a payment that ended with a hold perhaps still on the card: Stripe
+ * never answered the hold, or the hold was never recorded. The webhook cancels a hold
+ * Stripe reports for such a payment, and the payment sweep asks Stripe what became of
+ * one whose PaymentIntent is known (lib/payments/settle.ts, lookUpHoldUnknown).
+ */
+export const HOLD_UNKNOWN_REVIEWS = [
+  "hold_unknown",
+  "sweep_hold_unknown",
+] as const satisfies readonly ReviewReason[];
+
+export const isHoldUnknown = (review: ReviewReason | null): boolean =>
+  (HOLD_UNKNOWN_REVIEWS as readonly (ReviewReason | null)[]).includes(review);
+
+/**
  * Why the payment sweep took a hold that the start's own release left behind (the
  * release write was lost, or the server stopped before it), kept on the payment:
  *
@@ -262,6 +276,16 @@ export interface PaymentStore {
   listPending(before: string, limit: number): Promise<Payment[]>;
   /** Payments marked for review that nobody has marked reviewed, oldest first. */
   listReview(limit: number): Promise<Payment[]>;
+  /**
+   * Payments flagged with one of HOLD_UNKNOWN_REVIEWS that nobody has marked reviewed
+   * and that have a PaymentIntent, created at or after `createdFrom` and last changed
+   * before `changedBefore`; the one changed longest ago first.
+   */
+  listHoldUnknown(
+    createdFrom: string,
+    changedBefore: string,
+    limit: number,
+  ): Promise<Payment[]>;
   listByDriver(driverRef: string, limit: number): Promise<Payment[]>;
   /**
    * Reserves a refund in one step: the refunds that are not failed, with this one, may
@@ -422,6 +446,25 @@ export class MemoryPaymentStore implements PaymentStore {
 
   async listReview(limit: number) {
     return this.list((p) => p.review !== null && !p.reviewedAt, limit);
+  }
+
+  async listHoldUnknown(
+    createdFrom: string,
+    changedBefore: string,
+    limit: number,
+  ) {
+    return [...this.payments.values()]
+      .filter(
+        (p) =>
+          isHoldUnknown(p.review) &&
+          !p.reviewedAt &&
+          p.paymentIntentId !== null &&
+          ms(p.createdAt) >= ms(createdFrom) &&
+          ms(p.updatedAt) < ms(changedBefore),
+      )
+      .sort((a, b) => ms(a.updatedAt) - ms(b.updatedAt))
+      .slice(0, limit)
+      .map((p) => structuredClone(p));
   }
 
   async listByDriver(driverRef: string, limit: number) {

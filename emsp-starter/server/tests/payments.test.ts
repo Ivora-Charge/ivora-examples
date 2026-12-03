@@ -1611,6 +1611,124 @@ describe("the Stripe webhook", () => {
     ).toHaveLength(1);
   });
 
+  const reviewAudits = () =>
+    peers.auditLog.filter((a) => a.action === "payment.review");
+  const dashboardCapture = (id: string, amount: number) =>
+    stripeClient(KEY, { retryDelayMs: 0 }).capture(
+      id,
+      amount,
+      `dashboard-capture-${id}`,
+    );
+
+  it("writes nothing more when another event reports a hold already flagged as captured outside", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    await dashboardCapture(pi.id, 700);
+    expect((await post(payload, sign(payload))).status).toBe(200);
+    const p = await paymentOf(command.id);
+    expect(p).toMatchObject({
+      review: "refund_outside",
+      paymentIntentId: pi.id,
+    });
+    expect(reviewAudits()).toHaveLength(1);
+    // Not the same event again (that one is a duplicate by its ID): another event for
+    // the same PaymentIntent, as when the first was flagged but never recorded.
+    const other = event("payment_intent.amount_capturable_updated", {
+      ...pi,
+      status: "requires_capture",
+      latest_charge: null,
+    });
+    expect(JSON.parse(other).id).not.toBe(JSON.parse(payload).id);
+    const res = await post(other, sign(other));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    // The row is exactly as the first delivery left it, updatedAt included.
+    expect(await paymentOf(command.id)).toEqual(p);
+    expect(reviewAudits()).toHaveLength(1);
+    expect(orphanAudits()).toHaveLength(0);
+  });
+
+  it("puts a hold a person had marked reviewed back in To review when it is captured outside", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    const closed = await markReviewed((await paymentOf(command.id)).id, deps());
+    expect(closed).toMatchObject({ review: "hold_unknown" });
+    expect(closed.reviewedAt).not.toBeNull();
+    expect(await payments.listReview(10)).toEqual([]);
+    await dashboardCapture(pi.id, 700);
+    expect((await post(payload, sign(payload))).status).toBe(200);
+    const p = await paymentOf(command.id);
+    // Money was taken since: open again, whatever was decided before.
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "refund_outside",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+    expect(p.error).toContain("Earlier review: hold_unknown, closed");
+    expect(reviewAudits().at(-1)!.details).toMatchObject({
+      reason: "refund_outside",
+      amount: 700,
+      earlier_review: "hold_unknown",
+      earlier_reviewed_at: closed.reviewedAt,
+    });
+  });
+
+  it("keeps an open hold_expired review in the note and the audit entry when the expired hold is captured outside", async () => {
+    process.env.STRIPE_WEBHOOK_SECRET = WHSEC;
+    const { command, payment } = await charging();
+    await payments.transition(
+      payment.id,
+      ["held"],
+      { holdExpiresAt: "2026-10-20T00:00:00.000Z" },
+      T0.toISOString(),
+    );
+    await cdr("SESSION-1", { excl_vat: 10, incl_vat: 12 });
+    const expired = await paymentOf(command.id);
+    expect(expired).toMatchObject({
+      status: "expired",
+      review: "hold_expired",
+      reviewedAt: null,
+      shortfallAmount: 1200,
+      cdrAmount: 1200,
+    });
+    // Stripe still had the hold, and someone captured it there.
+    const pi = stripe.intent(payment.paymentIntentId!)!;
+    expect(pi.status).toBe("requires_capture");
+    await dashboardCapture(pi.id, 700);
+    const payload = event("payment_intent.amount_capturable_updated", {
+      ...pi,
+      status: "requires_capture",
+      latest_charge: null,
+    });
+    const before = reviewAudits().length;
+    const res = await post(payload, sign(payload));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    const p = await paymentOf(command.id);
+    // One review per payment: the newer one, about money taken, replaces the older.
+    // What the older one said stays: the CDR, its amount and the shortfall on the
+    // payment, and its name in the note and the audit entry.
+    expect(p).toMatchObject({
+      status: "expired",
+      review: "refund_outside",
+      reviewedAt: null,
+      capturedAmount: 0,
+      cdrId: expired.cdrId,
+      cdrAmount: 1200,
+      shortfallAmount: 1200,
+    });
+    expect(p.error).toContain(`700 ${p.currency}`);
+    expect(p.error).toContain("Earlier review: hold_expired, open");
+    expect(reviewAudits()).toHaveLength(before + 1);
+    expect(reviewAudits().at(-1)!.details).toMatchObject({
+      reason: "refund_outside",
+      amount: 700,
+      earlier_review: "hold_expired",
+      earlier_reviewed_at: null,
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+  });
+
   it("fails a late hold event for a released payment while Stripe does not answer, then handles it", async () => {
     process.env.STRIPE_WEBHOOK_SECRET = WHSEC;
     const { command, payment } = await charging();
