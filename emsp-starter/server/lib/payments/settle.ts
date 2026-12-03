@@ -11,6 +11,7 @@ import { emitPaymentEvent } from "./events";
 import { cdrAmount } from "./money";
 import type { PaymentDeps } from "./registry";
 import {
+  isHoldUnknown,
   refundStatusOf,
   reviewShownToDriver,
   type Payment,
@@ -41,6 +42,10 @@ import { StripeError, StripeUnknownError, type PaymentIntent } from "./stripe";
  *   the same key would only get the same answer until the hold expired.
  * - A hold whose start ended, and that no release, session or CDR took within
  *   ENDED_START_WAIT_MS, is released by the sweep, with its reason on the payment.
+ * - A payment that ended with a hold perhaps on the card (`hold_unknown`,
+ *   `sweep_hold_unknown`) and whose PaymentIntent is known is looked up on Stripe by the
+ *   sweep, at most once per OUTSIDE_LOOKUP_EVERY_MS: captured there (outside this
+ *   server), it is flagged `refund_outside` with the amount.
  * - Every Stripe write has an idempotency key from the command ID and the action.
  */
 export const nowOf = (deps: Pick<PaymentDeps, "now">) =>
@@ -55,6 +60,17 @@ export const holdKey = (commandId: string, action: string) =>
  * behind: the same wait as a hold kept in case a session appears (UNCERTAIN_KEEP_MS).
  */
 export const ENDED_START_WAIT_MS = 30 * 60_000;
+
+/**
+ * How often the sweep asks Stripe about one payment flagged `hold_unknown` or
+ * `sweep_hold_unknown` (lookUpHoldUnknown), and for how long after the payment was made:
+ * past that, no hold can still be on the card to be captured (Stripe's longest
+ * authorisation is 30 days).
+ */
+export const OUTSIDE_LOOKUP_EVERY_MS = 60 * 60_000;
+export const OUTSIDE_LOOKUP_FOR_MS = 31 * 24 * 60 * 60_000;
+/** The most such lookups in one pass of the sweep, so a pass stays short. */
+export const OUTSIDE_LOOKUPS_PER_PASS = 20;
 
 /** The most raises of one hold, with incremental authorization on. */
 export const MAX_INCREMENTS = 10;
@@ -263,6 +279,55 @@ export async function cancelIntent(
       return "unknown";
     }
   }
+}
+
+/**
+ * Flags a payment that has no hold here (failed, released, expired, or still pending)
+ * `refund_outside`, because Stripe shows its PaymentIntent captured: money was taken
+ * outside this server (the Dashboard, say). One compare-and-swap on the status, which
+ * the payment keeps; nothing is recorded as captured by this server. The amount Stripe
+ * took is in the payment's note and the audit entry.
+ *
+ * A review the payment had before (a `hold_expired` with its CDR's shortfall, say) is
+ * replaced, since a payment has one review. It is kept in the note and in the audit
+ * entry (`earlier_review`, `earlier_reviewed_at`: null while nobody had closed it), and
+ * the payment's CDR and shortfall stay on it.
+ *
+ * Null when the payment's status changed meanwhile: decide again from what it is then.
+ */
+export async function flagCapturedOutside(
+  p: Payment,
+  pi: PaymentIntent,
+  deps: PaymentDeps,
+  details: Record<string, unknown> = {},
+): Promise<Payment | null> {
+  const earlier = p.review && p.review !== "refund_outside" ? p.review : null;
+  const done = await deps.payments.transition(
+    p.id,
+    [p.status],
+    {
+      paymentIntentId: pi.id,
+      review: "refund_outside",
+      reviewedAt: null,
+      error:
+        `Stripe holds this payment as captured: ${pi.amount_received} ${pi.currency.toUpperCase()} in minor units, taken outside this server${
+          earlier
+            ? `. Earlier review: ${earlier}, ${p.reviewedAt ? "closed" : "open"}`
+            : ""
+        }`.slice(0, 300),
+    },
+    nowOf(deps).toISOString(),
+  );
+  if (done)
+    await audit(deps, "payment.review", done, {
+      reason: "refund_outside",
+      amount: pi.amount_received,
+      ...(earlier
+        ? { earlier_review: earlier, earlier_reviewed_at: p.reviewedAt }
+        : {}),
+      ...details,
+    });
+  return done;
 }
 
 /**
@@ -761,6 +826,50 @@ async function endPendingLeftBehind(
 }
 
 /**
+ * A payment flagged `hold_unknown` or `sweep_hold_unknown`, not reviewed, whose
+ * PaymentIntent is known: the webhook was told of a hold for it and could not confirm
+ * its cancellation. Stripe delivers such an event again for a few days and then stops;
+ * a hold captured outside this server after that would never be heard of. So the sweep
+ * asks Stripe what it holds, with one read and no write to Stripe:
+ *
+ * - captured (`succeeded`): flagged `refund_outside` with the amount, as the webhook
+ *   flags it (flagCapturedOutside), unless the webhook or a person got there first;
+ * - anything else, or no answer: the payment stays as it is, for the webhook or a
+ *   person. Only its `updatedAt` is written, which is how the next lookup of this
+ *   payment waits OUTSIDE_LOOKUP_EVERY_MS.
+ *
+ * True when the payment was flagged here.
+ */
+async function lookUpHoldUnknown(
+  p: Payment,
+  deps: PaymentDeps,
+  now: Date,
+): Promise<boolean> {
+  if (!deps.stripe || !p.paymentIntentId) return false;
+  let pi: PaymentIntent | null = null;
+  try {
+    pi = await deps.stripe.getPaymentIntent(p.paymentIntentId);
+  } catch (e) {
+    // No answer, or a refusal: asked again after the wait.
+    if (!(e instanceof StripeError) && !(e instanceof StripeUnknownError))
+      throw e;
+  }
+  if (pi?.status === "succeeded") {
+    // As it is now: the webhook may have flagged it, or a person closed the review.
+    const fresh = await reread(p.id, deps);
+    if (
+      !isHoldUnknown(fresh.review) ||
+      fresh.reviewedAt ||
+      fresh.paymentIntentId !== p.paymentIntentId
+    )
+      return false;
+    return !!(await flagCapturedOutside(fresh, pi, deps, { source: "sweep" }));
+  }
+  await deps.payments.transition(p.id, [p.status], {}, now.toISOString());
+  return false;
+}
+
+/**
  * The scheduled pass over held payments (the cron route), since events are not queued:
  *
  * - a hold its start left behind (queueLeftBehind): queued for release, with its reason;
@@ -769,7 +878,10 @@ async function endPendingLeftBehind(
  * - a hold whose start has a CDR: settled from it;
  * - a hold past its expiry with no CDR: marked expired (a CDR that comes later goes to
  *   review);
- * - a payment still pending long after its start ended (endPendingLeftBehind).
+ * - a payment still pending long after its start ended (endPendingLeftBehind);
+ * - a payment flagged `hold_unknown` or `sweep_hold_unknown` with a PaymentIntent:
+ *   looked up on Stripe, at most OUTSIDE_LOOKUPS_PER_PASS a pass and each at most once
+ *   per OUTSIDE_LOOKUP_EVERY_MS (lookUpHoldUnknown). Not in demo mode.
  *
  * A payment with a linked session or a CDR is never released here. Every release uses
  * the idempotency key `emsp:<command>:cancel`, so a pass that runs twice, or again
@@ -855,6 +967,26 @@ export async function sweepPayments(
   for (const p of pending) {
     try {
       await endPendingLeftBehind(p, deps, now);
+    } catch (e) {
+      console.error(`Payment sweep of ${p.id} failed: ${logText(e)}`);
+    }
+  }
+  let unknown: Payment[] = [];
+  if (deps.stripe && !isDemo())
+    try {
+      unknown = await deps.payments.listHoldUnknown(
+        new Date(now.getTime() - OUTSIDE_LOOKUP_FOR_MS).toISOString(),
+        new Date(now.getTime() - OUTSIDE_LOOKUP_EVERY_MS).toISOString(),
+        Math.min(limit, OUTSIDE_LOOKUPS_PER_PASS),
+      );
+    } catch (e) {
+      console.error(
+        `Listing payments with an unknown hold failed: ${logText(e)}`,
+      );
+    }
+  for (const p of unknown) {
+    try {
+      await lookUpHoldUnknown(p, deps, now);
     } catch (e) {
       console.error(`Payment sweep of ${p.id} failed: ${logText(e)}`);
     }

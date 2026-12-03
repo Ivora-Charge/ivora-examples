@@ -6,13 +6,14 @@ import type { PaymentDeps } from "./registry";
 import {
   audit,
   cancelIntent,
+  flagCapturedOutside,
   holdKey,
   nowOf,
   releasedPatch,
   settleCdr,
   unqueued,
 } from "./settle";
-import { refundStatusOf, type Payment } from "./store";
+import { isHoldUnknown, refundStatusOf, type Payment } from "./store";
 import type { Charge, PaymentIntent, Refund as StripeRefund } from "./stripe";
 
 /**
@@ -27,7 +28,10 @@ import type { Charge, PaymentIntent, Refund as StripeRefund } from "./stripe";
  * reviewed, only when Stripe confirms the cancellation. Otherwise the event fails,
  * Stripe delivers it again, and the payment stays under review. One case is final and
  * does not fail: Stripe shows the PaymentIntent captured (outside this server). The
- * payment is then flagged `refund_outside` with the amount taken, for a person.
+ * payment is then flagged `refund_outside` with the amount taken, for a person; a review
+ * it had before is kept in its note and the audit entry. Once Stripe has stopped
+ * delivering an event, the payment sweep looks such a PaymentIntent up instead
+ * (lib/payments/settle.ts, lookUpHoldUnknown).
  */
 export const SIGNATURE_TOLERANCE_S = 300;
 
@@ -130,36 +134,17 @@ async function onIntent(pi: PaymentIntent, deps: PaymentDeps) {
       // amount, in one write, and the event counts as handled. The payment keeps its
       // status. Written already by an earlier delivery: nothing more to do.
       if (p.review === "refund_outside" && p.paymentIntentId === pi.id) return;
-      const done = await deps.payments.transition(
-        p.id,
-        [p.status],
-        {
-          paymentIntentId: pi.id,
-          review: "refund_outside",
-          reviewedAt: null,
-          error:
-            `Stripe holds this payment as captured: ${on.amount_received} ${on.currency.toUpperCase()} in minor units, taken outside this server`.slice(
-              0,
-              300,
-            ),
-        },
-        now,
-      );
-      if (!done)
+      // A review the payment had before is kept in the note and the audit entry.
+      if (!(await flagCapturedOutside(p, on, deps)))
         // The payment moved meanwhile: deliver again, and decide from what it is then.
         throw new SafeLogError(
           `The hold of payment ${p.id} was captured outside, and the payment changed before that was recorded`,
         );
-      await audit(deps, "payment.review", done, {
-        reason: "refund_outside",
-        amount: on.amount_received,
-      });
       return;
     }
     // Confirmed: cancelled now, or found cancelled already.
     const cancelled = on === "canceled";
-    const flagged =
-      p.review === "hold_unknown" || p.review === "sweep_hold_unknown";
+    const flagged = isHoldUnknown(p.review);
     if (flagged && cancelled)
       // Only now is there nothing left for a person to look at.
       await deps.payments.transition(

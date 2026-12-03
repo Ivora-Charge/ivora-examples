@@ -35,6 +35,9 @@ import {
 } from "@/lib/payments/registry";
 import {
   ENDED_START_WAIT_MS,
+  OUTSIDE_LOOKUP_EVERY_MS,
+  OUTSIDE_LOOKUP_FOR_MS,
+  OUTSIDE_LOOKUPS_PER_PASS,
   keepHoldForSession,
   releaseForReview,
   settleCdr,
@@ -1052,6 +1055,8 @@ describe("a payment still pending after its start ended", () => {
     const reported = capturableEvent(pi);
     const payload = JSON.stringify(reported);
     const t = Math.floor(Date.now() / 1000);
+    // The failed event is logged, by name only: expected here, so kept off the output.
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     const res = await webhookPOST(
       new Request("https://emsp.example.test/api/webhooks/stripe", {
         method: "POST",
@@ -1065,6 +1070,9 @@ describe("a payment still pending after its start ended", () => {
     );
     // Not handled: Stripe delivers the event again.
     expect(res.status).toBe(500);
+    expect(logged.mock.calls.map((x) => String(x[0]))).toEqual([
+      `Stripe event ${reported.id} (${reported.type}) failed: SafeLogError: The hold of payment ${(await paymentOf(c.id)).id} is not confirmed cancelled: no answer from Stripe`,
+    ]);
     expect(await payments.hasEvent(reported.id)).toBe(false);
     expect(stripe.intent(pi.id)!.status).toBe("requires_capture");
     expect(cancels().every((x) => x.key === `emsp:${c.id}:cancel-orphan`)).toBe(
@@ -1376,6 +1384,63 @@ describe("a payment still pending after its start ended", () => {
     expect(audited("payment.left_behind")).toHaveLength(1);
   });
 
+  it("fails the webhook when the payment changes before an outside capture is recorded, and records it on redelivery", async () => {
+    const c = await stoppedDuringHold();
+    const pi = onlyIntent();
+    await endClaim(c);
+    await realStripe.capture(pi.id, 700, "dashboard-capture-0003");
+    const pending = await paymentOf(c.id);
+    expect(pending).toMatchObject({ status: "pending", review: null });
+    // Between the webhook's read and its write, the payment ends (as the sweep ends a
+    // pending payment): the webhook's compare-and-set on `pending` then loses.
+    failing = (method, args) => {
+      if (
+        method === "transition" &&
+        (args[2] as { review?: string }).review === "refund_outside"
+      ) {
+        failing = null;
+        payments.payments.get(pending.id)!.status = "failed";
+      }
+      return false;
+    };
+    // The event was sent while Stripe still showed the hold.
+    const reported = capturableEvent({ ...pi, status: "requires_capture" });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(handleEvent(reported, deps())).rejects.toThrow(
+      `The hold of payment ${pending.id} was captured outside, and the payment changed before that was recorded`,
+    );
+    expect(failing).toBeNull();
+    expect(logged.mock.calls.flat().join(" ")).toContain(
+      "the payment changed before that was recorded",
+    );
+    // Nothing was written, and the event is not recorded: Stripe delivers it again.
+    expect(await payments.hasEvent(reported.id)).toBe(false);
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "failed",
+      review: null,
+      paymentIntentId: null,
+      error: "",
+    });
+    expect(audited("payment.review")).toHaveLength(0);
+    // Delivered again: decided from the payment as it is now.
+    expect(await handleEvent(reported, deps())).toBe("handled");
+    const p = await paymentOf(c.id);
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "refund_outside",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+      capturedAmount: 0,
+    });
+    expect(p.error).toContain(`700 ${p.currency}`);
+    expect(audited("payment.review")).toHaveLength(1);
+    expect(audited("payment.review")[0].details).toMatchObject({
+      reason: "refund_outside",
+      amount: 700,
+    });
+    expect(stripe.intent(pi.id)!.status).toBe("succeeded");
+  });
+
   it("cancels nothing when the write that marks it fails, and tries again next pass", async () => {
     const c = await stoppedDuringHold();
     const pi = onlyIntent();
@@ -1402,6 +1467,348 @@ describe("a payment still pending after its start ended", () => {
     await sweepAt(WAIT_MIN + 5);
     expect((await paymentOf(c.id)).status).toBe("pending");
     expect(cancels()).toHaveLength(0);
+  });
+});
+
+describe("a hold of unknown outcome that the webhook could not cancel", () => {
+  const HOUR = OUTSIDE_LOOKUP_EVERY_MS / MINUTE;
+  const lookups = () => stripe.callsTo(/\/payment_intents\/pi_[^/]+$/, "GET");
+
+  /**
+   * Stripe placed a hold and never answered: the start is refused and the payment
+   * flagged `hold_unknown`. The webhook then reports the hold, and Stripe does not
+   * answer the cancellation either: the payment keeps the PaymentIntent and stays
+   * under review. No later delivery comes (Stripe gives up after a few days).
+   */
+  async function unconfirmedOrphan() {
+    stripe.state.failures.push({
+      path: /^\/v1\/payment_intents$/,
+      kind: "network",
+      times: 2,
+      after: true,
+    });
+    const { command } = await tapStart();
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "failed",
+      review: "hold_unknown",
+      paymentIntentId: null,
+    });
+    const pi = onlyIntent();
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    await expect(handleEvent(capturableEvent(pi), deps())).rejects.toThrow(
+      /not confirmed cancelled/,
+    );
+    const p = await paymentOf(command.id);
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "hold_unknown",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+    });
+    expect(pi.status).toBe("requires_capture");
+    return {
+      command,
+      pi,
+      p,
+      cancelled: cancels().length,
+      read: lookups().length,
+    };
+  }
+
+  it("is flagged refund_outside by the sweep, with the amount, once Stripe shows it captured", async () => {
+    const { command, pi, p: open, cancelled, read } = await unconfirmedOrphan();
+    // Captured outside this server (the Dashboard, say), and no event comes for it.
+    await realStripe.capture(pi.id, 700, "dashboard-capture-0004");
+    const events: PaymentEvent[] = [];
+    const off = onPaymentEvent((e) => void events.push(e));
+    // Not asked within the wait since the payment last changed.
+    expect(await sweepAt(HOUR - 1)).toEqual(NOTHING);
+    expect(lookups()).toHaveLength(read);
+    expect(await paymentOf(command.id)).toEqual(open);
+
+    expect(await sweepAt(HOUR + 1)).toEqual(NOTHING);
+    off();
+    expect(lookups()).toHaveLength(read + 1);
+    const p = await paymentOf(command.id);
+    // Money was taken: for a person. Nothing is recorded as captured by this server.
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "refund_outside",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+      capturedAmount: 0,
+    });
+    expect(p.error).toContain(`700 ${p.currency}`);
+    expect(p.error).toContain("Earlier review: hold_unknown, open");
+    expect(audited("payment.review")).toHaveLength(1);
+    expect(audited("payment.review")[0]).toMatchObject({
+      actor: "test",
+      subjectId: p.id,
+      details: {
+        reason: "refund_outside",
+        amount: 700,
+        source: "sweep",
+        earlier_review: "hold_unknown",
+        earlier_reviewed_at: null,
+        review: "refund_outside",
+        status: "failed",
+      },
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+    expect(underReviewForDriver(p)).toBe(true);
+    // The sweep only reads: no cancellation, capture or refund is sent.
+    expect(cancels()).toHaveLength(cancelled);
+    expect(stripe.callsTo(/\/capture$/)).toHaveLength(1);
+    expect(stripe.callsTo(/\/refunds$/)).toHaveLength(0);
+    expect(stripe.intent(pi.id)!.status).toBe("succeeded");
+    // Once: later passes ask nothing and write nothing.
+    await sweepAt(2 * HOUR + 2);
+    await sweepAt(3 * HOUR + 3);
+    expect(lookups()).toHaveLength(read + 1);
+    expect(await paymentOf(command.id)).toEqual(p);
+    expect(audited("payment.review")).toHaveLength(1);
+  });
+
+  it("stays under review while Stripe still shows the hold, asked once per wait and never cancelled by the sweep", async () => {
+    const { command, pi, p: open, cancelled, read } = await unconfirmedOrphan();
+    await sweepAt(HOUR + 1);
+    expect(lookups()).toHaveLength(read + 1);
+    // The next minutes' passes do not ask again.
+    await sweepAt(HOUR + 2);
+    await sweepAt(2 * HOUR);
+    expect(lookups()).toHaveLength(read + 1);
+    await sweepAt(2 * HOUR + 2);
+    expect(lookups()).toHaveLength(read + 2);
+    // Unchanged but for when it was last looked at.
+    const p = await paymentOf(command.id);
+    expect({ ...p, updatedAt: open.updatedAt }).toEqual(open);
+    expect(p.updatedAt > open.updatedAt).toBe(true);
+    expect(stripe.intent(pi.id)!.status).toBe("requires_capture");
+    expect(cancels()).toHaveLength(cancelled);
+    expect(audited("payment.review")).toHaveLength(0);
+    // The webhook still cancels it when Stripe does deliver again.
+    expect(await handleEvent(capturableEvent(pi), deps())).toBe("handled");
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    expect((await paymentOf(command.id)).reviewedAt).not.toBeNull();
+    // Reviewed: the sweep asks no more.
+    await sweepAt(4 * HOUR);
+    expect(lookups()).toHaveLength(read + 2);
+  });
+
+  it("is asked again after the wait when Stripe does not answer the lookup", async () => {
+    const { command, pi, read } = await unconfirmedOrphan();
+    await realStripe.capture(pi.id, 700, "dashboard-capture-0005");
+    stripe.state.failures.push({
+      path: /\/payment_intents\/pi_[^/]+$/,
+      kind: "network",
+      times: 2,
+    });
+    expect(await sweepAt(HOUR + 1)).toEqual(NOTHING);
+    expect(await paymentOf(command.id)).toMatchObject({
+      review: "hold_unknown",
+      reviewedAt: null,
+    });
+    const asked = lookups().length;
+    expect(asked).toBeGreaterThan(read);
+    await sweepAt(HOUR + 2);
+    expect(lookups()).toHaveLength(asked);
+    await sweepAt(2 * HOUR + 2);
+    expect(await paymentOf(command.id)).toMatchObject({
+      review: "refund_outside",
+      reviewedAt: null,
+    });
+    expect(audited("payment.review")[0].details).toMatchObject({
+      amount: 700,
+      source: "sweep",
+    });
+  });
+
+  it("covers a payment the sweep itself ended with no PaymentIntent known (sweep_hold_unknown)", async () => {
+    const c = await commands.claim({
+      type: "START_SESSION",
+      driverRef: DRIVER,
+      requestId: "req-stopped-0002",
+      peerId: one.id,
+      toCountryCode: "ZZ",
+      toPartyId: "MCK",
+      locationId: "LOC1",
+      evseUid: "LOC1-1",
+      connectorId: "1",
+      sessionId: null,
+      authorizationReference: crypto.randomUUID(),
+      deadlineAt: new Date(Date.now() + CLAIM_TTL_MS).toISOString(),
+    });
+    await expect(
+      placeHold(
+        c.command,
+        deps({
+          stripe: {
+            ...realStripe,
+            createHold: async (p, key) => {
+              await realStripe.createHold(p, key);
+              throw new Error("the function was stopped");
+            },
+          },
+        }),
+      ),
+    ).rejects.toThrow("the function was stopped");
+    const ended = CLAIM_TTL_MS / MINUTE + 1;
+    await expireCommands(commandDeps({ now: inMinutes(ended) }));
+    await sweepAt(ended + WAIT_MIN + 1);
+    const pi = onlyIntent();
+    // The late webhook names the hold; Stripe does not answer its cancellation.
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    const at = ended + WAIT_MIN + 2;
+    await expect(
+      handleEvent(capturableEvent(pi), deps({ now: inMinutes(at) })),
+    ).rejects.toThrow(/not confirmed cancelled/);
+    expect(await paymentOf(c.command.id)).toMatchObject({
+      status: "failed",
+      review: "sweep_hold_unknown",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+    });
+    await realStripe.capture(pi.id, 900, "dashboard-capture-0006");
+    await sweepAt(at + HOUR - 1);
+    expect((await paymentOf(c.command.id)).review).toBe("sweep_hold_unknown");
+    await sweepAt(at + HOUR + 1);
+    const p = await paymentOf(c.command.id);
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "refund_outside",
+      reviewedAt: null,
+      capturedAmount: 0,
+    });
+    expect(p.error).toContain(`900 ${p.currency}`);
+    expect(audited("payment.review")[0].details).toMatchObject({
+      amount: 900,
+      source: "sweep",
+      earlier_review: "sweep_hold_unknown",
+    });
+    // Money was taken: now the driver's business too.
+    expect(underReviewForDriver(p)).toBe(true);
+  });
+
+  it("asks nothing for a payment with no PaymentIntent, one a person closed, one past the window, or in demo mode", async () => {
+    // No PaymentIntent: the webhook never named a hold.
+    stripe.state.failures.push({
+      path: /^\/v1\/payment_intents$/,
+      kind: "network",
+      times: 2,
+      after: true,
+    });
+    const { command: unnamed } = await tapStart();
+    expect(await paymentOf(unnamed.id)).toMatchObject({
+      review: "hold_unknown",
+      paymentIntentId: null,
+    });
+    const read = lookups().length;
+    await sweepAt(HOUR + 1);
+    expect(lookups()).toHaveLength(read);
+
+    // With one, and captured outside, but a person closed the review first.
+    const row = payments.payments.get((await paymentOf(unnamed.id)).id)!;
+    const pi = onlyIntent();
+    await realStripe.capture(pi.id, 700, "dashboard-capture-0007");
+    row.paymentIntentId = pi.id;
+    row.reviewedAt = new Date().toISOString();
+    await sweepAt(HOUR + 2);
+    expect(lookups()).toHaveLength(read);
+
+    // Open again, but made longer ago than any hold lasts.
+    row.reviewedAt = null;
+    const days = (OUTSIDE_LOOKUP_FOR_MS + 2 * 60 * MINUTE) / MINUTE;
+    await sweepAt(days);
+    expect(lookups()).toHaveLength(read);
+
+    // Demo mode never asks Stripe.
+    process.env.DEMO_MODE = "true";
+    await sweepPayments(
+      deps({ now: inMinutes(HOUR + 3), stripe: realStripe, payments }),
+    );
+    delete process.env.DEMO_MODE;
+    expect(lookups()).toHaveLength(read);
+    expect(row.review).toBe("hold_unknown");
+
+    // The same row, in live mode and inside the window: asked, and flagged.
+    await sweepAt(HOUR + 4);
+    expect(lookups()).toHaveLength(read + 1);
+    expect(row.review).toBe("refund_outside");
+  });
+
+  it("asks about no more than OUTSIDE_LOOKUPS_PER_PASS payments a pass, the one asked longest ago first", async () => {
+    const { p: first, read } = await unconfirmedOrphan();
+    // More such payments than one pass takes, each with its own PaymentIntent.
+    const ids: string[] = [];
+    for (let i = 0; i < OUTSIDE_LOOKUPS_PER_PASS + 1; i++) {
+      const id = crypto.randomUUID();
+      payments.payments.set(id, {
+        ...first,
+        id,
+        commandId: crypto.randomUUID(),
+        paymentIntentId: `pi_copy${i}`,
+        // Each last changed a second after the one before.
+        updatedAt: new Date(
+          Date.parse(first.updatedAt) + (i + 1) * 1000,
+        ).toISOString(),
+      });
+      ids.push(id);
+    }
+    await sweepAt(HOUR + 1);
+    const asked = lookups()
+      .slice(read)
+      .map((x) => x.path.split("/").at(-1));
+    expect(asked).toEqual([
+      first.paymentIntentId,
+      ...ids
+        .slice(0, OUTSIDE_LOOKUPS_PER_PASS - 1)
+        .map((_, i) => `pi_copy${i}`),
+    ]);
+    // The rest come first on the next pass; those just asked wait.
+    await sweepAt(HOUR + 2);
+    expect(
+      lookups()
+        .slice(read + OUTSIDE_LOOKUPS_PER_PASS)
+        .map((x) => x.path.split("/").at(-1)),
+    ).toEqual([
+      `pi_copy${OUTSIDE_LOOKUPS_PER_PASS - 1}`,
+      `pi_copy${OUTSIDE_LOOKUPS_PER_PASS}`,
+    ]);
+  });
+
+  it("leaves a payment the webhook flagged between the sweep's lookup and its write", async () => {
+    const { command, pi } = await unconfirmedOrphan();
+    await realStripe.capture(pi.id, 700, "dashboard-capture-0008");
+    // The event is delivered while the sweep waits for Stripe's answer.
+    const racing: StripeApi = {
+      ...realStripe,
+      getPaymentIntent: async (id) => {
+        const found = await realStripe.getPaymentIntent(id);
+        setStripeForTests(realStripe);
+        await handleEvent(
+          capturableEvent({ ...pi, status: "requires_capture" }),
+          deps(),
+        );
+        return found;
+      },
+    };
+    await sweepAt(HOUR + 1, { stripe: racing });
+    const p = await paymentOf(command.id);
+    expect(p.review).toBe("refund_outside");
+    // Flagged once, by the webhook; the sweep wrote nothing over it.
+    expect(audited("payment.review")).toHaveLength(1);
+    expect(audited("payment.review")[0].details).not.toHaveProperty("source");
+    expect(audited("payment.review")[0].details).toMatchObject({
+      earlier_review: "hold_unknown",
+    });
   });
 });
 

@@ -7,6 +7,7 @@ import {
 } from "@/lib/server/supabase-rest";
 import type { ReconciliationQuery } from "@/lib/sessions/store";
 import {
+  HOLD_UNKNOWN_REVIEWS,
   REVIEW_REASONS,
   type NewPayment,
   type Payment,
@@ -259,6 +260,12 @@ export class SupabasePaymentStore implements PaymentStore {
   listReview(limit: number) {
     return this.many(
       `review=${inList([...REVIEW_REASONS])}&reviewed_at=is.null&order=created_at.asc&limit=${limit}`,
+    );
+  }
+
+  listHoldUnknown(createdFrom: string, changedBefore: string, limit: number) {
+    return this.many(
+      `review=${inList([...HOLD_UNKNOWN_REVIEWS])}&reviewed_at=is.null&payment_intent_id=not.is.null&created_at=gte.${encodeURIComponent(createdFrom)}&updated_at=lt.${encodeURIComponent(changedBefore)}&order=updated_at.asc&limit=${limit}`,
     );
   }
 
