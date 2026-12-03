@@ -228,6 +228,57 @@ describe("payments in Supabase", () => {
     expect(await payments.claimReceipt(p.id, NOW)).toBe(false);
   });
 
+  it("lists payments with a hold of unknown outcome and a PaymentIntent, the one changed longest ago first", async () => {
+    const at = (minute: number) =>
+      `2026-10-22T10:${String(minute).padStart(2, "0")}:00.000Z`;
+    const flagged = async (
+      review: "hold_unknown" | "sweep_hold_unknown" | "hold_expired",
+      intent: string | null,
+      changed: string,
+    ) => {
+      const p = await newPayment();
+      // One open start per driver: this one ended, as a refused start does.
+      await db.query(
+        "update public.emsp_commands set status = 'hold_failed' where id = $1",
+        [p.commandId],
+      );
+      await payments.transition(
+        p.id,
+        ["pending"],
+        { status: "failed", review, paymentIntentId: intent },
+        changed,
+      );
+      return p.id;
+    };
+    const late = await flagged("hold_unknown", "pi_late", at(30));
+    const early = await flagged("sweep_hold_unknown", "pi_early", at(10));
+    await flagged("hold_unknown", null, at(10));
+    await flagged("hold_expired", "pi_other", at(10));
+    const closed = await flagged("hold_unknown", "pi_closed", at(10));
+    await payments.transition(
+      closed,
+      ["failed"],
+      { reviewedAt: at(11) },
+      at(11),
+    );
+    const list = async (createdFrom: string, changedBefore: string, n = 10) =>
+      (await payments.listHoldUnknown(createdFrom, changedBefore, n)).map(
+        (x) => x.id,
+      );
+    const START = "2026-10-22T00:00:00.000Z";
+    expect(await list(START, at(59))).toEqual([early, late]);
+    expect(await list(START, at(59), 1)).toEqual([early]);
+    // Changed since `changedBefore`: not yet. Made before `createdFrom`: no more.
+    expect(await list(START, at(30))).toEqual([early]);
+    expect(await list(START, at(10))).toEqual([]);
+    expect(await list("2026-10-23T00:00:00.000Z", at(59))).toEqual([]);
+    // A write with nothing to change still moves a payment to the back.
+    expect(
+      await payments.transition(early, ["failed"], {}, at(45)),
+    ).toMatchObject({ id: early, review: "sweep_hold_unknown" });
+    expect(await list(START, at(59))).toEqual([late, early]);
+  });
+
   it("queues a release only while the payment has no CDR and no release queued", async () => {
     const p = await newPayment();
     // Pending payments made before a moment, oldest first; none once it is held.
