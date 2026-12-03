@@ -1,4 +1,5 @@
 import "server-only";
+import { isGuestRef } from "@/lib/guests/ref";
 import {
   ABSENT_CODES,
   DatabaseRequestError,
@@ -111,6 +112,8 @@ export class SupabaseAccountStore implements AccountStore {
   }
 
   getDriver(id: string) {
+    // A guest is never an account (and its reference is not a UUID to look up).
+    if (isGuestRef(id)) return Promise.resolve(null);
     return this.one(`id=${eq(id)}`);
   }
 

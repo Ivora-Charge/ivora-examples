@@ -1,4 +1,5 @@
 import "server-only";
+import { isGuestRef } from "@/lib/guests/ref";
 import { stopSession, type CommandDeps } from "@/lib/commands/manage";
 import { FINAL_STATUSES, type Command } from "@/lib/commands/store";
 import { receiptEmail } from "@/lib/receipts/receipt";
@@ -416,6 +417,9 @@ export async function sendReceipt(
   deps: PaymentDeps,
 ): Promise<void> {
   if (!deps.mailer) return;
+  // An account's receipt goes to the account's email. A guest's goes to the address
+  // typed for that charge, by the guest receipt (a later build): never from here.
+  if (isGuestRef(p.driverRef)) return;
   const driver = await deps.accounts.getDriver(p.driverRef);
   if (!driver) return;
   if (!(await deps.payments.claimReceipt(p.id, nowOf(deps).toISOString())))

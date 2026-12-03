@@ -72,6 +72,18 @@ export type Peer = {
    * database without the 202611250001 migration.
    */
   pushGen: number | null;
+  /**
+   * Guest charging (lib/guests/token.ts): push a charge's one-time guest token to this
+   * peer before START_SESSION and wait for it to land. Null or absent: by role (on for
+   * a roaming hub, off for a direct CPO); true or false: an admin's choice. Absent on a
+   * database without the 202612020001 migration.
+   */
+  guestTokenPush?: boolean | null;
+  /**
+   * The type of a guest token at this peer: AD_HOC_USER, or APP_USER where a hub
+   * refuses AD_HOC_USER. Absent: AD_HOC_USER.
+   */
+  guestTokenType?: "AD_HOC_USER" | "APP_USER";
   /** The token we send to the peer, encrypted (tokens.ts). Never leaves the server. */
   tokenCiphertext: string | null;
   /**
@@ -255,6 +267,19 @@ export interface PeerStore {
     now: string;
     actor: string;
   }): Promise<{ peer: Peer; from: HubPushMode; owed: number } | null>;
+  /**
+   * Saves the peer's two guest token settings (Amendment 1a, section 4), if it still has
+   * revision `ifRev`, and audits the old and new values, as one atomic step. `push`
+   * null: follow the kind of peer. Returns null when the peer changed or is gone;
+   * nothing is written then. Throws on a database without the 202612020001 migration.
+   */
+  setGuestTokenSettings(input: {
+    peerId: string;
+    push: boolean | null;
+    type: "AD_HOC_USER" | "APP_USER";
+    ifRev: number;
+    actor: string;
+  }): Promise<Peer | null>;
   issueToken(token: NewToken): Promise<void>;
   /** An active (not revoked, not expired) token by its hash. */
   findToken(hash: string): Promise<IssuedToken | null>;
@@ -419,6 +444,38 @@ export class MemoryPeerStore implements PeerStore {
       details: { mode: input.mode, from, owed },
     });
     return { peer: structuredClone(p), from, owed };
+  }
+
+  async setGuestTokenSettings(input: {
+    peerId: string;
+    push: boolean | null;
+    type: "AD_HOC_USER" | "APP_USER";
+    ifRev: number;
+    actor: string;
+  }) {
+    if (input.type !== "AD_HOC_USER" && input.type !== "APP_USER")
+      throw new Error("guest token type must be AD_HOC_USER or APP_USER");
+    const p = this.peers.get(input.peerId);
+    if (!p || p.rev !== input.ifRev) return null;
+    const from = {
+      guest_token_push: p.guestTokenPush ?? null,
+      guest_token_type: p.guestTokenType ?? "AD_HOC_USER",
+    };
+    p.guestTokenPush = input.push;
+    p.guestTokenType = input.type;
+    p.rev += 1;
+    p.updatedAt = new Date().toISOString();
+    this.auditLog.push({
+      at: p.updatedAt,
+      actor: input.actor,
+      action: "ocpi.peer.guest_token_set",
+      subjectId: p.id,
+      details: {
+        from,
+        to: { guest_token_push: input.push, guest_token_type: input.type },
+      },
+    });
+    return structuredClone(p);
   }
 
   async issueToken(token: NewToken) {

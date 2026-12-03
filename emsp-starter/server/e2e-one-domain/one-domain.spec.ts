@@ -228,8 +228,16 @@ test("the status API and OCPI versions answer programs as before", async ({
     undefined,
   ]);
   const body = await status.json();
-  expect(Object.keys(body).sort()).toEqual(["mode", "name", "ocpi"]);
+  // `guest_charging` is additive (guest charging build 2): a boolean, off by default.
+  expect(Object.keys(body).sort()).toEqual([
+    "guest_charging",
+    "mode",
+    "name",
+    "ocpi",
+  ]);
   expect(body).toMatchObject({ mode: "demo", ocpi: { version: "2.2.1" } });
+  expect(typeof body.guest_charging).toBe("boolean");
+  expect(body.guest_charging).toBe(false);
 
   const versions = await request.get("/ocpi/versions", {
     headers: { "X-Request-ID": "e2e-req" },

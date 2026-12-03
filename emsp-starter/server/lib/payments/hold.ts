@@ -1,4 +1,5 @@
 import "server-only";
+import { isGuestRef } from "@/lib/guests/ref";
 import type { HoldCode, HoldResult, PreAuth } from "@/lib/commands/pre-auth";
 import type { Command } from "@/lib/commands/store";
 import { primaryTariff } from "@/lib/locations/pricing";
@@ -121,6 +122,10 @@ export async function placeHold(
   deps: PaymentDeps,
 ): Promise<HoldResult> {
   const demo = isDemo();
+  // The saved-card, off-session hold is an account's. A guest's hold is placed on the
+  // guest's own card step, on-session; a guest never takes this path.
+  if (isGuestRef(c.driverRef))
+    return fail("error", "Sign in to the app to charge.");
   const driver = await deps.accounts.getDriver(c.driverRef);
   if (!driver) return fail("error", "Sign in to the app to charge.");
   if (driver.status !== "active")

@@ -104,4 +104,8 @@ export const MIGRATIONS: readonly ShippedMigration[] = [
     file: "202612010001_payment_sweep_release.sql",
     probe: { table: "emsp_payments", column: "release_reason" },
   },
+  {
+    file: "202612020001_guest_foundations.sql",
+    probe: { table: "emsp_guest_charges", column: "token_push_route" },
+  },
 ];

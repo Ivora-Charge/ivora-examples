@@ -75,6 +75,8 @@ import {
   type SetupDeps,
 } from "@/lib/setup/status";
 import { setSessionStoreForTests } from "@/lib/sessions/registry";
+import { setGuestStoreForTests } from "@/lib/guests/registry";
+import { MemoryGuestStore } from "@/lib/guests/store";
 import { MemorySessionStore } from "@/lib/sessions/store";
 import { setTokenStoreForTests } from "@/lib/tokens/registry";
 import { MemoryTokenStore } from "@/lib/tokens/store";
@@ -189,6 +191,7 @@ afterEach(() => {
   setCommandStoreForTests(undefined);
   setLocationStoreForTests(undefined);
   setSessionStoreForTests(undefined);
+  setGuestStoreForTests(undefined);
   vi.useRealTimers();
   process.env = { ...saved };
 });
@@ -389,7 +392,12 @@ describe("the public status API", () => {
       const status = await publicStatus();
       expect(status.mode, state).toBe("setup");
       // The same three fields as ever: nothing about the database but that word.
-      expect(Object.keys(status).sort()).toEqual(["mode", "name", "ocpi"]);
+      expect(Object.keys(status).sort()).toEqual([
+        "guest_charging",
+        "mode",
+        "name",
+        "ocpi",
+      ]);
     }
     setDatabaseCheckForTests(async () => {
       throw new Error("boom");
@@ -791,6 +799,7 @@ describe("the scheduled job's route", () => {
     setCommandStoreForTests(new MemoryCommandStore());
     setLocationStoreForTests(new MemoryLocationStore());
     setSessionStoreForTests(new MemorySessionStore());
+    setGuestStoreForTests(new MemoryGuestStore());
     payments.sweptAt = new Date(Date.now() - 61_000).toISOString();
     expect((await call()).status).toBe(200);
     expect((await call()).status).toBe(200);

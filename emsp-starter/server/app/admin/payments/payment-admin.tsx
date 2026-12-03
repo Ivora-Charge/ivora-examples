@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useId, useState } from "react";
+import { isGuestRef } from "@/lib/guests/ref";
 import { formatMinorAmount } from "@/lib/locations/pricing";
 import { useAdmin } from "../ui/admin-context";
 import { Icon, Result, State, Tile, utc } from "../ui/kit";
@@ -321,6 +322,7 @@ function ReviewList() {
                       <span className="sub mono">{p.id}</span>
                     </th>
                     <td className="c-kv" data-l="Driver">
+                      {isGuestRef(p.driverRef) && "Guest "}
                       <span className="mono">{p.driverRef}</span>
                     </td>
                     <td className="c-kv" data-l="Since">

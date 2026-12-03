@@ -299,6 +299,28 @@ export const config = {
     const v = env("APP_ORIGINS");
     return (v && parseOrigins(v)) || [];
   },
+  /**
+   * Guest charging (design/guest-charging): a driver charges without an account. Off
+   * unless GUEST_CHARGING is true, 1, yes or on, and stays off by default until the
+   * whole guest flow is built and its checklist done (README). While off, every
+   * /api/v1/guest route answers 404 and nothing else changes.
+   */
+  get guestCharging(): boolean {
+    const v = env("GUEST_CHARGING")?.toLowerCase();
+    return !!v && FLAG_ON.has(v);
+  },
+  /**
+   * The driver app's own address (its web build), for guest charge links and the card
+   * step's return addresses: never taken from a request (on one domain, set it to the
+   * public base URL). Undefined when unset or not an https:// origin (http only for local
+   * development): a network without a web build then offers no link.
+   */
+  get driverAppUrl(): string | undefined {
+    const v = env("DRIVER_APP_URL");
+    if (!v) return undefined;
+    if (v.includes(",")) return undefined;
+    return parseOrigins(v.replace(/\/+$/, ""))?.[0];
+  },
   /** Where the sign-in email's link points, if you send links (see the README). */
   get authRedirectUrl(): string | undefined {
     const v = env("AUTH_REDIRECT_URL");
@@ -436,6 +458,11 @@ export function configErrors(): string[] {
       "must be comma-separated https:// origins",
     ],
     ["AUTH_REDIRECT_URL", () => config.authRedirectUrl, "must be a URL"],
+    [
+      "DRIVER_APP_URL",
+      () => config.driverAppUrl,
+      "must be an https:// origin (the driver app's web address)",
+    ],
   ];
   for (const [name, value, message] of optional)
     if (env(name) && !value()) errors.push(`${name} ${message}`);
@@ -445,6 +472,13 @@ export function configErrors(): string[] {
   const flag = env("STRIPE_INCREMENTAL_AUTH")?.toLowerCase();
   if (flag && !FLAG_ON.has(flag) && !["false", "0", "no", "off"].includes(flag))
     errors.push("STRIPE_INCREMENTAL_AUTH must be on or off");
+  const guest = env("GUEST_CHARGING")?.toLowerCase();
+  if (
+    guest &&
+    !FLAG_ON.has(guest) &&
+    !["false", "0", "no", "off"].includes(guest)
+  )
+    errors.push("GUEST_CHARGING must be on or off");
   return errors;
 }
 

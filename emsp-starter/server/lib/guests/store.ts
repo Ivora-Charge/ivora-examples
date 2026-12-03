@@ -1,0 +1,416 @@
+import "server-only";
+import { randomUUID } from "node:crypto";
+import type { GuestPushRoute } from "@/lib/tokens/push";
+
+/**
+ * Guests, their charges and the guest charging setting (emsp_guests,
+ * emsp_guest_charges, emsp_guest_settings; migration 202612020001).
+ *
+ * A guest is a principal the server makes, not an account: an ID, a hashed secret and
+ * one charge row per START_SESSION. Every read of a charge for a guest names the guest
+ * (`getCharge(guestId, commandId)`), so another guest's charge is simply not found: a 404.
+ */
+export type Guest = {
+  id: string;
+  /** SHA-256 of the secret (secret.ts). Null once retention cleared it. */
+  secretHash: string | null;
+  clientHash: string | null;
+  createdAt: string;
+  lastSeenAt: string;
+  secretClearedAt: string | null;
+};
+
+/** AD_HOC_USER by default; APP_USER at a roaming hub that refuses AD_HOC_USER. */
+export type GuestTokenType = "AD_HOC_USER" | "APP_USER";
+
+/** How a guest token is pushed to its start's peer: fixed on the charge (push.ts). */
+export type { GuestPushRoute };
+
+export type GuestCharge = {
+  /** The START_SESSION command: also the charge's ID. */
+  commandId: string;
+  guestId: string;
+  /** The charge's own one-time token, made with the charge. */
+  tokenId: string;
+  tokenType: GuestTokenType;
+  /** Whether the token is pushed to the peer before the start: fixed at the first step. */
+  tokenPushRequired: boolean;
+  /** How it is pushed; null when it is not. */
+  tokenPushRoute: GuestPushRoute | null;
+  /**
+   * Set before the first attempt of the push before the start. From then on every
+   * change of the token is owed to the start's peer, by tokenPushRoute.
+   */
+  tokenPushAt: string | null;
+  /** When a push before the start was accepted. */
+  tokenPushedAt: string | null;
+  email: string | null;
+  emailSends: number;
+  linkVersion: number;
+  priceShown: Record<string, unknown> | null;
+  consentAt: string | null;
+  cardStepId: string | null;
+  cardStepEndedAt: string | null;
+  declines: number;
+  fingerprintHash: string | null;
+  clientHash: string | null;
+  endReason: string | null;
+  agreementVersion: string | null;
+  agreedAt: string | null;
+  agreedMaxRest: number | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type NewGuestCharge = Pick<
+  GuestCharge,
+  | "commandId"
+  | "guestId"
+  | "tokenId"
+  | "tokenType"
+  | "tokenPushRequired"
+  | "tokenPushRoute"
+> &
+  Partial<
+    Pick<
+      GuestCharge,
+      | "email"
+      | "priceShown"
+      | "consentAt"
+      | "clientHash"
+      | "agreementVersion"
+      | "agreedAt"
+      | "agreedMaxRest"
+    >
+  >;
+
+/** Amendment 1, section 2. */
+export const SETTLEMENT_MODES = [
+  "stop_at_hold",
+  "charge_rest",
+  "cover_rest",
+] as const;
+export type SettlementMode = (typeof SETTLEMENT_MODES)[number];
+export const isSettlementMode = (v: unknown): v is SettlementMode =>
+  (SETTLEMENT_MODES as readonly unknown[]).includes(v);
+
+/** The session limit's multiple of the hold: 2 to 5, default 3 (A2, A11). */
+export const LIMIT_MULTIPLE_MIN = 2;
+export const LIMIT_MULTIPLE_MAX = 5;
+export const LIMIT_MULTIPLE_DEFAULT = 3;
+
+export type GuestSettings = {
+  /** Null until an admin saves one: guest charging is not on until then. */
+  settlementMode: SettlementMode | null;
+  limitMultiple: number;
+  /** The compare-and-set token: raised by every save. */
+  rev: number;
+  savedAt: string | null;
+  savedBy: string | null;
+};
+
+export type RetentionReport = {
+  /** False when the pass ran less than 23 hours ago: it runs once a day. */
+  ran: boolean;
+  guestsDeleted: number;
+  secretsCleared: number;
+  emailsCleared: number;
+  clientHashesCleared: number;
+  fingerprintsCleared: number;
+};
+
+export interface GuestStore {
+  createGuest(input: {
+    secretHash: string;
+    clientHash: string | null;
+    now: string;
+  }): Promise<Guest>;
+  getGuest(id: string): Promise<Guest | null>;
+  /** The guest whose secret hashes to `secretHash`; null for none (or a cleared one). */
+  findBySecretHash(secretHash: string): Promise<Guest | null>;
+  /** Records that the guest was seen (at most once an hour is enough). */
+  seen(id: string, now: string): Promise<void>;
+  /**
+   * Guests made since `since`: in total, and by this client (0 without one). Each count
+   * stops at `max`.
+   */
+  countNewGuests(
+    since: string,
+    clientHash: string | null,
+    max: number,
+  ): Promise<{ total: number; client: number }>;
+
+  /** Null when the command has a charge already. */
+  insertCharge(c: NewGuestCharge, now: string): Promise<GuestCharge | null>;
+  /**
+   * Records, before the first attempt, that the charge's token is about to be pushed to
+   * its peer (the first time only; later calls keep it). From then on every change of
+   * the token is owed to that peer.
+   */
+  markTokenPushAttempt(commandId: string, now: string): Promise<void>;
+  /** Records that the charge's token was pushed to its peer before the start. */
+  markTokenPushed(commandId: string, now: string): Promise<void>;
+  /** The guest's own charge; null for another guest's (answer 404). */
+  getCharge(guestId: string, commandId: string): Promise<GuestCharge | null>;
+  /** A charge by its ID alone: for the server's own checks and link holders only. */
+  getChargeById(commandId: string): Promise<GuestCharge | null>;
+  getChargeByToken(tokenId: string): Promise<GuestCharge | null>;
+  /** The guest's charges, newest first. */
+  listCharges(guestId: string, limit: number): Promise<GuestCharge[]>;
+
+  getSettings(): Promise<GuestSettings>;
+  /** Compare-and-set on `rev`, audited in the same write. Null when `rev` has moved. */
+  saveSettings(input: {
+    rev: number;
+    mode: SettlementMode;
+    limitMultiple: number;
+    actor: string;
+  }): Promise<GuestSettings | null>;
+
+  /**
+   * The retention pass (README, Retention), once a day: `ran: false` within 23 hours of
+   * the last run. Null on a database without the guest tables yet (the 202612020001
+   * migration not run): nothing to keep or clear.
+   */
+  retention(now: string): Promise<RetentionReport | null>;
+}
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const ms = (iso: string) => Date.parse(iso);
+
+export function validLimitMultiple(n: unknown): n is number {
+  return (
+    typeof n === "number" &&
+    Number.isInteger(n) &&
+    n >= LIMIT_MULTIPLE_MIN &&
+    n <= LIMIT_MULTIPLE_MAX
+  );
+}
+
+/**
+ * Guests in memory: for demo mode (nothing persists) and for tests. Its retention pass
+ * covers what it can see on its own (guests without charges, client hashes, card
+ * fingerprints); the pass that reads payments and commands is the database's.
+ */
+export class MemoryGuestStore implements GuestStore {
+  readonly guests = new Map<string, Guest>();
+  readonly charges = new Map<string, GuestCharge>();
+  settings: GuestSettings = {
+    settlementMode: null,
+    limitMultiple: LIMIT_MULTIPLE_DEFAULT,
+    rev: 0,
+    savedAt: null,
+    savedBy: null,
+  };
+  /** When the retention pass last ran. */
+  retentionRanAt: string | null = null;
+  /** The audit rows saveSettings wrote, for tests. */
+  readonly audits: { actor: string; from: unknown; to: unknown }[] = [];
+
+  async createGuest(input: {
+    secretHash: string;
+    clientHash: string | null;
+    now: string;
+  }) {
+    const g: Guest = {
+      id: randomUUID(),
+      secretHash: input.secretHash,
+      clientHash: input.clientHash,
+      createdAt: input.now,
+      lastSeenAt: input.now,
+      secretClearedAt: null,
+    };
+    this.guests.set(g.id, g);
+    return structuredClone(g);
+  }
+
+  async getGuest(id: string) {
+    const g = this.guests.get(id.toLowerCase());
+    return g ? structuredClone(g) : null;
+  }
+
+  async findBySecretHash(secretHash: string) {
+    for (const g of this.guests.values())
+      if (g.secretHash !== null && g.secretHash === secretHash)
+        return structuredClone(g);
+    return null;
+  }
+
+  async seen(id: string, now: string) {
+    const g = this.guests.get(id);
+    if (g) g.lastSeenAt = now;
+  }
+
+  async countNewGuests(since: string, clientHash: string | null, max: number) {
+    const recent = [...this.guests.values()].filter(
+      (g) => ms(g.createdAt) >= ms(since),
+    );
+    return {
+      total: Math.min(max, recent.length),
+      client: clientHash
+        ? Math.min(
+            max,
+            recent.filter((g) => g.clientHash === clientHash).length,
+          )
+        : 0,
+    };
+  }
+
+  async insertCharge(c: NewGuestCharge, now: string) {
+    if (this.charges.has(c.commandId)) return null;
+    if (!this.guests.has(c.guestId)) throw new Error("No such guest.");
+    for (const other of this.charges.values())
+      if (other.tokenId === c.tokenId)
+        throw new Error("The token belongs to another charge.");
+    const charge: GuestCharge = {
+      commandId: c.commandId,
+      guestId: c.guestId,
+      tokenId: c.tokenId,
+      tokenType: c.tokenType,
+      tokenPushRequired: c.tokenPushRequired,
+      tokenPushRoute: c.tokenPushRequired ? c.tokenPushRoute : null,
+      tokenPushAt: null,
+      tokenPushedAt: null,
+      email: c.email ?? null,
+      emailSends: 0,
+      linkVersion: 1,
+      priceShown: c.priceShown ?? null,
+      consentAt: c.consentAt ?? null,
+      cardStepId: null,
+      cardStepEndedAt: null,
+      declines: 0,
+      fingerprintHash: null,
+      clientHash: c.clientHash ?? null,
+      endReason: null,
+      agreementVersion: c.agreementVersion ?? null,
+      agreedAt: c.agreedAt ?? null,
+      agreedMaxRest: c.agreedMaxRest ?? null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.charges.set(charge.commandId, charge);
+    return structuredClone(charge);
+  }
+
+  async markTokenPushAttempt(commandId: string, now: string) {
+    const c = this.charges.get(commandId);
+    if (c && c.tokenPushRequired && c.tokenPushAt === null)
+      Object.assign(c, { tokenPushAt: now, updatedAt: now });
+  }
+
+  async markTokenPushed(commandId: string, now: string) {
+    const c = this.charges.get(commandId);
+    if (c && c.tokenPushAt !== null)
+      Object.assign(c, { tokenPushedAt: now, updatedAt: now });
+  }
+
+  async getCharge(guestId: string, commandId: string) {
+    const c = this.charges.get(commandId.toLowerCase());
+    return c && c.guestId === guestId.toLowerCase() ? structuredClone(c) : null;
+  }
+
+  async getChargeById(commandId: string) {
+    const c = this.charges.get(commandId.toLowerCase());
+    return c ? structuredClone(c) : null;
+  }
+
+  async getChargeByToken(tokenId: string) {
+    for (const c of this.charges.values())
+      if (c.tokenId === tokenId) return structuredClone(c);
+    return null;
+  }
+
+  async listCharges(guestId: string, limit: number) {
+    return [...this.charges.values()]
+      .filter((c) => c.guestId === guestId)
+      .sort((a, b) => ms(b.createdAt) - ms(a.createdAt))
+      .slice(0, limit)
+      .map((c) => structuredClone(c));
+  }
+
+  async getSettings() {
+    return structuredClone(this.settings);
+  }
+
+  async saveSettings(input: {
+    rev: number;
+    mode: SettlementMode;
+    limitMultiple: number;
+    actor: string;
+  }) {
+    if (input.rev !== this.settings.rev) return null;
+    if (
+      !isSettlementMode(input.mode) ||
+      !validLimitMultiple(input.limitMultiple)
+    )
+      throw new Error("Invalid guest charging setting.");
+    const from = structuredClone(this.settings);
+    this.settings = {
+      settlementMode: input.mode,
+      limitMultiple: input.limitMultiple,
+      rev: from.rev + 1,
+      savedAt: new Date().toISOString(),
+      savedBy: input.actor,
+    };
+    this.audits.push({
+      actor: input.actor,
+      from: {
+        settlement_mode: from.settlementMode,
+        limit_multiple: from.limitMultiple,
+      },
+      to: {
+        settlement_mode: input.mode,
+        limit_multiple: input.limitMultiple,
+      },
+    });
+    return structuredClone(this.settings);
+  }
+
+  async retention(now: string): Promise<RetentionReport> {
+    const t = ms(now);
+    if (this.retentionRanAt && ms(this.retentionRanAt) > t - 23 * HOUR)
+      return {
+        ran: false,
+        guestsDeleted: 0,
+        secretsCleared: 0,
+        emailsCleared: 0,
+        clientHashesCleared: 0,
+        fingerprintsCleared: 0,
+      };
+    this.retentionRanAt = now;
+    const report: RetentionReport = {
+      ran: true,
+      guestsDeleted: 0,
+      secretsCleared: 0,
+      emailsCleared: 0,
+      clientHashesCleared: 0,
+      fingerprintsCleared: 0,
+    };
+    for (const g of [...this.guests.values()]) {
+      const charges = [...this.charges.values()].filter(
+        (c) => c.guestId === g.id,
+      );
+      if (!charges.length && ms(g.createdAt) < t - 7 * DAY) {
+        this.guests.delete(g.id);
+        report.guestsDeleted++;
+        continue;
+      }
+      if (g.clientHash && ms(g.createdAt) < t - 30 * DAY) {
+        g.clientHash = null;
+        report.clientHashesCleared++;
+      }
+    }
+    for (const c of this.charges.values()) {
+      if (c.clientHash && ms(c.createdAt) < t - 30 * DAY) {
+        c.clientHash = null;
+        report.clientHashesCleared++;
+      }
+      if (c.fingerprintHash && ms(c.createdAt) < t - 180 * DAY) {
+        c.fingerprintHash = null;
+        report.fingerprintsCleared++;
+      }
+    }
+    return report;
+  }
+}

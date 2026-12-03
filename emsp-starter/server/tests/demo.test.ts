@@ -110,6 +110,7 @@ describe("demo mode", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       mode: "demo",
+      guest_charging: false,
       name: expect.any(String),
       ocpi: { version: "2.2.1", country_code: "ZZ", party_id: "DMO" },
     });
@@ -140,6 +141,7 @@ describe("demo mode", () => {
     // The stubbed fetch throws: no probe gets an answer.
     const body = await (await GET()).text();
     expect(Object.keys(JSON.parse(body)).sort()).toEqual([
+      "guest_charging",
       "mode",
       "name",
       "ocpi",

@@ -1,4 +1,5 @@
 import "server-only";
+import { isGuestRef } from "@/lib/guests/ref";
 import { after } from "next/server";
 import { onCommandEvent, type CommandEvent } from "@/lib/commands/events";
 import { driverAppStore } from "@/lib/driver-app/registry";
@@ -45,7 +46,8 @@ export async function notifyDriver(
   data: Record<string, string>,
   deps: NotifyDeps = defaults(),
 ): Promise<number> {
-  if (!deps.sender) return 0;
+  // A guest has no push tokens (decision 14): nothing is looked up for one.
+  if (!deps.sender || isGuestRef(driverRef)) return 0;
   const tokens = await deps.store.listPushTokens(driverRef);
   if (!tokens.length) return 0;
   const messages = tokens.map((t) => ({

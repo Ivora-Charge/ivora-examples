@@ -1,6 +1,11 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
 import { accountStore } from "@/lib/accounts/registry";
+import { commandStore } from "@/lib/commands/registry";
+import { guestAuthorization, type GuestAuthDeps } from "@/lib/guests/authorize";
+import { isGuestRef } from "@/lib/guests/ref";
+import { guestStore } from "@/lib/guests/registry";
+import { paymentStore } from "@/lib/payments/registry";
 import type { AccountStore } from "@/lib/accounts/store";
 import { OcpiProblem } from "@/lib/ocpi/errors";
 import { ocpiResponse, readJson, type OcpiContext } from "@/lib/ocpi/server";
@@ -48,11 +53,17 @@ export type DriverStanding =
  */
 export const RFID_CHARGING = false;
 
-/** Fails closed: when the account cannot be read, the driver may not charge. */
+/**
+ * Fails closed: when the account cannot be read, the driver may not charge. A guest
+ * token is never an account's: it is not_allowed here, whatever its status (the one
+ * exception, its own held start, is guestAuthorization's, never this).
+ */
 export async function driverStanding(
   token: DriverToken,
   accounts: AccountStore = accountStore(),
 ): Promise<DriverStanding> {
+  if (isGuestRef(token.driverRef) || token.type === "AD_HOC_USER")
+    return "not_allowed";
   if (token.type === "RFID" && !RFID_CHARGING) return "rfid_unbilled";
   try {
     const driver = await accounts.getDriver(token.driverRef);
@@ -124,8 +135,46 @@ function uidFromPath(ctx: OcpiContext): string {
   return uid;
 }
 
+const defaultGuestDeps = (): GuestAuthDeps => ({
+  guests: guestStore(),
+  commands: commandStore(),
+  payments: paymentStore(),
+});
+
+/**
+ * The standing of a guest token: ALLOWED only during its own open start with a held
+ * payment (with that start's authorization_reference), else NOT_ALLOWED. A failure to
+ * read is NOT_ALLOWED.
+ */
+async function guestStanding(
+  token: DriverToken,
+  ctx: OcpiContext,
+  location: LocationReferences | undefined,
+  now: Date,
+  deps: GuestAuthDeps,
+): Promise<{ standing: DriverStanding; reference?: string }> {
+  try {
+    const answer = await guestAuthorization(
+      token,
+      { peerId: ctx.peer.id, from: ctx.from ?? undefined, location, now },
+      deps,
+    );
+    return answer.allowed
+      ? { standing: "ok", reference: answer.authorizationReference }
+      : { standing: "not_allowed" };
+  } catch (e) {
+    console.error(
+      `Reading the charge of guest token ${token.id} failed: ${logText(e)}`,
+    );
+    return { standing: "not_allowed" };
+  }
+}
+
 /** POST /ocpi/2.2.1/tokens/{token_uid}/authorize */
-export async function authorizeToken(ctx: OcpiContext): Promise<Response> {
+export async function authorizeToken(
+  ctx: OcpiContext,
+  guestDeps: () => GuestAuthDeps = defaultGuestDeps,
+): Promise<Response> {
   if (ctx.request.method !== "POST")
     throw new OcpiProblem(405, STATUS.CLIENT_ERROR, "Method not allowed");
   requireCpoParty(ctx);
@@ -145,21 +194,36 @@ export async function authorizeToken(ctx: OcpiContext): Promise<Response> {
     location = parsed.value;
   }
 
-  // We issue APP_USER and RFID tokens only; uids are stored upper case (CiString).
-  const token =
-    type === "APP_USER" || type === "RFID"
+  // We issue APP_USER and RFID tokens to accounts, and AD_HOC_USER (or, at a hub that
+  // refuses that type, APP_USER) tokens to guest charges; uids are stored upper case
+  // (CiString). Any other type, or an AD_HOC_USER that is not a guest's, is unknown.
+  const held =
+    type === "APP_USER" || type === "RFID" || type === "AD_HOC_USER"
       ? await tokenStore().getToken(uid.toUpperCase(), type)
+      : null;
+  const token =
+    held && (held.type !== "AD_HOC_USER" || isGuestRef(held.driverRef))
+      ? held
       : null;
   if (!token) throw new OcpiProblem(404, STATUS.UNKNOWN_TOKEN, "Unknown token");
 
   const now = new Date();
-  const { allowed, info } = decide(token, now, await driverStanding(token));
+  const guest = isGuestRef(token.driverRef)
+    ? await guestStanding(token, ctx, location, now, guestDeps())
+    : null;
+  const { allowed, info } = decide(
+    token,
+    now,
+    guest ? guest.standing : await driverStanding(token),
+  );
   const answer: AuthorizationInfo = {
     allowed,
     token: toOcpiToken(token, now),
   };
   if (allowed === "ALLOWED") {
-    answer.authorization_reference = randomUUID();
+    // A guest token's only ALLOWED is its own start's: the session then links to that
+    // start and its hold. An account's gets a reference of its own.
+    answer.authorization_reference = guest?.reference ?? randomUUID();
     // The EVSEs the driver may charge at: all of those asked about.
     if (location) answer.location = location;
   }
@@ -174,6 +238,7 @@ export async function authorizeToken(ctx: OcpiContext): Promise<Response> {
       details: {
         allowed,
         type: token.type,
+        guest: guest !== null,
         authorization_reference: answer.authorization_reference ?? null,
         location_id: location?.location_id ?? null,
       },

@@ -3,6 +3,9 @@ import { expireCommands } from "@/lib/commands/manage";
 import { commandStore } from "@/lib/commands/registry";
 import { locationStore } from "@/lib/locations/registry";
 import { installDriverAppListeners } from "@/lib/driver-app/listen";
+import { guestStore } from "@/lib/guests/registry";
+import { guestRetention } from "@/lib/guests/settings";
+import { guestPushTargets } from "@/lib/guests/token";
 import { paymentDeps } from "@/lib/payments/registry";
 import { sweepPayments } from "@/lib/payments/settle";
 import { recordJobRun } from "@/lib/setup/log";
@@ -38,7 +41,9 @@ function authorised(header: string | null): boolean {
  * `Authorization: Bearer $CRON_SECRET`):
  *
  * 1. Tokens: marks tokens past their expiry as expired and pushes that, then retries
- *    the token pushes peers missed (at most 100 of each per call).
+ *    the token pushes peers missed (at most 100 of each per call). A guest token's
+ *    push, owed once its charge's push before the start began, goes to that charge's
+ *    peer alone, by the route stored on the charge.
  * 2. Commands: ends the commands past their deadline (at most 100 per call), so a
  *    driver's start that never got an answer times out and releases its payment hold
  *    even when the app stops asking. The app's own reads end them too.
@@ -51,6 +56,12 @@ function authorised(header: string | null): boolean {
  *    still pending that long after their start ended, and marks expired holds (at most
  *    100 of each per call). Session events do this as CDRs arrive; this catches what
  *    they missed.
+ *
+ * 5. Guest data: the retention pass of guest charging (lib/guests/settings.ts, README
+ *    "Guest charging"). It deletes guests that never had a hold after 7 days and clears
+ *    secrets, emails and hashes on their schedule; payments and every other record of
+ *    money stay. It runs once a day (the database keeps when it last ran): a call
+ *    within 23 hours of the last run answers `ran: false`. A no-op before the migration.
  *
  * A failure of one job does not stop the others.
  *
@@ -87,7 +98,16 @@ export async function GET(request: Request) {
   let ok = true;
   let tokens: { expired: number; pushes: unknown } | undefined;
   try {
-    const deps = { tokens: tokenStore(), peers: peerStore(), actor: "cron" };
+    const deps = {
+      tokens: tokenStore(),
+      peers: peerStore(),
+      actor: "cron",
+      // A guest token's push goes to its charge's peer alone, by the stored route.
+      guestTargets: guestPushTargets({
+        guests: guestStore(),
+        commands: commandStore(),
+      }),
+    };
     const expired = await expireTokens(deps);
     tokens = { expired, pushes: await retryPendingPushes(deps) };
   } catch (e) {
@@ -141,6 +161,13 @@ export async function GET(request: Request) {
     ok = false;
     failed("payment sweep", e);
   }
+  let guests: unknown;
+  try {
+    guests = await guestRetention(startedAt);
+  } catch (e) {
+    ok = false;
+    failed("guest retention", e);
+  }
   await recordJobRun({ peers: peerStore() }, { ok, startedAt, sweptBefore });
   return Response.json(
     ok
@@ -151,6 +178,7 @@ export async function GET(request: Request) {
           tokens,
           commands: { ended: commands },
           payments,
+          guests,
         }
       : {
           error: "Something went wrong",
@@ -159,6 +187,7 @@ export async function GET(request: Request) {
           tokens,
           commands: { ended: commands },
           payments,
+          guests,
         },
     { status: ok ? 200 : 500, headers: NO_STORE },
   );

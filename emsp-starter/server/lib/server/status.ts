@@ -2,6 +2,7 @@ import "server-only";
 import { brand } from "@/brand";
 import { publicSummary } from "./config";
 import { databaseReady } from "@/lib/setup/status";
+import { cachedGuestChargingOn } from "@/lib/guests/settings";
 import { mode, type Mode } from "./demo";
 
 /**
@@ -35,12 +36,20 @@ export function getStatus(): Status & { mode: Mode } {
   };
 }
 
-/** The answer of `GET /api/v1/status`: "live" only when the database check passes. */
+/**
+ * The answer of `GET /api/v1/status`: "live" only when the database check passes.
+ * `guest_charging` says only whether guest charging is on (GUEST_CHARGING and a saved
+ * settlement mode, lib/guests/settings.ts), nothing of how it is set; false in setup.
+ * Read at most once every 30 seconds per server instance (cachedGuestChargingOn).
+ */
+export type PublicStatus = Status & { guest_charging: boolean };
+
 export async function publicStatus(
   ready: () => Promise<boolean> = databaseReady,
-): Promise<Status> {
+  guestOn: () => Promise<boolean> = cachedGuestChargingOn,
+): Promise<PublicStatus> {
   const status = getStatus();
   if (status.mode === "live" && !(await ready()))
-    return { ...status, mode: "setup" };
-  return status;
+    return { ...status, mode: "setup", guest_charging: false };
+  return { ...status, guest_charging: await guestOn() };
 }
