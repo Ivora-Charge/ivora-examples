@@ -1,5 +1,5 @@
 import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 /**
  * A charger's detail: Directions and the charge action stay in view in a footer, on a
@@ -11,7 +11,7 @@ const PLACE = "Town Hall Garage";
 
 async function open(
   page: Page,
-  { signedIn = false, percent = 100 } = {},
+  { signedIn = false, percent = 100, place = PLACE } = {},
 ): Promise<void> {
   await page.route(TILES, (r) => r.abort());
   // `expo serve` has no rewrite for deep links: start at the root.
@@ -25,7 +25,7 @@ async function open(
     await expect(page.getByTestId("signed-in-email")).toBeVisible();
     await page.getByTestId("tab-index").click();
   }
-  await page.getByTestId(`place-${PLACE}`).click();
+  await page.getByTestId(`place-${place}`).click();
   await expect(page.getByTestId("detail-price")).toBeVisible();
   if (percent !== 100)
     await page.addStyleTag({
@@ -338,6 +338,71 @@ test.describe("the card on wide screens", () => {
     // Pinned, the header stays in view while the details scroll.
     await scrollDetails(page, "end");
     await expect(name).toBeInViewport();
+  });
+
+  test("a tabbed control is fully visible between the sticky header and the footer", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1024, height: 700 });
+    await open(page, { signedIn: true, place: "Market Hall" });
+    await expect(page.getByTestId("detail-footer")).toBeVisible();
+    await expect(page.getByTestId("favourite-toggle")).toBeVisible();
+    const close = page.getByTestId("detail-close");
+    const first = page.getByTestId("charger-charge").first();
+    const second = page.getByTestId("charger-charge").nth(1);
+    // The card's scroller, and where its sticky header and its own foot are.
+    const scroller = page.getByTestId("detail-card").locator("> :first-child");
+    const scrollTop = () => scroller.evaluate((el) => el.scrollTop);
+    const edges = async () => {
+      const box = (await scroller.boundingBox())!;
+      const header = (await page
+        .getByTestId("detail-name")
+        .locator("..")
+        .boundingBox())!;
+      return { header: header.y + header.height, foot: box.y + box.height };
+    };
+    const expectClear = async (control: Locator) => {
+      await expect(control).toBeFocused();
+      const { header, foot } = await edges();
+      const box = (await control.boundingBox())!;
+      expect(box.y).toBeGreaterThanOrEqual(header);
+      expect(box.y + box.height).toBeLessThanOrEqual(foot + 0.5);
+    };
+
+    // Forwards, to a control below the fold.
+    await close.focus();
+    expect((await first.boundingBox())!.y).toBeGreaterThan(
+      (await edges()).foot,
+    );
+    await page.keyboard.press("Tab");
+    await expectClear(first);
+
+    // Backwards, to a control scrolled up under the header.
+    await page.keyboard.press("Tab");
+    await expectClear(second);
+    const { header } = await edges();
+    const hidden = (await first.boundingBox())!;
+    await scroller.evaluate(
+      (el, by) => (el.scrollTop += by),
+      hidden.y + hidden.height - header,
+    );
+    expect((await first.boundingBox())!.y + hidden.height).toBeLessThanOrEqual(
+      header + 0.5,
+    );
+    await page.keyboard.press("Shift+Tab");
+    await expectClear(first);
+
+    // The header's own controls are in view already: focus there scrolls nothing.
+    await close.focus();
+    await scrollDetails(page, "end");
+    const end = await scrollTop();
+    expect(end).toBeGreaterThan(0);
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.getByTestId("favourite-toggle")).toBeFocused();
+    expect(await scrollTop()).toBe(end);
+    await page.keyboard.press("Tab");
+    await expect(close).toBeFocused();
+    expect(await scrollTop()).toBe(end);
   });
 
   test("every section of the card is headed one level below its name", async ({

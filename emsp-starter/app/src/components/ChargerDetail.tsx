@@ -196,77 +196,86 @@ export function ChargerDetail({
   // `sticky`: the card's header stays at the top of the scrolling card while the
   // buttons are pinned. It is one element in both layouts (only its style changes),
   // so a reading position or a selection in it survives the switch.
-  const renderHeader = (sticky: boolean) => (
-    <View
-      style={[
-        styles.header,
-        { backgroundColor: c.primary },
-        sticky && Platform.OS === "web" ? stickyTop : null,
-      ]}
-      // Web: focus rings in here use `focusOnPrimary` (see WebStyles.web.tsx).
-      {...({ dataSet: { onPrimary: "true" } } as object)}
-      onLayout={(e) => setHeaderHeight(e.nativeEvent.layout.height)}
-    >
-      <View style={styles.headerTop}>
-        <Text
-          style={[
-            type.strong,
-            styles.flex,
-            { color: c.onPrimary, fontSize: fs(fontSize.sm) },
-          ]}
-        >
-          {[place?.operator, distance].filter(Boolean).join(" · ")}
-        </Text>
-        {favourite !== null && (
-          <View style={[styles.close, { backgroundColor: `${c.onPrimary}26` }]}>
-            <Pressable
-              role="switch"
-              aria-checked={favourite}
-              aria-label={t("favourites.toggle")}
-              onPress={() => void toggleFavourite()}
-              style={styles.closeHit}
-              testID="favourite-toggle"
-            >
-              <Icon name="star" color={c.onPrimary} filled={favourite} />
-            </Pressable>
-          </View>
-        )}
-        <View style={[styles.close, { backgroundColor: `${c.onPrimary}26` }]}>
-          <HeaderButton
-            icon={variant === "card" ? "close" : "back"}
-            label={variant === "card" ? t("detail.close") : t("detail.back")}
-            onPress={onClose}
-            color={c.onPrimary}
-          />
-        </View>
-      </View>
-      <Text
-        role="heading"
-        // The card sits under the map screen's own heading; the page is a screen.
-        aria-level={variant === "card" ? 2 : 1}
+  const renderHeader = (sticky: boolean) => {
+    // The header's own controls are always in view: without this the scroller's
+    // top padding (below) would scroll the details when one of them takes focus.
+    const inHeader =
+      sticky && Platform.OS === "web" ? inPadding(headerHeight) : null;
+    return (
+      <View
         style={[
-          type.heading,
-          styles.name,
-          { color: c.onPrimary, fontSize: fs(fontSize.xl + 4) },
+          styles.header,
+          { backgroundColor: c.primary },
+          sticky && Platform.OS === "web" ? stickyTop : null,
         ]}
-        testID="detail-name"
+        // Web: focus rings in here use `focusOnPrimary` (see WebStyles.web.tsx).
+        {...({ dataSet: { onPrimary: "true" } } as object)}
+        onLayout={(e) => setHeaderHeight(e.nativeEvent.layout.height)}
       >
-        {place?.name ?? t("detail.title")}
-      </Text>
-      {place && (
+        <View style={styles.headerTop}>
+          <Text
+            style={[
+              type.strong,
+              styles.flex,
+              { color: c.onPrimary, fontSize: fs(fontSize.sm) },
+            ]}
+          >
+            {[place?.operator, distance].filter(Boolean).join(" · ")}
+          </Text>
+          {favourite !== null && (
+            <View
+              style={[styles.close, { backgroundColor: `${c.onPrimary}26` }]}
+            >
+              <Pressable
+                role="switch"
+                aria-checked={favourite}
+                aria-label={t("favourites.toggle")}
+                onPress={() => void toggleFavourite()}
+                style={[styles.closeHit, inHeader]}
+                testID="favourite-toggle"
+              >
+                <Icon name="star" color={c.onPrimary} filled={favourite} />
+              </Pressable>
+            </View>
+          )}
+          <View style={[styles.close, { backgroundColor: `${c.onPrimary}26` }]}>
+            <HeaderButton
+              icon={variant === "card" ? "close" : "back"}
+              label={variant === "card" ? t("detail.close") : t("detail.back")}
+              onPress={onClose}
+              color={c.onPrimary}
+              style={inHeader}
+            />
+          </View>
+        </View>
         <Text
+          role="heading"
+          // The card sits under the map screen's own heading; the page is a screen.
+          aria-level={variant === "card" ? 2 : 1}
           style={[
-            type.body,
-            { color: c.onPrimary, fontSize: fs(fontSize.sm + 1) },
+            type.heading,
+            styles.name,
+            { color: c.onPrimary, fontSize: fs(fontSize.xl + 4) },
           ]}
+          testID="detail-name"
         >
-          {[p.address(place), p.parking(place.parking_type)]
-            .filter(Boolean)
-            .join(" · ")}
+          {place?.name ?? t("detail.title")}
         </Text>
-      )}
-    </View>
-  );
+        {place && (
+          <Text
+            style={[
+              type.body,
+              { color: c.onPrimary, fontSize: fs(fontSize.sm + 1) },
+            ]}
+          >
+            {[p.address(place), p.parking(place.parking_type)]
+              .filter(Boolean)
+              .join(" · ")}
+          </Text>
+        )}
+      </View>
+    );
+  };
 
   let body;
   if (load.state === "loading")
@@ -690,7 +699,11 @@ export function ChargerDetail({
       testID="detail-card"
     >
       <ScrollView
-        style={styles.flex}
+        // Web: a control that focus scrolls to stops below the sticky header.
+        style={[
+          styles.flex,
+          pinned && Platform.OS === "web" ? clearOf(headerHeight) : null,
+        ]}
         // Native has no CSS `sticky`; there the pinned header is the first child's
         // sticky header (the web copy is styled instead, to keep it mounted).
         stickyHeaderIndices={Platform.OS !== "web" && pinned ? [0] : undefined}
@@ -749,18 +762,20 @@ function HeaderButton({
   label,
   onPress,
   color,
+  style,
 }: {
   icon: "close" | "back";
   label: string;
   onPress: () => void;
   color: string;
+  style: object | null;
 }) {
   return (
     <Pressable
       role="button"
       aria-label={label}
       onPress={onPress}
-      style={styles.closeHit}
+      style={[styles.closeHit, style]}
       testID="detail-close"
     >
       <Icon name={icon} color={color} />
@@ -770,6 +785,13 @@ function HeaderButton({
 
 // React Native's style types have no `sticky`; react-native-web passes it through.
 const stickyTop = { position: "sticky", top: 0, zIndex: 1 } as object;
+// Nor the scroll properties. The scroller keeps the sticky header's height, and room
+// for a focus ring, clear above what it scrolls to; the header's controls cancel it.
+const underHeader = (header: number) => header + space.sm;
+const clearOf = (header: number) =>
+  ({ scrollPaddingTop: underHeader(header) }) as object;
+const inPadding = (header: number) =>
+  ({ scrollMarginTop: -underHeader(header) }) as object;
 
 const styles = StyleSheet.create({
   flex: { flex: 1, minWidth: 0 },
