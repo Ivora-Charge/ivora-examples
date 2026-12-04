@@ -11,6 +11,7 @@ import { emitPaymentEvent } from "./events";
 import { cdrAmount } from "./money";
 import type { PaymentDeps } from "./registry";
 import {
+  PAYMENT_STATUSES,
   isHoldUnknown,
   refundStatusOf,
   reviewShownToDriver,
@@ -71,6 +72,15 @@ export const OUTSIDE_LOOKUP_EVERY_MS = 60 * 60_000;
 export const OUTSIDE_LOOKUP_FOR_MS = 31 * 24 * 60 * 60_000;
 /** The most such lookups in one pass of the sweep, so a pass stays short. */
 export const OUTSIDE_LOOKUPS_PER_PASS = 20;
+
+/**
+ * How long one pass of the sweep goes on taking up payments. Stripe's calls are made
+ * one after another, each with a timeout and one retry, so a slow Stripe could keep a
+ * pass going past the cron route's time limit (300 s) and the pass would never record
+ * that it ran. Past this budget no further payment is started: the rest wait for the
+ * next pass, and the one in hand (at most two Stripe calls) is finished.
+ */
+export const SWEEP_BUDGET_MS = 120_000;
 
 /** The most raises of one hold, with incremental authorization on. */
 export const MAX_INCREMENTS = 10;
@@ -293,7 +303,9 @@ export async function cancelIntent(
  * entry (`earlier_review`, `earlier_reviewed_at`: null while nobody had closed it), and
  * the payment's CDR and shortfall stay on it.
  *
- * Null when the payment's status changed meanwhile: decide again from what it is then.
+ * Null when the payment's status or its review changed meanwhile (the webhook and the
+ * sweep found the same capture at once, say, and the other one recorded it): decide
+ * again from what it is then. So one capture is recorded, and audited, once.
  */
 export async function flagCapturedOutside(
   p: Payment,
@@ -317,6 +329,7 @@ export async function flagCapturedOutside(
         }`.slice(0, 300),
     },
     nowOf(deps).toISOString(),
+    { ifReview: p.review },
   );
   if (done)
     await audit(deps, "payment.review", done, {
@@ -835,8 +848,13 @@ async function endPendingLeftBehind(
  * - captured (`succeeded`): flagged `refund_outside` with the amount, as the webhook
  *   flags it (flagCapturedOutside), unless the webhook or a person got there first;
  * - anything else, or no answer: the payment stays as it is, for the webhook or a
- *   person. Only its `updatedAt` is written, which is how the next lookup of this
- *   payment waits OUTSIDE_LOOKUP_EVERY_MS.
+ *   person.
+ *
+ * Whenever the payment was not flagged here, only its `updatedAt` is written, which is
+ * how the next lookup of this payment waits OUTSIDE_LOOKUP_EVERY_MS. That holds for
+ * every way out: Stripe's answer, a flag that lost to another write, and an error that
+ * is not Stripe's (it is thrown on, after the write). Otherwise such a payment would
+ * be asked about on every pass, ahead of the others.
  *
  * True when the payment was flagged here.
  */
@@ -846,27 +864,57 @@ async function lookUpHoldUnknown(
   now: Date,
 ): Promise<boolean> {
   if (!deps.stripe || !p.paymentIntentId) return false;
+  let flagged = false;
+  try {
+    flagged = await flagIfCapturedOutside(
+      p,
+      p.paymentIntentId,
+      deps.stripe,
+      deps,
+    );
+  } finally {
+    if (!flagged)
+      try {
+        // Whatever its status is by now: the wait is not a change of the payment.
+        await deps.payments.transition(
+          p.id,
+          PAYMENT_STATUSES,
+          {},
+          now.toISOString(),
+        );
+      } catch (e) {
+        console.error(
+          `Recording the Stripe lookup of payment ${p.id} failed: ${logText(e)}`,
+        );
+      }
+  }
+  return flagged;
+}
+
+async function flagIfCapturedOutside(
+  p: Payment,
+  paymentIntentId: string,
+  stripe: NonNullable<PaymentDeps["stripe"]>,
+  deps: PaymentDeps,
+): Promise<boolean> {
   let pi: PaymentIntent | null = null;
   try {
-    pi = await deps.stripe.getPaymentIntent(p.paymentIntentId);
+    pi = await stripe.getPaymentIntent(paymentIntentId);
   } catch (e) {
     // No answer, or a refusal: asked again after the wait.
     if (!(e instanceof StripeError) && !(e instanceof StripeUnknownError))
       throw e;
   }
-  if (pi?.status === "succeeded") {
-    // As it is now: the webhook may have flagged it, or a person closed the review.
-    const fresh = await reread(p.id, deps);
-    if (
-      !isHoldUnknown(fresh.review) ||
-      fresh.reviewedAt ||
-      fresh.paymentIntentId !== p.paymentIntentId
-    )
-      return false;
-    return !!(await flagCapturedOutside(fresh, pi, deps, { source: "sweep" }));
-  }
-  await deps.payments.transition(p.id, [p.status], {}, now.toISOString());
-  return false;
+  if (pi?.status !== "succeeded") return false;
+  // As it is now: the webhook may have flagged it, or a person closed the review.
+  const fresh = await reread(p.id, deps);
+  if (
+    !isHoldUnknown(fresh.review) ||
+    fresh.reviewedAt ||
+    fresh.paymentIntentId !== paymentIntentId
+  )
+    return false;
+  return !!(await flagCapturedOutside(fresh, pi, deps, { source: "sweep" }));
 }
 
 /**
@@ -887,18 +935,30 @@ async function lookUpHoldUnknown(
  * the idempotency key `emsp:<command>:cancel`, so a pass that runs twice, or again
  * after Stripe did not answer, cancels once.
  *
- * A pass that gets through records when it ran (`markSwept`): live holds are refused
- * when it has not run for SWEEP_MAX_AGE_MS (lib/payments/hold.ts).
+ * A pass takes up payments for SWEEP_BUDGET_MS (`budgetMs`) and no longer: past that,
+ * the payments it has not started wait for the next pass, in each of the three steps.
+ *
+ * A pass that gets through records when it ran (`markSwept`), cut short or not: live
+ * holds are refused when it has not run for SWEEP_MAX_AGE_MS (lib/payments/hold.ts).
  */
 export async function sweepPayments(
   deps: PaymentDeps,
-  { limit = 100 } = {},
+  { limit = 100, budgetMs = SWEEP_BUDGET_MS } = {},
 ): Promise<{ settled: number; released: number; expired: number }> {
   const out = { settled: 0, released: 0, expired: 0 };
   const now = nowOf(deps);
+  const until = now.getTime() + budgetMs;
+  /** Payments not started because the pass was out of time. */
+  let left = 0;
+  const outOfTime = () => {
+    if (nowOf(deps).getTime() < until) return false;
+    left++;
+    return true;
+  };
   const cdrOf = async (p: Payment) =>
     await deps.sessions.findCdrsByCommand(p.commandId);
   for (const held of await deps.payments.listHeld(limit)) {
+    if (outOfTime()) continue;
     try {
       let p = held;
       if (p.cdrId) continue; // waiting for a person (currency_mismatch)
@@ -965,6 +1025,7 @@ export async function sweepPayments(
     console.error(`Listing pending payments failed: ${logText(e)}`);
   }
   for (const p of pending) {
+    if (outOfTime()) continue;
     try {
       await endPendingLeftBehind(p, deps, now);
     } catch (e) {
@@ -985,12 +1046,17 @@ export async function sweepPayments(
       );
     }
   for (const p of unknown) {
+    if (outOfTime()) continue;
     try {
       await lookUpHoldUnknown(p, deps, now);
     } catch (e) {
       console.error(`Payment sweep of ${p.id} failed: ${logText(e)}`);
     }
   }
+  if (left)
+    console.error(
+      `Payment sweep ran out of time (${budgetMs} ms): ${left} payments wait for the next pass`,
+    );
   try {
     await deps.payments.markSwept(now.toISOString());
   } catch (e) {
