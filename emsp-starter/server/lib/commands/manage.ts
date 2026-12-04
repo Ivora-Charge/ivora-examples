@@ -20,13 +20,22 @@ import {
   OcpiUnauthorizedError,
 } from "@/lib/ocpi/errors";
 import { ourParty } from "@/lib/ocpi/identity";
-import { sameId, type DisplayText, type Evse } from "@/lib/ocpi/locations";
+import {
+  sameId,
+  type Connector,
+  type DisplayText,
+  type Evse,
+  type Location,
+} from "@/lib/ocpi/locations";
 import { isCpoParty, isHubPeer } from "@/lib/ocpi/parties";
 import type { Peer, PeerStore } from "@/lib/ocpi/store";
 import { decryptToken } from "@/lib/ocpi/tokens";
 import { sameParty, type Party } from "@/lib/ocpi/types";
 import { ocpiUrls } from "@/lib/server/config";
-import { isGuestRef } from "@/lib/guests/ref";
+import { guestRef, isGuestRef } from "@/lib/guests/ref";
+import { guestStore } from "@/lib/guests/registry";
+import type { GuestStore } from "@/lib/guests/store";
+import { endGuestToken } from "@/lib/guests/token";
 import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
 import { toOcpiToken, tokenValid } from "@/lib/tokens/push";
@@ -93,6 +102,8 @@ export type CommandDeps = {
   now?: () => Date;
   /** For the audit log. Default "app". */
   actor?: string;
+  /** Guest charges, for the end of a guest start's token. Default: guestStore(). */
+  guests?: GuestStore;
 };
 
 /** The driver a CPO's session belongs to, and the CPO party it runs at. */
@@ -400,6 +411,16 @@ async function finish(
     // leaves none. Keep the hold a while, as for a start with no answer; the payment
     // sweep releases it if no session links to this start.
     await release(done, deps, { uncertain: true });
+  // A guest start that ended without a session to come: its one-time token ends now
+  // (Amendment 1a, section 2). A start that succeeded, or whose outcome is unknown,
+  // keeps it until its payment is final; the minute sweep ends it then.
+  if (
+    done.type === "START_SESSION" &&
+    isGuestRef(done.driverRef) &&
+    status !== "succeeded" &&
+    status !== "timed_out"
+  )
+    await endTokenOf(done, deps);
   // For notifications (lib/push): after the release, so a listener sees the outcome.
   await emitCommandEvent({
     type: "command.finished",
@@ -416,6 +437,24 @@ async function finish(
     },
   });
   return done;
+}
+
+async function endTokenOf(c: Command, deps: CommandDeps) {
+  try {
+    await endGuestToken(
+      { commandId: c.id },
+      {
+        tokens: deps.tokens,
+        guests: deps.guests ?? guestStore(),
+        peers: deps.peers,
+        commands: deps.commands,
+        now: deps.now,
+      },
+    );
+  } catch (e) {
+    // The minute sweep ends it (emsp_guest_tokens_to_end).
+    console.error(`Ending the guest token of ${c.id} failed: ${logText(e)}`);
+  }
 }
 
 async function release(
@@ -654,6 +693,59 @@ async function claim(
   return { command };
 }
 
+/** Where a start goes: its peer (null in demo mode), location, EVSE and connector. */
+export type StartTarget = {
+  peer: Peer | null;
+  location: Location;
+  evse: Evse | undefined;
+  connector: Connector | undefined;
+};
+
+/**
+ * The peer, published location, EVSE and connector of a start, checked as a start
+ * needs them: a registered peer, a published location of a party the operator trusts
+ * now (behind a hub), a charger that is not removed, its connector, and a connector
+ * where the charger requires one. Throws a CommandError the driver may see.
+ */
+export async function startTarget(
+  input: {
+    key: NonNullable<ReturnType<typeof parseLocationAppId>>;
+    evseUid: string | undefined;
+    connectorId: string | undefined;
+  },
+  deps: CommandDeps,
+): Promise<StartTarget> {
+  const { key, evseUid, connectorId } = input;
+  const peer = await commandPeer(key.peerId, deps);
+  const location = (await deps.locations.getLocation(key))?.location;
+  if (!location?.publish) throw new CommandError("Unknown location.", 404);
+  reachable(peer, {
+    countryCode: location.country_code,
+    partyId: location.party_id,
+  });
+
+  if (connectorId && !evseUid)
+    throw new CommandError("Choose the charger of this connector too.");
+  let evse: Evse | undefined;
+  if (evseUid) {
+    evse = location.evses?.find(
+      (e) => sameId(e.uid, evseUid) && e.status !== "REMOVED",
+    );
+    if (!evse) throw new CommandError("Unknown charger.", 404);
+  }
+  const connector = connectorId
+    ? evse!.connectors.find((x) => sameId(x.id, connectorId))
+    : undefined;
+  if (connectorId && !connector)
+    throw new CommandError("Unknown connector.", 404);
+  if (
+    evse?.capabilities?.includes("START_SESSION_CONNECTOR_ID_REQUIRED") &&
+    !connector
+  )
+    throw new CommandError("Choose a connector of this charger.");
+  return { peer, location, evse, connector };
+}
+
 /**
  * Starts a session for a driver at a location (the app's location ID), optionally at
  * one EVSE and connector, with the driver's app token. `requestId` is the app's: the
@@ -698,33 +790,10 @@ export async function startSession(
   );
   if (again) return again;
 
-  const peer = await commandPeer(key.peerId, deps);
-  const location = (await deps.locations.getLocation(key))?.location;
-  if (!location?.publish) throw new CommandError("Unknown location.", 404);
-  reachable(peer, {
-    countryCode: location.country_code,
-    partyId: location.party_id,
-  });
-
-  if (connectorId && !evseUid)
-    throw new CommandError("Choose the charger of this connector too.");
-  let evse: Evse | undefined;
-  if (evseUid) {
-    evse = location.evses?.find(
-      (e) => sameId(e.uid, evseUid) && e.status !== "REMOVED",
-    );
-    if (!evse) throw new CommandError("Unknown charger.", 404);
-  }
-  const connector = connectorId
-    ? evse!.connectors.find((x) => sameId(x.id, connectorId))
-    : undefined;
-  if (connectorId && !connector)
-    throw new CommandError("Unknown connector.", 404);
-  if (
-    evse?.capabilities?.includes("START_SESSION_CONNECTOR_ID_REQUIRED") &&
-    !connector
-  )
-    throw new CommandError("Choose a connector of this charger.");
+  const { peer, location, evse, connector } = await startTarget(
+    { key, evseUid, connectorId },
+    deps,
+  );
 
   const now = nowOf(deps);
   const token = (await deps.tokens.listByDriver(ref)).find(
@@ -829,6 +898,134 @@ export async function startSession(
   if (evse) body.evse_uid = evse.uid;
   if (connector) body.connector_id = connector.id;
   return done(await send(sending, body, peer, deps));
+}
+
+/**
+ * The first step of a guest start (lib/guests/start.ts): claims the command for guest
+ * `guestId` at `target`, with the card step's deadline. Nothing is sent. `done` is the
+ * command this request ID already has (`replayed`), or the guest's open start (`busy`).
+ */
+export async function claimGuestStart(
+  input: {
+    guestId: string;
+    requestId: string;
+    peerId: string;
+    target: StartTarget;
+    deadlineMs: number;
+  },
+  deps: CommandDeps,
+): Promise<{ done: CommandOutcome } | { done?: undefined; command: Command }> {
+  const ref = guestRef(input.guestId);
+  const reqId = requestId(input.requestId);
+  const { location, evse, connector } = input.target;
+  const now = nowOf(deps);
+  return claim(
+    {
+      type: "START_SESSION",
+      driverRef: ref,
+      requestId: reqId,
+      peerId: input.peerId,
+      toCountryCode: location.country_code,
+      toPartyId: location.party_id,
+      locationId: location.id,
+      evseUid: evse?.uid ?? null,
+      connectorId: connector?.id ?? null,
+      sessionId: null,
+      authorizationReference: randomUUID(),
+      deadlineAt: later(now, input.deadlineMs),
+    },
+    (held) =>
+      held.peerId === input.peerId &&
+      held.locationId === location.id &&
+      held.evseUid === (evse?.uid ?? null) &&
+      held.connectorId === (connector?.id ?? null),
+    deps,
+  );
+}
+
+/** A guest start's command as the guest sees it (no token, no peer data). */
+export const guestCommandView = viewCommand;
+
+/** Checks a request ID the way the start does; throws a CommandError otherwise. */
+export const checkRequestId = requestId;
+
+/**
+ * Ends a guest start that is still `claimed`, sending nothing: `hold_failed` with the
+ * code and the words. Only the winner of that compare-and-swap gets the command back,
+ * and only its release closes the card step and cancels a hold (lib/payments/hold.ts),
+ * so a late or failing end never cancels the hold of a start another one has sent.
+ */
+export function endGuestStart(
+  c: Command,
+  code: HoldCode,
+  reason: string,
+  deps: CommandDeps,
+): Promise<Command | null> {
+  return finish(
+    c,
+    ["claimed"],
+    "hold_failed",
+    { error: holdError(code, reason) },
+    deps,
+  );
+}
+
+/**
+ * Sends a guest start whose hold is placed (`holdRef`, the payment) with the charge's
+ * own token: the compare-and-swap `claimed` → `sending` has one winner, which sends
+ * START_SESSION once. `lost`: another change got there first; nothing was sent.
+ * `token`: the token cannot be used (ended); nothing was sent and the command is still
+ * `claimed` for the caller to end.
+ */
+export async function sendGuestStart(
+  c: Command,
+  input: { tokenId: string; holdRef: string },
+  deps: CommandDeps,
+): Promise<
+  | { outcome: "sent"; command: Command }
+  | { outcome: "lost" | "token"; command: Command }
+> {
+  if (c.type !== "START_SESSION" || !isGuestRef(c.driverRef))
+    throw new Error("Not a guest start");
+  const now = nowOf(deps);
+  const token = await deps.tokens.getTokenById(input.tokenId);
+  if (!token || token.driverRef !== c.driverRef || !tokenValid(token, now))
+    return { outcome: "token", command: c };
+  const peer = await commandPeer(c.peerId, deps);
+  const sending = await deps.commands.transition(
+    c.id,
+    ["claimed"],
+    {
+      status: "sending",
+      holdRef: input.holdRef,
+      sentAt: now.toISOString(),
+      deadlineAt: later(now, UNCERTAIN_WAIT_MS),
+    },
+    now.toISOString(),
+  );
+  if (!sending) return { outcome: "lost", command: await reread(c.id, deps) };
+  await audit(deps, "command.send", sending, { guest: true });
+  if (peer && !commandsReceiver(peer))
+    return {
+      outcome: "sent",
+      command:
+        (await finish(
+          sending,
+          ["sending"],
+          "not_supported",
+          { error: "This CPO offers no Commands Receiver" },
+          deps,
+        )) ?? (await reread(c.id, deps)),
+    };
+  const body: StartSession = {
+    response_url: responseUrl(sending),
+    token: toOcpiToken(token, now),
+    location_id: sending.locationId!,
+    authorization_reference: sending.authorizationReference!,
+  };
+  if (sending.evseUid) body.evse_uid = sending.evseUid;
+  if (sending.connectorId) body.connector_id = sending.connectorId;
+  return { outcome: "sent", command: await send(sending, body, peer, deps) };
 }
 
 /** The default SessionOwner: the driver whose start the Sessions module linked it to. */
@@ -971,21 +1168,40 @@ export async function applyCommandResult(
 /** Ends one overdue command: unsent claims as failed, the rest as timed out. */
 async function expire(c: Command, deps: CommandDeps): Promise<Command> {
   const done =
-    c.status === "claimed"
-      ? await finish(
+    c.status === "claimed" &&
+    c.type === "START_SESSION" &&
+    isGuestRef(c.driverRef)
+      ? // A guest start's card step past its deadline: ended as a card step that
+        // timed out. The release hook closes the card step on Stripe and cancels a hold
+        // that came too late (lib/payments/hold.ts). The minute sweep asks Stripe
+        // first and confirms a hold that came in time (lib/guests/start.ts).
+        await finish(
           c,
           ["claimed"],
-          "failed",
-          { error: "Not sent: it stopped before the request went out" },
+          "hold_failed",
+          {
+            error: holdError(
+              "card_step_expired",
+              "The card page was not completed in time. Nothing was charged.",
+            ),
+          },
           deps,
         )
-      : await finish(
-          c,
-          ["sending", "accepted"],
-          "timed_out",
-          { error: c.error || "No CommandResult before the deadline" },
-          deps,
-        );
+      : c.status === "claimed"
+        ? await finish(
+            c,
+            ["claimed"],
+            "failed",
+            { error: "Not sent: it stopped before the request went out" },
+            deps,
+          )
+        : await finish(
+            c,
+            ["sending", "accepted"],
+            "timed_out",
+            { error: c.error || "No CommandResult before the deadline" },
+            deps,
+          );
   return done ?? reread(c.id, deps);
 }
 

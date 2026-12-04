@@ -69,7 +69,20 @@ export type StoredSession = SessionWrite & {
    * session never changes it.
    */
   stopReason?: string | null;
+  /**
+   * When an update that came before the session ended first carried its cost
+   * (`total_cost`): the session "reported its cost" (Amendment 1, section 8). Set once,
+   * by the database (emsp_sessions_cost_seen) and the same rule here; never cleared.
+   */
+  costFirstSeenAt?: string | null;
 };
+
+/** The rule of emsp_sessions_cost_seen: does this write report a running cost? */
+export const reportsRunningCost = (w: SessionWrite) =>
+  w.completedAt === null &&
+  !["COMPLETED", "INVALID"].includes(w.session.status) &&
+  !!w.session.total_cost &&
+  typeof w.session.total_cost === "object";
 
 export type CdrSource = "push" | "pull";
 
@@ -267,6 +280,7 @@ export class MemorySessionStore implements SessionStore {
       id: randomUUID(),
       peerId,
       revision: randomUUID(),
+      costFirstSeenAt: reportsRunningCost(write) ? now : null,
       createdAt: now,
       updatedAt: now,
     };
@@ -283,9 +297,15 @@ export class MemorySessionStore implements SessionStore {
     for (const [key, s] of this.sessions)
       if (s.id === id) {
         if (s.revision !== expectedRevision) return null;
+        const ended =
+          s.completedAt !== null ||
+          ["COMPLETED", "INVALID"].includes(s.session.status);
         const next: StoredSession = {
           ...s,
           ...structuredClone(write),
+          costFirstSeenAt:
+            s.costFirstSeenAt ??
+            (!ended && reportsRunningCost(write) ? now : null),
           revision: randomUUID(),
           updatedAt: now,
         };

@@ -21,6 +21,7 @@ import {
   type Refund,
   type ReleaseReason,
   type ReviewReason,
+  type ShortfallReason,
   type TransitionOptions,
 } from "./store";
 import { StripeError, StripeUnknownError, type PaymentIntent } from "./stripe";
@@ -207,6 +208,59 @@ export const releasedPatch = (p: Payment): PaymentPatch => ({
  */
 export const unqueued = (p: Payment): PaymentPatch =>
   p.releaseReason ? { releaseReason: null } : {};
+
+/**
+ * The shortfall reason of a guest payment whose bill came after its hold was gone
+ * (Amendment 1, "The shortfall"). Named only for guest payments: an account payment's
+ * write never names the column.
+ */
+const expiredShortfall = (p: Payment): PaymentPatch =>
+  p.settlementMode ? { shortfallReason: "hold_expired" } : {};
+
+/**
+ * Whether the session of a payment's start reported its cost while it ran (its
+ * `costFirstSeenAt`): the difference, under Stop at the hold, between a bill above the
+ * hold that blocks the card and one that never does (A7).
+ */
+async function sessionReportedCost(
+  p: Payment,
+  deps: PaymentDeps,
+): Promise<boolean> {
+  const c = await deps.commands.get(p.commandId);
+  if (!c?.sessionId) return false;
+  const sessions = await deps.sessions.findSessions(c.peerId, c.sessionId);
+  return sessions.some((s) => !!s.costFirstSeenAt);
+}
+
+/**
+ * Blocks the card of a guest payment from guest charging (decision 12, Amendment 1
+ * section 7), by the keyed hash of its fingerprint kept on the charge. Accounts are not
+ * affected. A failure is logged: an admin can still block it by hand.
+ */
+export async function blockGuestCard(
+  p: Payment,
+  reason: "above_hold" | "dispute",
+  deps: PaymentDeps,
+): Promise<boolean> {
+  if (!p.settlementMode || !isGuestRef(p.driverRef) || !deps.guests)
+    return false;
+  try {
+    const charge = await deps.guests.getChargeById(p.commandId);
+    if (!charge?.fingerprintHash) return false;
+    const made = await deps.guests.block({
+      kind: "card",
+      subject: charge.fingerprintHash,
+      reason,
+      paymentId: p.id,
+      actor: deps.actor ?? "system",
+    });
+    if (made) await audit(deps, "guest.card_blocked", p, { reason });
+    return made;
+  } catch (e) {
+    console.error(`Blocking the card of payment ${p.id} failed: ${logText(e)}`);
+    return false;
+  }
+}
 
 /** What Stripe holds for a payment whose write failed: captured, cancelled, or held. */
 async function syncFromStripe(
@@ -531,7 +585,11 @@ async function settleCdrOnce(
     if (p.cdrId) return p;
     return minor === 0
       ? (await move(p, [p.status], fromCdr, deps, "payment.cdr")).payment
-      : flag(p, "hold_expired", deps, { ...fromCdr, shortfallAmount: minor });
+      : flag(p, "hold_expired", deps, {
+          ...fromCdr,
+          shortfallAmount: minor,
+          ...expiredShortfall(p),
+        });
   }
   if (p.status !== "held") return p;
   // Queued by the sweep as left behind, and its CDR came first: the CDR settles it.
@@ -589,6 +647,7 @@ async function settleCdrOnce(
           releaseAfter: null,
           review: minor ? "hold_expired" : null,
           shortfallAmount: minor || null,
+          ...(minor ? expiredShortfall(p) : {}),
         },
         deps,
         "payment.expired",
@@ -630,6 +689,7 @@ async function settleCdrOnce(
           status: "expired",
           releaseAfter: null,
           shortfallAmount: minor,
+          ...expiredShortfall(p),
         });
       if (pi.status === "requires_capture")
         // Refused, and Stripe still holds the money (an amount it won't take, say):
@@ -653,17 +713,27 @@ async function settleCdrOnce(
     }
   }
   const above = minor > p.authorizedAmount;
+  // A guest payment's bill above its hold, by its mode (Amendment 1, sections 2 and 7):
+  // Cover the rest is the operator's choice (no review, no block); Stop at the hold is
+  // reviewed, and blocks the card only when the session reported its cost (A7).
+  let shortfallReason: ShortfallReason | null = null;
+  let blockCard = false;
+  let aboveReview: ReviewReason | null = above ? "cdr_above_hold" : null;
+  if (above && p.settlementMode === "cover_rest") {
+    shortfallReason = "covered";
+    aboveReview = null;
+  } else if (above && p.settlementMode) {
+    const reported = await sessionReportedCost(p, deps);
+    shortfallReason = reported ? "above_hold" : "above_hold_unreported";
+    blockCard = reported && p.settlementMode === "stop_at_hold";
+  }
   // A new reason replaces an older one (a declined raise is then also a CDR above
   // the hold); without one, the older reason stays. Stripe holding another amount
   // than ours means it was captured outside this server.
   const review: ReviewReason | null =
     taken !== capture
       ? "refund_outside"
-      : above
-        ? "cdr_above_hold"
-        : vatKnown
-          ? null
-          : "vat_unknown";
+      : (aboveReview ?? (vatKnown ? null : "vat_unknown"));
   const r = await move(
     p,
     ["held"],
@@ -674,6 +744,7 @@ async function settleCdrOnce(
       releaseAfter: null,
       ...(review ? { review, reviewedAt: null } : {}),
       shortfallAmount: above ? minor - p.authorizedAmount : null,
+      ...(p.settlementMode ? { shortfallReason } : {}),
     },
     deps,
     "payment.captured",
@@ -681,9 +752,13 @@ async function settleCdrOnce(
       amount: taken,
       cdr_amount: minor,
       ...(onStripe ? { source: "stripe" } : {}),
+      ...(shortfallReason ? { shortfall_reason: shortfallReason } : {}),
     },
   );
-  if (r.moved) await sendReceipt(r.payment, stored, deps);
+  if (r.moved) {
+    if (blockCard) await blockGuestCard(r.payment, "above_hold", deps);
+    await sendReceipt(r.payment, stored, deps);
+  }
   return r.payment;
 }
 

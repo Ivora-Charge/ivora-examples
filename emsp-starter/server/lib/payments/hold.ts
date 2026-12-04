@@ -7,6 +7,7 @@ import { tariffsFor, tariffsOfLocation } from "@/lib/locations/search";
 import { sameId } from "@/lib/ocpi/locations";
 import { config } from "@/lib/server/config";
 import { isDemo } from "@/lib/server/demo";
+import { endCardStep } from "./card-step";
 import { paymentDeps, type PaymentDeps } from "./registry";
 import { audit, cancelHold, holdKey, nowOf } from "./settle";
 import type { Payment } from "./store";
@@ -304,6 +305,13 @@ export async function releaseHold(
   deps: PaymentDeps,
 ): Promise<void> {
   const p = await deps.payments.getByCommand(c.id);
+  // A guest start that ended during its card step: close the card step on Stripe, and
+  // cancel a hold that came for it (lib/payments/card-step.ts). Only the change that
+  // ended the start gets here, so a late end never touches a start that was sent.
+  if (p && p.status === "pending" && isGuestRef(c.driverRef)) {
+    await endCardStep(c, p, deps);
+    return;
+  }
   // No payment, or a hold still being placed: startSession releases again after it.
   if (!p || p.status !== "held") return;
   const now = nowOf(deps);

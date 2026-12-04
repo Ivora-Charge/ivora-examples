@@ -54,6 +54,8 @@ type SessionRow = {
   command_id: string | null;
   completed_at: string | null;
   stop_reason?: string | null;
+  /** Absent before the guest migration (202612020001). */
+  cost_first_seen_at?: string | null;
   revision: string;
   created_at: string;
   updated_at: string;
@@ -107,6 +109,7 @@ const session = (r: SessionRow): StoredSession => ({
   commandId: r.command_id,
   completedAt: isoOrNull(r.completed_at),
   stopReason: r.stop_reason ?? null,
+  costFirstSeenAt: r.cost_first_seen_at ? iso(r.cost_first_seen_at) : null,
   revision: r.revision,
   createdAt: iso(r.created_at),
   updatedAt: iso(r.updated_at),

@@ -1,6 +1,8 @@
 import "server-only";
 import { config } from "@/lib/server/config";
 import { isDemo } from "@/lib/server/demo";
+import { commandStore } from "@/lib/commands/registry";
+import { MemoryCommandStore } from "@/lib/commands/store";
 import { MemoryGuestStore, type GuestStore } from "./store";
 import { SupabaseGuestStore } from "./store-supabase";
 
@@ -15,7 +17,22 @@ const holder = globalThis as unknown as {
  */
 export function guestStore(): GuestStore {
   if (holder.__emspGuestStoreOverride) return holder.__emspGuestStoreOverride;
-  if (isDemo()) return (holder.__emspDemoGuests ??= new MemoryGuestStore());
+  if (isDemo()) {
+    if (!holder.__emspDemoGuests) {
+      const store = new MemoryGuestStore();
+      // The demo's own commands, for the per-connector count of the start's limits.
+      store.links = {
+        command: (id) => {
+          const commands = commandStore();
+          return commands instanceof MemoryCommandStore
+            ? commands.commands.get(id)
+            : undefined;
+        },
+      };
+      holder.__emspDemoGuests = store;
+    }
+    return holder.__emspDemoGuests;
+  }
   return new SupabaseGuestStore(
     config.supabaseUrl,
     config.supabaseServiceRoleKey,

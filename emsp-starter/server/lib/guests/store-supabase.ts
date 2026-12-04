@@ -3,13 +3,18 @@ import {
   ABSENT_CODES,
   DatabaseRequestError,
   eq,
+  inList,
   supabaseRest,
   type SupabaseTransport,
 } from "@/lib/server/supabase-rest";
 import {
   LIMIT_MULTIPLE_DEFAULT,
   type Guest,
+  type GuestBlockKind,
+  type GuestBlockReason,
   type GuestCharge,
+  type GuestChargePatch,
+  type GuestStartCounts,
   type GuestPushRoute,
   type GuestSettings,
   type GuestStore,
@@ -62,6 +67,24 @@ type SettingsRow = {
   saved_at: string | null;
   saved_by: string | null;
 };
+
+/**
+ * A list the minute sweep reads: none on a database without the guest migrations yet
+ * (the cron job runs whether guest charging is on or not).
+ */
+async function absentIsNone<T>(read: () => Promise<T[]>): Promise<T[]> {
+  try {
+    return await read();
+  } catch (e) {
+    if (
+      e instanceof DatabaseRequestError &&
+      e.code !== null &&
+      ABSENT_CODES.has(e.code)
+    )
+      return [];
+    throw e;
+  }
+}
 
 const iso = (v: string) => new Date(v).toISOString();
 const isoOrNull = (v: string | null) => (v === null ? null : iso(v));
@@ -258,6 +281,129 @@ export class SupabaseGuestStore implements GuestStore {
       `emsp_guest_charges?guest_id=${eq(guestId)}&select=*&order=created_at.desc&limit=${limit}`,
     );
     return rows.map(charge);
+  }
+
+  async updateCharge(
+    commandId: string,
+    patch: GuestChargePatch,
+    now: string,
+    opts: { ifCardStepOpen?: boolean } = {},
+  ) {
+    const body: Record<string, unknown> = { updated_at: now };
+    if (patch.cardStepId !== undefined) body.card_step_id = patch.cardStepId;
+    if (patch.cardStepEndedAt !== undefined)
+      body.card_step_ended_at = patch.cardStepEndedAt;
+    if (patch.endReason !== undefined) body.end_reason = patch.endReason;
+    if (patch.fingerprintHash !== undefined)
+      body.fingerprint_hash = patch.fingerprintHash;
+    const open = opts.ifCardStepOpen ? "&card_step_ended_at=is.null" : "";
+    const [row] = await this.rest<ChargeRow[]>(
+      "PATCH",
+      `emsp_guest_charges?command_id=${eq(commandId.toLowerCase())}${open}&select=*`,
+      body,
+      "return=representation",
+    );
+    return row ? charge(row) : null;
+  }
+
+  async listOpenCardSteps(limit: number) {
+    const rows = await absentIsNone(() =>
+      this.rest<ChargeRow[]>(
+        "GET",
+        `emsp_guest_charges?card_step_ended_at=is.null&select=*&order=created_at.asc&limit=${limit}`,
+      ),
+    );
+    return rows.map(charge);
+  }
+
+  async startCounts(input: {
+    now: string;
+    guestId: string;
+    clientHash: string | null;
+    peerId: string;
+    locationId: string;
+    evseUid: string | null;
+    connectorId: string | null;
+  }): Promise<GuestStartCounts> {
+    const [r] = await this.rest<Record<string, number>[]>(
+      "POST",
+      "rpc/emsp_guest_start_counts",
+      {
+        p_now: input.now,
+        p_guest_id: input.guestId,
+        p_client_hash: input.clientHash,
+        p_peer_id: input.peerId,
+        p_location_id: input.locationId,
+        p_evse_uid: input.evseUid,
+        p_connector_id: input.connectorId,
+      },
+    );
+    const n = (k: string) => Number(r?.[k] ?? 0);
+    return {
+      guestHour: n("guest_hour"),
+      guestDay: n("guest_day"),
+      clientHour: n("client_hour"),
+      clientDay: n("client_day"),
+      connectorUnpaidHour: n("connector_unpaid_hour"),
+      totalHour: n("total_hour"),
+      guestFailedDay: n("guest_failed_day"),
+      clientFailedDay: n("client_failed_day"),
+      declinesRecent: n("declines_recent"),
+    };
+  }
+
+  async recordDecline(commandId: string, now: string) {
+    const [r] = await this.rest<{ declines: number }[]>(
+      "POST",
+      "rpc/emsp_guest_record_decline",
+      { p_command_id: commandId.toLowerCase(), p_now: now },
+    );
+    return r ? Number(r.declines) : null;
+  }
+
+  async blocked(subjects: { kind: GuestBlockKind; subject: string }[]) {
+    for (const kind of ["card", "client", "guest"] as const) {
+      const of = subjects.filter((s) => s.kind === kind).map((s) => s.subject);
+      if (!of.length) continue;
+      const rows = await this.rest<unknown[]>(
+        "GET",
+        `emsp_guest_blocks?kind=eq.${kind}&subject=${inList(of)}&lifted_at=is.null&select=id&limit=1`,
+      );
+      if (rows.length) return true;
+    }
+    return false;
+  }
+
+  async block(input: {
+    kind: GuestBlockKind;
+    subject: string;
+    reason: GuestBlockReason;
+    paymentId: string | null;
+    actor: string;
+  }) {
+    const [r] = await this.rest<{ created: boolean }[]>(
+      "POST",
+      "rpc/emsp_guest_block",
+      {
+        p_kind: input.kind,
+        p_subject: input.subject,
+        p_reason: input.reason,
+        p_payment_id: input.paymentId,
+        p_actor: input.actor,
+      },
+    );
+    return !!r?.created;
+  }
+
+  async listTokensToEnd(limit: number) {
+    const rows = await absentIsNone(() =>
+      this.rest<{ command_id: string }[]>(
+        "POST",
+        "rpc/emsp_guest_tokens_to_end",
+        { p_limit: limit },
+      ),
+    );
+    return rows.map((r) => r.command_id);
   }
 
   async getSettings() {

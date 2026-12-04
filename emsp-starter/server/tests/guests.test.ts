@@ -941,15 +941,39 @@ describe("the guest token", () => {
     });
     expect(tokens.pushes.size).toBe(1);
     expect(rec.sent).toEqual([]);
-    // The Receiver is back: it lands at the start's party and is cleared.
+    // The Receiver is back, but the charge is still open: a retry never sends a valid
+    // guest token (G3), and the row stays owed.
     peers.peers.get(hub.id)!.endpoints = hub.endpoints;
     expect(await retryPendingPushes(deps(8))).toEqual({
+      sent: 0,
+      failed: 0,
+      dropped: 0,
+    });
+    expect(rec.sent).toEqual([]);
+    expect(tokens.pushes.size).toBe(1);
+    // The charge ends: its token's end lands at the start's party, invalid, and clears it.
+    const held = (await tokens.getTokenById(token.id))!;
+    await tokens.updateToken(
+      held.id,
+      {
+        status: "expired",
+        lastUpdated: new Date(
+          Date.parse(held.lastUpdated) + 1000,
+        ).toISOString(),
+      },
+      held.revision,
+    );
+    expect(await retryPendingPushes(deps(10))).toEqual({
       sent: 1,
       failed: 0,
       dropped: 0,
     });
     expect(rec.sent).toEqual([
-      expect.objectContaining({ method: "PUT", to: "BE-CPB" }),
+      expect.objectContaining({
+        method: "PUT",
+        to: "BE-CPB",
+        body: expect.objectContaining({ valid: false }),
+      }),
     ]);
     expect(tokens.pushes.size).toBe(0);
   });

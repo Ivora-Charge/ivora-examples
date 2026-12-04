@@ -21,9 +21,21 @@ export type HoldResult =
   | { ok: false; reason: string; code: HoldCode };
 
 /**
- * Why a hold was refused, for the app to word. Only the last three mean the card was
- * tried and refused (the card_declined family, split by Stripe's code): every other
- * refusal came before Stripe was called.
+ * Why a hold was refused, for the app to word. Of the account codes, only
+ * authentication_required, expired_card and card_declined mean the card was tried and
+ * refused (split by Stripe's code): every other refusal came before Stripe was called.
+ *
+ * The guest card step (lib/guests/start.ts) ends a start with its own codes, which are
+ * also the charge's end reason:
+ *
+ * - `card_declined`: declined three times at the card step;
+ * - `card_step_expired`: the card page was left open past its 10 minutes;
+ * - `card_step_cancelled`: the guest cancelled it;
+ * - `card_step_failed`: Stripe did not answer when the card step was opened;
+ * - `card_blocked`: the card that authorised is blocked from guest charging;
+ * - `not_startable`: held, then the start could not go on (late, payments paused, the
+ *   location gone or its operator no longer trusted);
+ * - `token_push_failed`: the guest token's push before the start failed.
  */
 export const HOLD_CODES = [
   "paused",
@@ -35,6 +47,12 @@ export const HOLD_CODES = [
   "authentication_required",
   "expired_card",
   "card_declined",
+  "card_step_expired",
+  "card_step_cancelled",
+  "card_step_failed",
+  "card_blocked",
+  "not_startable",
+  "token_push_failed",
 ] as const;
 export type HoldCode = (typeof HOLD_CODES)[number];
 
