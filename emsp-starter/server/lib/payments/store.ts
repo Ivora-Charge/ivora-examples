@@ -276,6 +276,8 @@ export type TransitionOptions = {
   ifQueued?: boolean;
   /** Only while the payment is not queued for release (`releaseAfter` unset). */
   ifUnqueued?: boolean;
+  /** Only while the payment's review is this one (null: while it has none). */
+  ifReview?: ReviewReason | null;
 };
 
 export interface PaymentStore {
@@ -288,7 +290,8 @@ export interface PaymentStore {
    * Changes a payment only while its status is one of `from` (and, with
    * `ifIncrements`, it has had that many raises; with `ifUnsettled`, it has no CDR and
    * is not queued for release; with `ifQueued` or `ifUnqueued`, it is or is not queued
-   * for release). Null otherwise: read it again.
+   * for release; with `ifReview`, its review is that one). Null otherwise: read it
+   * again.
    */
   transition(
     id: string,
@@ -444,6 +447,8 @@ export class MemoryPaymentStore implements PaymentStore {
       return null;
     if (options.ifQueued && p.releaseAfter === null) return null;
     if (options.ifUnqueued && p.releaseAfter !== null) return null;
+    if (options.ifReview !== undefined && p.review !== options.ifReview)
+      return null;
     Object.assign(p, structuredClone(patch), { updatedAt: now });
     return structuredClone(p);
   }
