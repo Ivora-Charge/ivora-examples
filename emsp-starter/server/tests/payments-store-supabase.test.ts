@@ -314,6 +314,21 @@ describe("payments in Supabase", () => {
     });
     // Queued already: a second pass does not queue it again.
     expect(await queue()).toBeNull();
+    // A write that names the review it read is refused once the review is another.
+    const flagIf = (ifReview: "hold_unknown" | null) =>
+      payments.transition(p.id, ["held"], { review: "refund_outside" }, NOW, {
+        ifReview,
+      });
+    expect(await flagIf("hold_unknown")).toBeNull();
+    expect((await payments.get(p.id))!.review).toBeNull();
+    expect(await flagIf(null)).toMatchObject({ review: "refund_outside" });
+    expect(await flagIf(null)).toBeNull();
+    expect(await flagIf("hold_unknown")).toBeNull();
+    await payments.transition(p.id, ["held"], { review: "hold_unknown" }, NOW);
+    expect(await flagIf("hold_unknown")).toMatchObject({
+      review: "refund_outside",
+    });
+    await payments.transition(p.id, ["held"], { review: null }, NOW);
     // A write for a payment that is not queued refuses this one, and changes nothing.
     expect(
       await payments.transition(p.id, ["held"], { status: "expired" }, NOW, {
