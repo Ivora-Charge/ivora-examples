@@ -115,6 +115,24 @@ export const RELEASE_REASONS = [
 ] as const;
 export type ReleaseReason = (typeof RELEASE_REASONS)[number];
 
+/** A guest payment's settlement mode (Amendment 1, section 2); null for accounts. */
+export type PaymentSettlementMode =
+  "stop_at_hold" | "charge_rest" | "cover_rest";
+
+/** Why part of a bill was charged to nobody (Amendment 1, "The shortfall"). */
+export const SHORTFALL_REASONS = [
+  "above_hold",
+  "above_hold_unreported",
+  "covered",
+  "rest_refused",
+  "rest_needs_customer",
+  "rest_too_late",
+  "rest_below_minimum",
+  "above_limit",
+  "hold_expired",
+] as const;
+export type ShortfallReason = (typeof SHORTFALL_REASONS)[number];
+
 export type Payment = {
   id: string;
   commandId: string;
@@ -143,6 +161,14 @@ export type Payment = {
   /** Safe to show: a Stripe error code or our own words. */
   error: string;
   receiptSentAt: string | null;
+  /**
+   * A guest payment's mode and session limit, fixed when its start was made (null for
+   * accounts, and on a database without the guest migration).
+   */
+  settlementMode: PaymentSettlementMode | null;
+  limitAmount: number | null;
+  /** Why the shortfall was charged to nobody, for guest payments. */
+  shortfallReason: ShortfallReason | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -150,7 +176,8 @@ export type Payment = {
 export type NewPayment = Pick<
   Payment,
   "commandId" | "driverRef" | "currency" | "holdAmount" | "paymentMethodId"
->;
+> &
+  Partial<Pick<Payment, "settlementMode" | "limitAmount">>;
 
 export type PaymentPatch = Partial<
   Omit<
@@ -159,6 +186,8 @@ export type PaymentPatch = Partial<
     | "commandId"
     | "driverRef"
     | "refundedAmount"
+    | "settlementMode"
+    | "limitAmount"
     | "createdAt"
     | "updatedAt"
   >
@@ -272,6 +301,8 @@ export interface PaymentStore {
   claimReceipt(id: string, now: string): Promise<boolean>;
   /** Held payments, oldest first. */
   listHeld(limit: number): Promise<Payment[]>;
+  /** Held guest payments (those with a settlement mode), oldest first. */
+  listHeldGuest(limit: number): Promise<Payment[]>;
   /** Payments still `pending` that were created before `before`, oldest first. */
   listPending(before: string, limit: number): Promise<Payment[]>;
   /** Payments marked for review that nobody has marked reviewed, oldest first. */
@@ -366,6 +397,9 @@ export class MemoryPaymentStore implements PaymentStore {
       stopReason: null,
       error: "",
       receiptSentAt: null,
+      settlementMode: p.settlementMode ?? null,
+      limitAmount: p.limitAmount ?? null,
+      shortfallReason: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -435,6 +469,13 @@ export class MemoryPaymentStore implements PaymentStore {
 
   async listHeld(limit: number) {
     return this.list((p) => p.status === "held", limit);
+  }
+
+  async listHeldGuest(limit: number) {
+    return this.list(
+      (p) => p.status === "held" && p.settlementMode !== null,
+      limit,
+    );
   }
 
   async listPending(before: string, limit: number) {

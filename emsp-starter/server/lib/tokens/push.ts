@@ -424,6 +424,11 @@ export async function retryPendingPushes(
         report.failed++;
         continue;
       }
+      // A guest token is never sent valid by a retry: the push before the start is
+      // never retried (a valid token that lands after its start is no use, and must
+      // not land at all), so only its end is. While the charge is open the row stays
+      // owed, untouched, until the token ends and that newer version goes out.
+      if (tokenValid(t, now)) continue;
       const outcome = await pushGuestToken(
         peer,
         t,

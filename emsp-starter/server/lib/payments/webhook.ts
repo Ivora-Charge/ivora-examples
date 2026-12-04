@@ -1,10 +1,14 @@
 import "server-only";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { guestDeps } from "@/lib/guests/deps";
+import { isGuestRef } from "@/lib/guests/ref";
+import { confirmCardStep, recordCardDecline } from "@/lib/guests/start";
 import { logText, SafeLogError } from "@/lib/server/log-error";
 import { onCheckoutCompleted } from "./cards";
 import type { PaymentDeps } from "./registry";
 import {
   audit,
+  blockGuestCard,
   cancelIntent,
   flagCapturedOutside,
   holdKey,
@@ -95,9 +99,41 @@ async function paymentOf(
   return p && pi.metadata?.command_id === p.commandId ? p : null;
 }
 
-async function onIntent(pi: PaymentIntent, deps: PaymentDeps) {
+/**
+ * A guest card step that is still open (design/guest-charging, "The card step"): a hold
+ * Stripe reports confirms it, through the one confirm function the return page and the
+ * sweep use too; a failed attempt counts as a decline (the third closes it). True when
+ * the event was the card step's.
+ */
+async function onGuestCardStep(
+  type: string,
+  pi: PaymentIntent,
+  p: Payment,
+  deps: PaymentDeps,
+): Promise<boolean> {
+  if (!p.settlementMode || !isGuestRef(p.driverRef) || p.status !== "pending")
+    return false;
+  const c = await deps.commands.get(p.commandId);
+  if (c?.status !== "claimed") return false;
+  const g = guestDeps(deps);
+  if (type === "payment_intent.payment_failed") {
+    await recordCardDecline(c.id, g);
+    return true;
+  }
+  if (pi.status !== "requires_capture") return true;
+  const outcome = await confirmCardStep(c.id, g, "webhook");
+  if (outcome === "checking")
+    // Stripe did not answer the confirm's read: deliver again (the sweep also asks).
+    throw new SafeLogError(
+      `The card step of payment ${p.id} could not be confirmed: no answer from Stripe`,
+    );
+  return true;
+}
+
+async function onIntent(type: string, pi: PaymentIntent, deps: PaymentDeps) {
   const p = await paymentOf(pi, deps);
   if (!p) return;
+  if (await onGuestCardStep(type, pi, p, deps)) return;
   const now = nowOf(deps).toISOString();
   if (pi.status === "requires_capture") {
     // A hold on the card for a payment that has none: one we never heard back about,
@@ -300,6 +336,34 @@ async function onDispute(dispute: Record<string, unknown>, deps: PaymentDeps) {
     now,
   );
   if (done) await audit(deps, "payment.review", done, { reason: "dispute" });
+  // A guest's disputed card is blocked from guest charging, in every mode (decision 12).
+  await blockGuestCard(done ?? p, "dispute", deps);
+}
+
+/**
+ * A guest card step on the web completed (Checkout in payment mode): the same confirm
+ * as the hold's own event, which may come later or not at all.
+ */
+async function onGuestCheckout(
+  object: Record<string, unknown>,
+  deps: PaymentDeps,
+) {
+  const metadata = object.metadata as Record<string, unknown> | null;
+  const commandId = metadata?.command_id;
+  const paymentId = metadata?.payment_id;
+  if (typeof commandId !== "string" || typeof paymentId !== "string") return;
+  if (!/^[0-9a-f-]{36}$/i.test(commandId)) return;
+  const p = await deps.payments.getByCommand(commandId.toLowerCase());
+  if (!p || p.id !== paymentId || !p.settlementMode) return;
+  const outcome = await confirmCardStep(
+    p.commandId,
+    guestDeps(deps),
+    "webhook",
+  );
+  if (outcome === "checking")
+    throw new SafeLogError(
+      `The card step of payment ${p.id} could not be confirmed: no answer from Stripe`,
+    );
 }
 
 /**
@@ -336,7 +400,7 @@ export async function handleEvent(
       event.type.startsWith("payment_intent.") &&
       object.object === "payment_intent"
     )
-      await onIntent(object as unknown as PaymentIntent, deps);
+      await onIntent(event.type, object as unknown as PaymentIntent, deps);
     else if (
       ["refund.created", "refund.updated", "refund.failed"].includes(
         event.type,
@@ -354,8 +418,10 @@ export async function handleEvent(
     else if (
       event.type === "checkout.session.completed" &&
       object.object === "checkout.session"
-    )
-      await onCheckoutCompleted(object, deps);
+    ) {
+      if (object.mode === "payment") await onGuestCheckout(object, deps);
+      else await onCheckoutCompleted(object, deps);
+    }
   } catch (e) {
     // Not recorded: Stripe delivers it again. Every step above is a compare-and-swap,
     // so handling it twice changes nothing twice.

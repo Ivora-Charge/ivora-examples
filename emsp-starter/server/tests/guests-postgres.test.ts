@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
 import { SupabaseGuestStore } from "@/lib/guests/store-supabase";
+import { hashGuestSecret, newGuestSecret } from "@/lib/guests/secret";
+import { SupabasePaymentStore } from "@/lib/payments/store-supabase";
 import { saveGuestSettings } from "@/lib/guests/settings";
 import { SupabaseTokenStore } from "@/lib/tokens/store-supabase";
 import type { NewDriverToken } from "@/lib/tokens/store";
@@ -1085,5 +1087,335 @@ describe("the guest store over the Data API", () => {
           db.query("select * from public.emsp_guest_retention(now())"),
         ),
       ).rejects.toThrow();
+  });
+});
+
+describe("the guest start's functions (migration 202612040001)", () => {
+  /** A guest start at a given connector, in `status`, with its charge and token. */
+  async function startAt(
+    guestId: string,
+    o: {
+      status?: string;
+      payment?: string | null;
+      location?: string;
+      evse?: string | null;
+      connector?: string | null;
+      clientHash?: string | null;
+      endReason?: string | null;
+    } = {},
+  ) {
+    const {
+      rows: [c],
+    } = await db.query<{ id: string }>(
+      `insert into public.emsp_commands
+         (type, driver_ref, request_id, peer_id, to_country_code, to_party_id,
+          location_id, evse_uid, connector_id, status, deadline_at)
+       values ('START_SESSION', $1, $2, $3, 'NL', 'CPO', $4, $5, $6, $7, now())
+       returning id`,
+      [
+        `guest:${guestId}`,
+        `req-${randomUUID()}`,
+        PEER,
+        o.location ?? "LOC9",
+        o.evse === undefined ? "LOC9-1" : o.evse,
+        o.connector === undefined ? "1" : o.connector,
+        o.status ?? "claimed",
+      ],
+    );
+    const { charge, token: t } = await addCharge(
+      {
+        commandId: c.id,
+        guestId,
+        clientHash: o.clientHash ?? null,
+      },
+      new Date().toISOString(),
+    );
+    if (o.endReason)
+      await guests.updateCharge(
+        c.id,
+        { endReason: o.endReason },
+        new Date().toISOString(),
+      );
+    if (o.payment)
+      await db.query(
+        `insert into public.emsp_payments
+           (command_id, driver_ref, status, currency, hold_amount, settlement_mode, limit_amount)
+         values ($1, $2, $3, 'EUR', 2500, 'stop_at_hold', 7500)`,
+        [c.id, `guest:${guestId}`, o.payment],
+      );
+    return { commandId: c.id, charge: charge!, token: t };
+  }
+
+  async function guestId() {
+    return (
+      await guests.createGuest({
+        secretHash: hashGuestSecret(newGuestSecret()),
+        clientHash: null,
+        now: new Date().toISOString(),
+      })
+    ).id;
+  }
+
+  it("counts card steps per guest, client, connector (ended unpaid) and in total, and failed steps", async () => {
+    const g = await guestId();
+    const client = `client${randomUUID().replace(/-/g, "")}`;
+    const before = await guests.startCounts({
+      now: new Date().toISOString(),
+      guestId: g,
+      clientHash: client,
+      peerId: PEER,
+      locationId: "LOC9",
+      evseUid: "LOC9-1",
+      connectorId: "1",
+    });
+    expect(before).toMatchObject({
+      guestHour: 0,
+      guestDay: 0,
+      clientHour: 0,
+      clientDay: 0,
+      guestFailedDay: 0,
+      clientFailedDay: 0,
+    });
+    await startAt(g, { clientHash: client });
+    await startAt(g, {
+      status: "hold_failed",
+      clientHash: client,
+      endReason: "card_declined",
+    });
+    // Another connector, and a step that ended for another reason.
+    await startAt(g, {
+      status: "hold_failed",
+      connector: "2",
+      endReason: "card_step_cancelled",
+    });
+    const after = await guests.startCounts({
+      now: new Date().toISOString(),
+      guestId: g,
+      clientHash: client,
+      peerId: PEER,
+      locationId: "LOC9",
+      evseUid: "LOC9-1",
+      connectorId: "1",
+    });
+    expect(after).toMatchObject({
+      guestHour: 3,
+      guestDay: 3,
+      clientHour: 2,
+      clientDay: 2,
+      guestFailedDay: 1,
+      clientFailedDay: 1,
+    });
+    expect(after.connectorUnpaidHour - before.connectorUnpaidHour).toBe(1);
+    expect(after.totalHour - before.totalHour).toBe(3);
+    // Without a client, no client counts.
+    expect(
+      (
+        await guests.startCounts({
+          now: new Date().toISOString(),
+          guestId: g,
+          clientHash: null,
+          peerId: PEER,
+          locationId: "LOC9",
+          evseUid: "LOC9-1",
+          connectorId: "1",
+        })
+      ).clientDay,
+    ).toBe(0);
+    // An hour later the hour's counts are clear, the day's are not.
+    const later = await guests.startCounts({
+      now: new Date(Date.now() + 2 * 3_600_000).toISOString(),
+      guestId: g,
+      clientHash: client,
+      peerId: PEER,
+      locationId: "LOC9",
+      evseUid: "LOC9-1",
+      connectorId: "1",
+    });
+    expect(later).toMatchObject({ guestHour: 0, guestDay: 3, clientDay: 2 });
+  });
+
+  it("records declines on the charge and for the circuit breaker, in one step", async () => {
+    const g = await guestId();
+    const { commandId } = await startAt(g);
+    const now = new Date().toISOString();
+    const count = async () =>
+      (
+        await guests.startCounts({
+          now,
+          guestId: g,
+          clientHash: null,
+          peerId: PEER,
+          locationId: "LOC9",
+          evseUid: null,
+          connectorId: null,
+        })
+      ).declinesRecent;
+    const before = await count();
+    expect(await guests.recordDecline(commandId, now)).toBe(1);
+    expect(await guests.recordDecline(commandId, now)).toBe(2);
+    expect((await guests.getChargeById(commandId))!.declines).toBe(2);
+    expect((await count()) - before).toBe(2);
+    expect(await guests.recordDecline(randomUUID(), now)).toBeNull();
+  });
+
+  it("blocks a subject once while a block is in force; a lifted one may be blocked again", async () => {
+    const subject = `card${randomUUID().replace(/-/g, "")}`;
+    const block = () =>
+      guests.block({
+        kind: "card",
+        subject,
+        reason: "above_hold",
+        paymentId: null,
+        actor: "system",
+      });
+    expect(await guests.blocked([{ kind: "card", subject }])).toBe(false);
+    expect(await block()).toBe(true);
+    expect(await block()).toBe(false);
+    expect(
+      await guests.blocked([
+        { kind: "client", subject },
+        { kind: "card", subject },
+      ]),
+    ).toBe(true);
+    // Another kind with the same subject is not blocked.
+    expect(await guests.blocked([{ kind: "client", subject }])).toBe(false);
+    await db.query(
+      "update public.emsp_guest_blocks set lifted_at = now(), lifted_by = 'admin:a' where subject = $1",
+      [subject],
+    );
+    expect(await guests.blocked([{ kind: "card", subject }])).toBe(false);
+    expect(await block()).toBe(true);
+  });
+
+  it("lists active guest tokens whose charge is final, and open card steps", async () => {
+    const g = await guestId();
+    const failed = await startAt(g, {
+      status: "hold_failed",
+      payment: "failed",
+    });
+    const held = await startAt(g, { status: "succeeded", payment: "held" });
+    const noPayment = await startAt(g, { status: "hold_failed" });
+    const open = await startAt(g, { status: "claimed", payment: "pending" });
+    const listed = await guests.listTokensToEnd(500);
+    expect(listed).toEqual(
+      expect.arrayContaining([failed.commandId, noPayment.commandId]),
+    );
+    expect(listed).not.toContain(held.commandId);
+    expect(listed).not.toContain(open.commandId);
+    // Once the token ends, it is not listed.
+    await tokens.updateToken(
+      failed.token.id,
+      {
+        status: "expired",
+        lastUpdated: new Date(Date.now() + 1000).toISOString(),
+      },
+      failed.token.revision,
+    );
+    expect(await guests.listTokensToEnd(500)).not.toContain(failed.commandId);
+
+    const steps = await guests.listOpenCardSteps(500);
+    expect(steps.map((c) => c.commandId)).toContain(open.commandId);
+    const now = new Date().toISOString();
+    expect(
+      await guests.updateCharge(
+        open.commandId,
+        { cardStepId: "cs_test_sample", fingerprintHash: "fpHashSample00001" },
+        now,
+      ),
+    ).toMatchObject({
+      cardStepId: "cs_test_sample",
+      fingerprintHash: "fpHashSample00001",
+    });
+    expect(
+      await guests.updateCharge(
+        open.commandId,
+        { cardStepEndedAt: now, endReason: "card_step_expired" },
+        now,
+        { ifCardStepOpen: true },
+      ),
+    ).toMatchObject({ endReason: "card_step_expired" });
+    // Only once.
+    expect(
+      await guests.updateCharge(
+        open.commandId,
+        { endReason: "card_declined" },
+        now,
+        { ifCardStepOpen: true },
+      ),
+    ).toBeNull();
+    expect(
+      (await guests.listOpenCardSteps(500)).map((c) => c.commandId),
+    ).not.toContain(open.commandId);
+  });
+
+  it("the payment store keeps a guest payment's mode, limit and shortfall reason, and lists held guest payments", async () => {
+    const payments = new SupabasePaymentStore(
+      "https://db.example.test",
+      "key",
+      pgliteRest(db),
+    );
+    const g = await guestId();
+    const { commandId } = await startAt(g);
+    const p = await payments.insert(
+      {
+        commandId,
+        driverRef: `guest:${g}`,
+        currency: "EUR",
+        holdAmount: 2500,
+        paymentMethodId: null,
+        settlementMode: "cover_rest",
+        limitAmount: 7500,
+      },
+      new Date().toISOString(),
+    );
+    expect(p).toMatchObject({
+      settlementMode: "cover_rest",
+      limitAmount: 7500,
+      shortfallReason: null,
+    });
+    const held = await payments.transition(
+      p!.id,
+      ["pending"],
+      { status: "held", authorizedAmount: 2500 },
+      new Date().toISOString(),
+    );
+    expect((await payments.listHeldGuest(500)).map((x) => x.id)).toContain(
+      held!.id,
+    );
+    const captured = await payments.transition(
+      p!.id,
+      ["held"],
+      {
+        status: "captured",
+        capturedAmount: 2500,
+        shortfallAmount: 500,
+        shortfallReason: "covered",
+      },
+      new Date().toISOString(),
+    );
+    expect(captured).toMatchObject({
+      shortfallAmount: 500,
+      shortfallReason: "covered",
+    });
+    expect((await payments.listHeldGuest(500)).map((x) => x.id)).not.toContain(
+      p!.id,
+    );
+  });
+
+  it("is closed to the browser roles", async () => {
+    for (const role of ["anon", "authenticated"] as const) {
+      await expect(
+        asRole(db, role, () =>
+          db.query("select * from public.emsp_guest_declines"),
+        ),
+      ).rejects.toThrow();
+      for (const sql of [
+        "select * from public.emsp_guest_tokens_to_end(1)",
+        `select * from public.emsp_guest_record_decline('${randomUUID()}', now())`,
+        `select * from public.emsp_guest_block('card', 'subjectSample0001', 'admin', null, 'x')`,
+        `select * from public.emsp_guest_start_counts(now(), '${randomUUID()}', null, '${PEER}', 'L', null, null)`,
+      ])
+        await expect(asRole(db, role, () => db.query(sql))).rejects.toThrow();
+    }
   });
 });
