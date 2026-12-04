@@ -627,7 +627,30 @@ async function end(
   deps: GuestStartDeps,
 ): Promise<boolean> {
   // The command's own audit entry records the end and its code.
-  return !!(await endGuestStart(c, code, reason, guestCommandDeps(deps)));
+  const ended = await endGuestStart(c, code, reason, guestCommandDeps(deps));
+  if (!ended) return false;
+  // A start that ended with its hold recorded skips endCardStep, which records the
+  // reason for a pending one: record it here, once.
+  try {
+    const charge = await deps.guests.getChargeById(c.id);
+    if (charge && !charge.endReason)
+      await deps.guests.updateCharge(
+        c.id,
+        { endReason: code },
+        nowOf(deps).toISOString(),
+      );
+  } catch (e) {
+    console.error(`Recording the end reason of ${c.id} failed: ${logText(e)}`);
+  }
+  return true;
+}
+
+/**
+ * Whether a payment's hold may back a guest START_SESSION: recorded `held`, with the
+ * Stripe PaymentIntent that holds it. Only demo mode's labelled card step holds nothing.
+ */
+function holdBacksStart(p: Payment | null): p is Payment {
+  return !!p && p.status === "held" && (!!p.paymentIntentId || isDemo());
 }
 
 /** What is wrong with a hold Stripe reports for this payment; null when it is right. */
@@ -806,8 +829,17 @@ async function carryOn(
 ): Promise<ConfirmOutcome> {
   let c = await deps.commands.get(charge.commandId);
   if (!c || c.status !== "claimed") return "done";
-  // The hold exists: only now may the token reach a peer (G1).
+  // The hold exists: only now may the token reach a peer.
   if (p.status !== "held") return "done";
+  if (!holdBacksStart(p))
+    return (await end(
+      c,
+      "not_startable",
+      "No card hold backs this charge, so it was not started.",
+      deps,
+    ))
+      ? "ended"
+      : "done";
   const cmdDeps = guestCommandDeps(deps);
   let pushed: { ok: boolean };
   try {
@@ -839,6 +871,18 @@ async function carryOn(
   const why = await notStartable(c, deps);
   if (why)
     return (await end(c, "not_startable", `${why} The hold is released.`, deps))
+      ? "ended"
+      : "done";
+  // The push can take a while: the hold may have expired, been released or been
+  // captured meanwhile. Send only on the payment as it is now.
+  const fresh = await deps.payments.get(p.id);
+  if (!holdBacksStart(fresh))
+    return (await end(
+      c,
+      "not_startable",
+      "The card hold is no longer in place, so this charge was not started.",
+      deps,
+    ))
       ? "ended"
       : "done";
   let sent;

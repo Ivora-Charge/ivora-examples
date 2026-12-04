@@ -1345,6 +1345,75 @@ describe("the push before the start at a roaming hub (Amendment 1a)", () => {
         client,
       }),
     ).toEqual({ sent: 0, failed: 0, dropped: 0 });
+    expect((await guests.getChargeById(r.commandId))!.endReason).toBe(
+      "token_push_failed",
+    );
+  });
+
+  it("a hold that ends during the push sends no START_SESSION", async () => {
+    pushing();
+    const r = await tap();
+    const handle = cpo.handle;
+    cpo.handle = async (req: Request) => {
+      if (
+        req.method === "PUT" &&
+        new URL(req.url).pathname.includes("/tokens/")
+      )
+        for (const p of payments.payments.values())
+          if (p.commandId === r.commandId && p.status === "held")
+            p.status = "expired";
+      return handle(req);
+    };
+    await pays(r.commandId);
+    cpo.handle = handle;
+    expect(
+      cpo.state.requests.some(
+        (x) => x.method === "PUT" && x.path.startsWith("/ocpi/2.2.1/tokens/"),
+      ),
+    ).toBe(true);
+    expect(starts()).toEqual([]);
+    const c = await commandOf(r.commandId);
+    expect(c.status).toBe("hold_failed");
+    expect(c.error).toMatch(/^\[not_startable\] The card hold is no longer/);
+    expect((await paymentOf(r.commandId)).status).toBe("expired");
+    expect((await guests.getChargeById(r.commandId))!.endReason).toBe(
+      "not_startable",
+    );
+  });
+});
+
+describe("the demo card step cannot start a live charge", () => {
+  it("the guest's own open charge, live mode: Approve is 404, nothing sent, the payment still pending", async () => {
+    const r = await tap();
+    const out = await demoCardStep(r.guestId, r.commandId, "approve", gdeps());
+    expect(out).toMatchObject({ ok: false, status: 404 });
+    expect(starts()).toEqual([]);
+    expect((await commandOf(r.commandId)).status).toBe("claimed");
+    expect((await paymentOf(r.commandId)).status).toBe("pending");
+  });
+
+  it("a held guest payment with no PaymentIntent never starts outside demo mode", async () => {
+    const r = await tap();
+    const p = await paymentOf(r.commandId);
+    // As a demo hold would be recorded: held, with no Stripe PaymentIntent.
+    await payments.transition(
+      p.id,
+      ["pending"],
+      {
+        status: "held",
+        authorizedAmount: p.holdAmount,
+        holdExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      },
+      new Date().toISOString(),
+    );
+    expect(await confirmCardStep(r.commandId, gdeps(), "sweep")).toBe("ended");
+    expect(starts()).toEqual([]);
+    const c = await commandOf(r.commandId);
+    expect(c.status).toBe("hold_failed");
+    expect(c.error).toMatch(/^\[not_startable\] No card hold backs/);
+    expect((await guests.getChargeById(r.commandId))!.endReason).toBe(
+      "not_startable",
+    );
   });
 });
 
