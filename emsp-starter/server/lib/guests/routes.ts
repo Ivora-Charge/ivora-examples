@@ -12,7 +12,7 @@ import {
   notFound,
   withGuest,
 } from "./api";
-import { isUuid } from "./ref";
+import { guestRef, isUuid } from "./ref";
 import { guestStore } from "./registry";
 import {
   clientHash,
@@ -75,13 +75,20 @@ export type GuestRouteDeps = {
   start?: GuestStartDeps;
 };
 
-const startDeps = (deps: GuestRouteDeps): GuestStartDeps =>
-  deps.start ??
-  guestDeps({
-    ...paymentDeps("guest"),
-    ...(deps.store ? { guests: deps.store } : {}),
-    ...(deps.now ? { now: deps.now } : {}),
-  });
+/**
+ * The start's deps. `actor`: the audit log's actor for what the guest does itself,
+ * `guest:<id>` (README "Same strictness as accounts").
+ */
+const startDeps = (deps: GuestRouteDeps, actor = "guest"): GuestStartDeps => {
+  const d =
+    deps.start ??
+    guestDeps({
+      ...paymentDeps(actor),
+      ...(deps.store ? { guests: deps.store } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+  return { ...d, actor };
+};
 
 /** GET /api/v1/guest */
 export function getGuestRoute(request: Request, deps: GuestRouteDeps = {}) {
@@ -277,7 +284,7 @@ export function startChargeRoute(request: Request, deps: GuestRouteDeps = {}) {
           kind: request.headers.get("origin") !== null ? "checkout" : "sheet",
           clientHash: address ? clientHash(address) : null,
         },
-        startDeps({ ...deps, store }),
+        startDeps({ ...deps, store }, guestRef(guest.id)),
       );
       if (!r.ok)
         return guestJson(request, { error: r.message, code: r.code }, r.status);
@@ -304,7 +311,7 @@ export function cardStepRoute(
   return withGuest(
     request,
     async ({ guest }) => {
-      const d = startDeps({ ...deps, store });
+      const d = startDeps({ ...deps, store }, guestRef(guest.id));
       let r;
       if (action === "confirm") r = await confirmFromReturn(guest.id, id, d);
       else if (action === "cancel") r = await cancelCardStep(guest.id, id, d);

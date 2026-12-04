@@ -8,7 +8,6 @@ import {
   guestCommandView,
   sendGuestStart,
   startTarget,
-  type CommandDeps,
   type CommandView,
 } from "@/lib/commands/manage";
 import type { HoldCode } from "@/lib/commands/pre-auth";
@@ -29,18 +28,14 @@ import {
 import {
   DEFAULT_HOLD_DAYS,
   holdExpiry,
-  releaseHold,
   sweepIsRecent,
 } from "@/lib/payments/hold";
-import { commandDepsOf } from "@/lib/payments/listen";
-import type { PaymentDeps } from "@/lib/payments/registry";
 import { audit, nowOf } from "@/lib/payments/settle";
 import type { Payment } from "@/lib/payments/store";
 import { chargeOf, type PaymentIntent } from "@/lib/payments/stripe";
 import { config } from "@/lib/server/config";
 import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
-import { guestStore } from "./registry";
 import { GUEST_LIMITS, limitRefusal } from "./limits";
 import { guestPrice, priceShown } from "./price";
 import { guestRef, isUuid } from "./ref";

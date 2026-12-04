@@ -37,6 +37,7 @@ import {
   confirmFromReturn,
   demoCardStep,
   fingerprintHash,
+  guestCommandDeps,
   guestDeps,
   intentProblem,
   startGuestCharge,
@@ -54,7 +55,6 @@ import type { ClientOptions } from "@/lib/ocpi/client";
 import { connectToCpo } from "@/lib/ocpi/handshake";
 import { setPeerStoreForTests } from "@/lib/ocpi/registry";
 import { MemoryPeerStore, type Peer } from "@/lib/ocpi/store";
-import { encryptToken } from "@/lib/ocpi/tokens";
 import { CARD_CLAIM_MS, CARD_PAGE_MS } from "@/lib/payments/card-step";
 import { installPaymentListeners } from "@/lib/payments/listen";
 import {
@@ -62,7 +62,7 @@ import {
   setPaymentStoreForTests,
   setStripeForTests,
 } from "@/lib/payments/registry";
-import { settleCdr, sweepPayments } from "@/lib/payments/settle";
+import { sweepPayments } from "@/lib/payments/settle";
 import { MemoryPaymentStore } from "@/lib/payments/store";
 import { stripeClient, type PaymentIntent } from "@/lib/payments/stripe";
 import { handleEvent } from "@/lib/payments/webhook";
@@ -885,25 +885,8 @@ describe("abandoned, cancelled, late", () => {
     const r = await tap();
     const cs = await cardStepIdOf(r.commandId);
     const later = new Date(Date.now() + CARD_CLAIM_MS + 5_000);
-    await expireCommands({
-      commands,
-      peers,
-      tokens,
-      locations,
-      guests,
-      now: () => later,
-      preAuth: gdeps(later).guests
-        ? {
-            hold: async () => ({ ok: false, code: "error", reason: "" }),
-            release: async (c, why) =>
-              (await import("@/lib/payments/hold")).releaseHold(
-                c,
-                why,
-                gdeps(later),
-              ),
-          }
-        : undefined,
-    });
+    // The cron route's command expiry, with the payments' release hook.
+    await expireCommands(guestCommandDeps(gdeps(later)));
     const c = await commandOf(r.commandId);
     expect(c.status).toBe("hold_failed");
     expect(c.error).toMatch(/^\[card_step_expired\]/);
@@ -1575,6 +1558,14 @@ describe("the guest charge routes", () => {
     expect((await startChargeRoute(req(body), { store: guests })).status).toBe(
       200,
     );
+    // Every step the guest took is audited with the actor guest:<id>.
+    const mine = peers.auditLog.filter((a) => a.subjectId === json.charge.id);
+    expect(mine.map((a) => a.action)).toEqual(
+      expect.arrayContaining(["command.claim"]),
+    );
+    for (const a of mine) expect(a.actor).toBe(guestRef(guest.id));
+    const pay = peers.auditLog.find((a) => a.action === "payment.card_step");
+    expect(pay?.actor).toBe(guestRef(guest.id));
     // A second guest gets 404 on the first guest's charge.
     const other = (await newGuest()).guest;
     const otherSecret = await secretOf(other.id);
