@@ -192,6 +192,14 @@ describe("scheduled pull (cron)", () => {
       tokens: { expired: 0, pushes: { sent: 0, failed: 0, dropped: 0 } },
       commands: { ended: 0 },
       payments: { settled: 0, released: 0, expired: 0 },
+      // The guest card steps, tokens and limits: nothing to do.
+      guestStarts: {
+        confirmed: 0,
+        ended: 0,
+        closed: 0,
+        tokensEnded: 0,
+        stops: 0,
+      },
       // The guest retention pass runs once a day: the first call runs it; nothing to clear.
       guests: {
         guestsDeleted: 0,

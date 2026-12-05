@@ -15,6 +15,10 @@
  * - `pm_card_insufficient`: 402 card_declined, decline_code insufficient_funds.
  * - `pm_card_expired`: 402 expired_card.
  * - `pm_card_sca`: 402 authentication_required (off-session 3-D Secure).
+ *
+ * The guest card step: Checkout Sessions in payment mode (manual capture, no Customer)
+ * and unconfirmed PaymentIntents for the PaymentSheet; `guestPays` and `guestDeclined`
+ * play the guest's part on Stripe's surface.
  */
 type Json = Record<string, unknown>;
 
@@ -39,6 +43,11 @@ type Intent = {
   metadata: Record<string, string>;
   incremental: boolean;
   refunded: number;
+  capture_method?: string;
+  client_secret?: string | null;
+  /** The card's fingerprint (guest card steps). */
+  fingerprint?: string;
+  last_payment_error?: Json | null;
 };
 
 export function createMockStripe({ now = () => Date.now() } = {}) {
@@ -52,6 +61,8 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
     refunds: new Map<string, Json>(),
     /** Checkout Sessions (setup mode), with their SetupIntent once completed. */
     checkouts: new Map<string, Json & { setup_intent: Json | string | null }>(),
+    /** Checkout Sessions in payment mode (the guest card step on the web). */
+    guestCheckouts: new Map<string, Json & { payment_intent: string | null }>(),
     idempotency: new Map<
       string,
       { fingerprint: string; status: number; body: Json }
@@ -96,6 +107,7 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
       card: {
         brand: "visa",
         last4: "4242",
+        ...(pi.fingerprint ? { fingerprint: pi.fingerprint } : {}),
         capture_before: Math.floor(now() / 1000) + state.holdDays * 86_400,
         incremental_authorization: {
           status: pi.incremental ? "available" : "unavailable",
@@ -105,8 +117,27 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
   });
 
   const view = (pi: Intent): Json => {
-    const { incremental: _i, refunded: _r, ...rest } = pi;
-    return { ...rest, latest_charge: charge(pi) };
+    const { incremental: _i, refunded: _r, fingerprint: _f, ...rest } = pi;
+    return {
+      ...rest,
+      // A guest card step's PaymentIntent has no charge until the guest pays.
+      latest_charge:
+        pi.capture_method &&
+        pi.status === "requires_payment_method" &&
+        !pi.last_payment_error
+          ? null
+          : charge(pi),
+    };
+  };
+
+  /** The values of `prefix[...]` keys, e.g. metadata[...]. */
+  const nested = (p: URLSearchParams, prefix: string) => {
+    const out: Record<string, string> = {};
+    for (const [k, v] of p) {
+      const m = new RegExp(`^${prefix}\\[([^\\]]+)\\]$`).exec(k);
+      if (m) out[m[1]] = v;
+    }
+    return out;
   };
 
   const error = (
@@ -154,6 +185,113 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
           payment_method: null,
         },
       };
+    }
+    if (
+      method === "POST" &&
+      path === "/v1/checkout/sessions" &&
+      p.get("mode") === "payment"
+    ) {
+      if (
+        p.get("payment_intent_data[capture_method]") !== "manual" ||
+        p.get("payment_method_types[0]") !== "card" ||
+        p.has("payment_method_types[1]") ||
+        p.has("customer") ||
+        p.has("payment_intent_data[setup_future_usage]")
+      )
+        return error(400, "invalid_request_error", "parameter_invalid");
+      const expiresAt = Number(p.get("expires_at"));
+      if (!(expiresAt >= Math.floor(now() / 1000) + 30 * 60))
+        return error(400, "invalid_request_error", "parameter_invalid");
+      const cid = `cs_test_${(++seq).toString(36)}${"x".repeat(8)}`;
+      const session = {
+        id: cid,
+        object: "checkout.session",
+        mode: "payment",
+        status: "open",
+        url: `https://checkout.stripe.com/c/pay/${cid}`,
+        customer: null,
+        customer_email: p.get("customer_email"),
+        success_url: p.get("success_url"),
+        cancel_url: p.get("cancel_url"),
+        expires_at: expiresAt,
+        metadata: nested(p, "metadata"),
+        intent_metadata: nested(p, "payment_intent_data\\[metadata\\]"),
+        amount: Number(p.get("line_items[0][price_data][unit_amount]")),
+        currency: p.get("line_items[0][price_data][currency]"),
+        submit_message: p.get("custom_text[submit][message]"),
+        setup_intent: null,
+        payment_intent: null as string | null,
+      };
+      state.guestCheckouts.set(cid, session);
+      return { status: 200, body: session };
+    }
+    if (
+      method === "GET" &&
+      (m = /^\/v1\/checkout\/sessions\/([^/]+)$/.exec(path)) &&
+      state.guestCheckouts.has(m[1])
+    ) {
+      const session = state.guestCheckouts.get(m[1])!;
+      const expanded = p
+        .getAll("expand[0]")
+        .includes("payment_intent.latest_charge");
+      const pi = session.payment_intent
+        ? state.intents.get(session.payment_intent)
+        : null;
+      return {
+        status: 200,
+        body: {
+          ...session,
+          payment_intent: pi ? (expanded ? view(pi) : pi.id) : null,
+        },
+      };
+    }
+    if (
+      method === "POST" &&
+      (m = /^\/v1\/checkout\/sessions\/([^/]+)\/expire$/.exec(path))
+    ) {
+      const session = state.guestCheckouts.get(m[1]);
+      if (!session)
+        return error(404, "invalid_request_error", "resource_missing");
+      if (session.status !== "open")
+        return error(
+          400,
+          "invalid_request_error",
+          "checkout_session_unexpected_state",
+        );
+      session.status = "expired";
+      return { status: 200, body: { ...session } };
+    }
+    if (
+      method === "POST" &&
+      path === "/v1/payment_intents" &&
+      !p.has("confirm")
+    ) {
+      // The guest card step on phones: not confirmed, no Customer.
+      if (
+        p.get("capture_method") !== "manual" ||
+        p.has("customer") ||
+        p.get("payment_method_types[0]") !== "card"
+      )
+        return error(400, "invalid_request_error", "parameter_invalid");
+      const pid = id("pi");
+      const pi: Intent = {
+        id: pid,
+        object: "payment_intent",
+        status: "requires_payment_method",
+        amount: Number(p.get("amount")),
+        amount_capturable: 0,
+        amount_received: 0,
+        currency: p.get("currency") ?? "",
+        customer: "",
+        payment_method: "",
+        metadata: metadataOf(p),
+        incremental: false,
+        refunded: 0,
+        capture_method: "manual",
+        client_secret: `${pid}_secret_mock`,
+      };
+      state.intents.set(pid, pi);
+      return { status: 200, body: view(pi) };
     }
     if (method === "POST" && path === "/v1/checkout/sessions") {
       if (p.get("mode") !== "setup")
@@ -470,6 +608,88 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
       session.status = "complete";
       return { paymentMethod: pmId, setupIntent: si };
     },
+    /**
+     * The guest completes a card step on Stripe's surface (a Checkout page, or the
+     * PaymentSheet confirming its PaymentIntent): the card authorises a manual-capture
+     * hold. Returns the PaymentIntent, for the webhook's event.
+     */
+    guestPays(
+      cardStepId: string,
+      {
+        fingerprint = "fpSampleCard0001",
+        amount,
+      }: { fingerprint?: string; amount?: number } = {},
+    ): Json {
+      let pi: Intent;
+      if (cardStepId.startsWith("cs_")) {
+        const session = state.guestCheckouts.get(cardStepId)!;
+        if (session.payment_intent)
+          pi = state.intents.get(session.payment_intent)!;
+        else {
+          pi = {
+            id: id("pi"),
+            object: "payment_intent",
+            status: "requires_payment_method",
+            amount: amount ?? (session.amount as number),
+            amount_capturable: 0,
+            amount_received: 0,
+            currency: session.currency as string,
+            customer: "",
+            payment_method: "",
+            metadata: session.intent_metadata as Record<string, string>,
+            incremental: false,
+            refunded: 0,
+            capture_method: "manual",
+          };
+          state.intents.set(pi.id, pi);
+          session.payment_intent = pi.id;
+        }
+        session.status = "complete";
+      } else pi = state.intents.get(cardStepId)!;
+      const pm = `pm_card_visa${seq++}`;
+      state.cards.set(pm, { customer: null, behaviour: "visa" });
+      Object.assign(pi, {
+        status: "requires_capture",
+        amount_capturable: pi.amount,
+        payment_method: pm,
+        fingerprint,
+        last_payment_error: null,
+      });
+      return view(pi);
+    },
+    /** A card is declined on the card step; it stays open. Returns the PaymentIntent. */
+    guestDeclined(cardStepId: string): Json {
+      let pi: Intent;
+      if (cardStepId.startsWith("cs_")) {
+        const session = state.guestCheckouts.get(cardStepId)!;
+        if (!session.payment_intent) {
+          pi = {
+            id: id("pi"),
+            object: "payment_intent",
+            status: "requires_payment_method",
+            amount: session.amount as number,
+            amount_capturable: 0,
+            amount_received: 0,
+            currency: session.currency as string,
+            customer: "",
+            payment_method: "",
+            metadata: session.intent_metadata as Record<string, string>,
+            incremental: false,
+            refunded: 0,
+            capture_method: "manual",
+          };
+          state.intents.set(pi.id, pi);
+          session.payment_intent = pi.id;
+        } else pi = state.intents.get(session.payment_intent)!;
+      } else pi = state.intents.get(cardStepId)!;
+      pi.last_payment_error = {
+        code: "card_declined",
+        decline_code: "generic_decline",
+      };
+      pi.status = "requires_payment_method";
+      return view(pi);
+    },
+    guestCheckout: (id: string) => state.guestCheckouts.get(id),
     /** The page's time ran out. */
     expireCheckout(checkoutId: string) {
       state.checkouts.get(checkoutId)!.status = "expired";

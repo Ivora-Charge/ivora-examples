@@ -1,5 +1,7 @@
 import "server-only";
-import { clientAddress } from "@/lib/server/rate-limit";
+import { body } from "@/lib/accounts/api";
+import { paymentDeps } from "@/lib/payments/registry";
+import { clientAddress, rateLimit } from "@/lib/server/rate-limit";
 import {
   changeRefused,
   countWrongSecret,
@@ -10,7 +12,7 @@ import {
   notFound,
   withGuest,
 } from "./api";
-import { isUuid } from "./ref";
+import { guestRef, isUuid } from "./ref";
 import { guestStore } from "./registry";
 import {
   clientHash,
@@ -18,17 +20,36 @@ import {
   hashGuestSecret,
   newGuestSecret,
 } from "./secret";
+import {
+  cancelCardStep,
+  confirmFromReturn,
+  demoCardStep,
+  guestChargeView,
+  guestDeps,
+  quoteGuestCharge,
+  refreshDemoCardStep,
+  startGuestCharge,
+  type DemoAction,
+  type GuestStartDeps,
+} from "./start";
 import type { Guest, GuestCharge, GuestStore } from "./store";
 
 /**
- * The guest principal's endpoints (this build; starting and paying come later):
+ * The guest endpoints (the session, stop, receipt, link and email come in a later
+ * build):
  *
  *   POST /api/v1/guest                 -> 201 a new guest (200: the one this device has)
  *   GET  /api/v1/guest                 -> the guest of this device, or 401
+ *   GET  /api/v1/guest/quote           -> the price, hold and terms before the card
  *   GET  /api/v1/guest/charges         -> this guest's charges, newest first
+ *   POST /api/v1/guest/charges         -> the first step of a start: the card step
  *   GET  /api/v1/guest/charges/{id}    -> one of them; any other charge is a 404
+ *   POST /api/v1/guest/charges/{id}/card-step/confirm  -> after the return from Stripe
+ *   POST /api/v1/guest/charges/{id}/card-step/cancel   -> ends the card step
+ *   POST /api/v1/guest/charges/{id}/card-step/demo     -> demo mode's card step
  *
- * All answer 404 while GUEST_CHARGING is off.
+ * All answer 404 while GUEST_CHARGING is off, and every guest charge route also while
+ * no settlement mode is saved.
  */
 
 /** New guests allowed in an hour: per client, and in total. */
@@ -47,7 +68,27 @@ const chargeView = (c: GuestCharge) => ({
   hasEmail: c.email !== null,
 });
 
-export type GuestRouteDeps = { store?: GuestStore; now?: () => Date };
+export type GuestRouteDeps = {
+  store?: GuestStore;
+  now?: () => Date;
+  /** The start's deps; default the registries' (with `store` as the guest store). */
+  start?: GuestStartDeps;
+};
+
+/**
+ * The start's deps. `actor`: the audit log's actor for what the guest does itself,
+ * `guest:<id>` (README "Same strictness as accounts").
+ */
+const startDeps = (deps: GuestRouteDeps, actor = "guest"): GuestStartDeps => {
+  const d =
+    deps.start ??
+    guestDeps({
+      ...paymentDeps(actor),
+      ...(deps.store ? { guests: deps.store } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    });
+  return { ...d, actor };
+};
 
 /** GET /api/v1/guest */
 export function getGuestRoute(request: Request, deps: GuestRouteDeps = {}) {
@@ -152,10 +193,148 @@ export function getGuestChargeRoute(
     request,
     async ({ guest }) => {
       const c = isUuid(id) ? await store.getCharge(guest.id, id) : null;
-      return c
-        ? guestJson(request, chargeView(c))
-        : guestJson(request, { error: "Not found." }, 404);
+      if (!c) return guestJson(request, { error: "Not found." }, 404);
+      const d = startDeps({ ...deps, store });
+      await refreshDemoCardStep(c, d);
+      const fresh = (await store.getCharge(guest.id, id)) ?? c;
+      return guestJson(request, await guestChargeView(fresh, d));
     },
     { store },
+  );
+}
+
+/** Quotes read per client and in total, per minute. */
+export const QUOTES_PER_CLIENT = 60;
+export const QUOTES_TOTAL = 1_000;
+const quoteHolder = globalThis as unknown as {
+  __emspGuestQuotes?: {
+    client: ReturnType<typeof rateLimit>;
+    total: ReturnType<typeof rateLimit>;
+  };
+};
+const quoteLimits = () =>
+  (quoteHolder.__emspGuestQuotes ??= {
+    client: rateLimit({ limit: QUOTES_PER_CLIENT, windowMs: 60_000 }),
+    total: rateLimit({ limit: QUOTES_TOTAL, windowMs: 60_000 }),
+  });
+
+export function resetGuestQuoteLimitsForTests() {
+  quoteLimits().client.reset();
+  quoteLimits().total.reset();
+}
+
+/**
+ * GET /api/v1/guest/quote?locationId&evseUid&connectorId: what the guest is shown
+ * before the card. Needs no guest. At most 60 a minute per client, 1,000 in total.
+ */
+export async function quoteRoute(request: Request, deps: GuestRouteDeps = {}) {
+  if (!guestRoutesOn()) return notFound(request);
+  try {
+    const address = clientAddress(request.headers);
+    const limits = quoteLimits();
+    const wait =
+      (address ? limits.client.check(address) : null) ??
+      limits.total.check("all");
+    if (wait !== null)
+      return guestJson(request, { error: "Too many requests." }, 429, {
+        "Retry-After": String(wait),
+      });
+    const q = new URL(request.url).searchParams;
+    const r = await quoteGuestCharge(
+      {
+        locationId: q.get("locationId") ?? "",
+        evseUid: q.get("evseUid") ?? "",
+        connectorId: q.get("connectorId") ?? "",
+      },
+      startDeps(deps),
+    );
+    return r.ok
+      ? guestJson(request, r.quote)
+      : guestJson(request, { error: r.message, code: r.code }, r.status);
+  } catch (e) {
+    return guestFailed(request, "quote", e);
+  }
+}
+
+/**
+ * POST /api/v1/guest/charges { requestId, locationId, evseUid, connectorId, email?,
+ * mode, limitMultiple }: the first step of a start. A browser (it sends an Origin) gets
+ * Stripe's hosted Checkout page; a phone gets the PaymentSheet's client secret; demo
+ * mode a labelled demo card step. 201 when made, 200 for a replay of the same request
+ * ID, 409 `busy` with the guest's open charge.
+ */
+export function startChargeRoute(request: Request, deps: GuestRouteDeps = {}) {
+  const store = deps.store ?? guestStore();
+  return withGuest(
+    request,
+    async ({ guest }) => {
+      const input = await body(request);
+      if (!input)
+        return guestJson(request, { error: "Send a JSON object." }, 400);
+      const address = clientAddress(request.headers);
+      const r = await startGuestCharge(
+        {
+          guestId: guest.id,
+          requestId: String(input.requestId ?? ""),
+          locationId: String(input.locationId ?? ""),
+          evseUid: String(input.evseUid ?? ""),
+          connectorId: String(input.connectorId ?? ""),
+          email: input.email,
+          shown: { mode: input.mode, limitMultiple: input.limitMultiple },
+          kind: request.headers.get("origin") !== null ? "checkout" : "sheet",
+          clientHash: address ? clientHash(address) : null,
+        },
+        startDeps({ ...deps, store }, guestRef(guest.id)),
+      );
+      if (!r.ok)
+        return guestJson(request, { error: r.message, code: r.code }, r.status);
+      return guestJson(
+        request,
+        { state: r.state, charge: r.charge, cardStep: r.cardStep },
+        r.state === "created" ? 201 : r.state === "busy" ? 409 : 200,
+      );
+    },
+    { change: true, store },
+  );
+}
+
+type Action = "confirm" | "cancel" | "demo";
+
+/** POST /api/v1/guest/charges/{id}/card-step/{confirm,cancel,demo}. */
+export function cardStepRoute(
+  request: Request,
+  id: string,
+  action: Action,
+  deps: GuestRouteDeps = {},
+) {
+  const store = deps.store ?? guestStore();
+  return withGuest(
+    request,
+    async ({ guest }) => {
+      const d = startDeps({ ...deps, store }, guestRef(guest.id));
+      let r;
+      if (action === "confirm") r = await confirmFromReturn(guest.id, id, d);
+      else if (action === "cancel") r = await cancelCardStep(guest.id, id, d);
+      else {
+        const input = await body(request);
+        const what = input?.action;
+        if (
+          typeof what !== "string" ||
+          !["approve", "decline", "bank", "leave"].includes(what)
+        )
+          return guestJson(
+            request,
+            { error: "Choose approve, decline, bank or leave." },
+            400,
+          );
+        r = await demoCardStep(guest.id, id, what as DemoAction, d);
+      }
+      if (!r.ok)
+        return guestJson(request, { error: r.message, code: r.code }, r.status);
+      const { ok: _ok, ...rest } = r;
+      void _ok;
+      return guestJson(request, rest);
+    },
+    { change: true, store },
   );
 }

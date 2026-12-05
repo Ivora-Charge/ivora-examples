@@ -23,6 +23,8 @@ export const STRIPE_API_VERSION = "2025-09-30.clover";
 export type Card = {
   brand?: string;
   last4?: string;
+  /** The same for every use of one card number on this Stripe account. */
+  fingerprint?: string;
   exp_month?: number;
   exp_year?: number;
   /** Unix seconds: the last moment the hold can be captured. */
@@ -58,6 +60,10 @@ export type PaymentIntent = {
   amount_capturable: number;
   amount_received: number;
   currency: string;
+  /** "manual" for a hold. */
+  capture_method?: string;
+  /** Only for the guest card step on phones, handed to the PaymentSheet. */
+  client_secret?: string | null;
   customer: string | null;
   payment_method: string | null;
   metadata: Record<string, string>;
@@ -91,8 +97,9 @@ export type SetupIntent = {
 };
 
 /**
- * A Checkout Session in setup mode: Stripe's hosted page where a driver on the web adds
- * a card to their Customer. `setup_intent` is expanded where we ask for it.
+ * A Checkout Session: Stripe's hosted page. In setup mode a driver on the web adds a
+ * card to their Customer; in payment mode a guest places the hold of a charge (the
+ * guest card step). `setup_intent` and `payment_intent` are expanded where we ask.
  */
 export type CheckoutSession = {
   id: string;
@@ -103,6 +110,10 @@ export type CheckoutSession = {
   customer: string | null;
   metadata?: Record<string, string> | null;
   setup_intent: SetupIntent | string | null;
+  /** Payment mode: null until the page is confirmed. */
+  payment_intent?: PaymentIntent | string | null;
+  /** Unix seconds. */
+  expires_at?: number;
 };
 
 export type Refund = {
@@ -337,6 +348,99 @@ export function stripeClient(secretKey: string, options: StripeOptions = {}) {
       request<CheckoutSession>("GET", `/v1/checkout/sessions/${enc(id)}`, {
         expand: ["setup_intent"],
       }),
+    /**
+     * The guest card step on the web (decision 1): Stripe's hosted page in payment mode,
+     * cards only, one line for the hold, a manual-capture PaymentIntent with the payment
+     * and command IDs in its metadata, no Customer and no saved card. `message` goes
+     * above the button (custom_text, up to 1,200 characters). `email` only when the
+     * guest typed one on our screen. `expiresAt` (Unix seconds) is at least 30 minutes
+     * away, Stripe's minimum: the server expires the page itself at 10.
+     */
+    createGuestCheckout: (
+      p: {
+        amount: number;
+        currency: string;
+        lineName: string;
+        message: string;
+        metadata: Record<string, string>;
+        email: string | null;
+        successUrl: string;
+        cancelUrl: string;
+        expiresAt: number;
+      },
+      idempotencyKey: string,
+    ) =>
+      request<CheckoutSession>(
+        "POST",
+        "/v1/checkout/sessions",
+        {
+          mode: "payment",
+          payment_method_types: ["card"],
+          customer_creation: "if_required",
+          line_items: [
+            {
+              quantity: 1,
+              price_data: {
+                currency: p.currency.toLowerCase(),
+                unit_amount: p.amount,
+                product_data: { name: p.lineName },
+              },
+            },
+          ],
+          payment_intent_data: {
+            capture_method: "manual",
+            description: p.lineName,
+            metadata: p.metadata,
+          },
+          metadata: p.metadata,
+          custom_text: { submit: { message: p.message } },
+          ...(p.email ? { customer_email: p.email } : {}),
+          success_url: p.successUrl,
+          cancel_url: p.cancelUrl,
+          expires_at: p.expiresAt,
+        },
+        { idempotencyKey },
+      ),
+    /** A guest card step on the web, with its PaymentIntent and that one's charge. */
+    getGuestCheckout: (id: string) =>
+      request<CheckoutSession>("GET", `/v1/checkout/sessions/${enc(id)}`, {
+        expand: ["payment_intent.latest_charge"],
+      }),
+    /** Ends an open Checkout Session: it can no longer be paid. */
+    expireCheckout: (id: string, idempotencyKey: string) =>
+      request<CheckoutSession>(
+        "POST",
+        `/v1/checkout/sessions/${enc(id)}/expire`,
+        {},
+        { idempotencyKey },
+      ),
+    /**
+     * The guest card step on phones (decision 2): a manual-capture PaymentIntent, cards
+     * only, not confirmed, no Customer; its client secret goes to the app's
+     * PaymentSheet, which confirms it on-session (3-D Secure included).
+     */
+    createGuestIntent: (
+      p: {
+        amount: number;
+        currency: string;
+        description: string;
+        metadata: Record<string, string>;
+      },
+      idempotencyKey: string,
+    ) =>
+      request<PaymentIntent>(
+        "POST",
+        "/v1/payment_intents",
+        {
+          amount: p.amount,
+          currency: p.currency.toLowerCase(),
+          capture_method: "manual",
+          payment_method_types: ["card"],
+          description: p.description,
+          metadata: p.metadata,
+        },
+        { idempotencyKey },
+      ),
     listCards: (customer: string) =>
       request<{ data: PaymentMethod[] }>(
         "GET",

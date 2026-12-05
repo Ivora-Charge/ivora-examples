@@ -2,6 +2,8 @@ import "server-only";
 import { accountStore } from "@/lib/accounts/registry";
 import type { AccountStore } from "@/lib/accounts/store";
 import { commandStore } from "@/lib/commands/registry";
+import { guestStore } from "@/lib/guests/registry";
+import type { GuestStore } from "@/lib/guests/store";
 import type { CommandStore } from "@/lib/commands/store";
 import { locationStore } from "@/lib/locations/registry";
 import type { LocationStore } from "@/lib/locations/store";
@@ -34,6 +36,8 @@ export type PaymentDeps = {
   stripe: StripeApi | null;
   /** Null: receipts are not set up. */
   mailer: Mailer | null;
+  /** Guest charges: their card steps, blocks and limits. */
+  guests?: GuestStore;
   now?: () => Date;
   /** For the audit log. */
   actor?: string;
@@ -87,6 +91,7 @@ export function paymentDeps(actor = "system"): PaymentDeps {
     tokens: tokenStore(),
     stripe: stripeApi(),
     mailer: mailer(),
+    guests: guestStore(),
     actor,
   };
 }

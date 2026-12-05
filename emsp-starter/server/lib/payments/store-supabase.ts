@@ -1,5 +1,7 @@
 import "server-only";
 import {
+  ABSENT_CODES,
+  DatabaseRequestError,
   eq,
   inList,
   supabaseRest,
@@ -13,6 +15,7 @@ import {
   type Payment,
   type PaymentPatch,
   type PaymentReconciliationRow,
+  type PaymentSettlementMode,
   type PaymentStatus,
   type PaymentStore,
   type Refund,
@@ -20,6 +23,7 @@ import {
   type ReleaseReason,
   type ReserveOutcome,
   type ReviewReason,
+  type ShortfallReason,
   type TransitionOptions,
 } from "./store";
 
@@ -50,6 +54,10 @@ type PaymentRow = {
   stop_reason: string | null;
   error: string;
   receipt_sent_at: string | null;
+  /** Absent before the guest migration (202612020001). */
+  settlement_mode?: PaymentSettlementMode | null;
+  limit_amount?: number | string | null;
+  shortfall_reason?: ShortfallReason | null;
   created_at: string;
   updated_at: string;
 };
@@ -114,6 +122,9 @@ const payment = (r: PaymentRow): Payment => ({
   stopReason: r.stop_reason,
   error: r.error,
   receiptSentAt: isoOrNull(r.receipt_sent_at),
+  settlementMode: r.settlement_mode ?? null,
+  limitAmount: numOrNull(r.limit_amount ?? null),
+  shortfallReason: r.shortfall_reason ?? null,
   createdAt: iso(r.created_at),
   updatedAt: iso(r.updated_at),
 });
@@ -153,6 +164,7 @@ const COLUMNS: Record<keyof PaymentPatch, keyof PaymentRow> = {
   stopReason: "stop_reason",
   error: "error",
   receiptSentAt: "receipt_sent_at",
+  shortfallReason: "shortfall_reason",
 };
 
 /**
@@ -182,6 +194,11 @@ export class SupabasePaymentStore implements PaymentStore {
         currency: p.currency,
         hold_amount: p.holdAmount,
         payment_method_id: p.paymentMethodId,
+        // Named only for a guest payment: a database without the guest migration
+        // keeps taking account payments.
+        ...(p.settlementMode
+          ? { settlement_mode: p.settlementMode, limit_amount: p.limitAmount }
+          : {}),
         created_at: now,
         updated_at: now,
       },
@@ -254,6 +271,23 @@ export class SupabasePaymentStore implements PaymentStore {
 
   listHeld(limit: number) {
     return this.many(`status=eq.held&order=created_at.asc&limit=${limit}`);
+  }
+
+  async listHeldGuest(limit: number) {
+    try {
+      return await this.many(
+        `status=eq.held&settlement_mode=not.is.null&order=created_at.asc&limit=${limit}`,
+      );
+    } catch (e) {
+      // Before the guest migration: no guest payments.
+      if (
+        e instanceof DatabaseRequestError &&
+        e.code !== null &&
+        ABSENT_CODES.has(e.code)
+      )
+        return [];
+      throw e;
+    }
   }
 
   listPending(before: string, limit: number) {

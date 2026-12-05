@@ -1,5 +1,7 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
+import type { CommandStatus } from "@/lib/commands/store";
+import type { PaymentStatus } from "@/lib/payments/store";
 import type { GuestPushRoute } from "@/lib/tokens/push";
 
 /**
@@ -84,6 +86,56 @@ export type NewGuestCharge = Pick<
     >
   >;
 
+/** What the start and the card step change on a charge after it is made. */
+export type GuestChargePatch = Partial<
+  Pick<
+    GuestCharge,
+    "cardStepId" | "cardStepEndedAt" | "endReason" | "fingerprintHash"
+  >
+>;
+
+/** The counts a guest start is checked against (emsp_guest_start_counts). */
+export type GuestStartCounts = {
+  guestHour: number;
+  guestDay: number;
+  clientHour: number;
+  clientDay: number;
+  /** Card steps at this connector that ended unpaid in the last hour. */
+  connectorUnpaidHour: number;
+  totalHour: number;
+  /** The guest's card steps that ended declined or abandoned in the last day. */
+  guestFailedDay: number;
+  clientFailedDay: number;
+  /** Declines across all guests in the last 15 minutes (the circuit breaker). */
+  declinesRecent: number;
+};
+
+/** Why a subject is blocked from guest charging (emsp_guest_blocks.reason). */
+export type GuestBlockReason =
+  "admin" | "above_hold" | "rest_refused" | "dispute";
+export type GuestBlockKind = "card" | "client" | "guest";
+
+/** The end reasons of a card step that count as declined or abandoned. */
+export const FAILED_STEP_REASONS = ["card_declined", "card_step_expired"];
+
+/**
+ * What the memory store reads of the other stores, for the counts and the token sweep
+ * the database does with joins. Unset: those parts count nothing.
+ */
+export type MemoryGuestLinks = {
+  command?: (id: string) =>
+    | {
+        status: CommandStatus;
+        peerId: string;
+        locationId: string | null;
+        evseUid: string | null;
+        connectorId: string | null;
+      }
+    | undefined;
+  paymentStatus?: (commandId: string) => PaymentStatus | undefined;
+  tokenActive?: (tokenId: string) => boolean;
+};
+
 /** Amendment 1, section 2. */
 export const SETTLEMENT_MODES = [
   "stop_at_hold",
@@ -157,6 +209,44 @@ export interface GuestStore {
   getChargeByToken(tokenId: string): Promise<GuestCharge | null>;
   /** The guest's charges, newest first. */
   listCharges(guestId: string, limit: number): Promise<GuestCharge[]>;
+  /**
+   * Changes a charge's card step fields. With `ifCardStepOpen`, only while its card step
+   * has not ended. Null when nothing changed.
+   */
+  updateCharge(
+    commandId: string,
+    patch: GuestChargePatch,
+    now: string,
+    opts?: { ifCardStepOpen?: boolean },
+  ): Promise<GuestCharge | null>;
+  /** Charges whose card step has not ended, oldest first: for the minute sweep. */
+  listOpenCardSteps(limit: number): Promise<GuestCharge[]>;
+  /** The counts of emsp_guest_start_counts. */
+  startCounts(input: {
+    now: string;
+    guestId: string;
+    clientHash: string | null;
+    peerId: string;
+    locationId: string;
+    evseUid: string | null;
+    connectorId: string | null;
+  }): Promise<GuestStartCounts>;
+  /** Records one decline of a charge's card step; its declines so far, null if unknown. */
+  recordDecline(commandId: string, now: string): Promise<number | null>;
+  /** True when a block is in force for any of these subjects. */
+  blocked(
+    subjects: { kind: GuestBlockKind; subject: string }[],
+  ): Promise<boolean>;
+  /** Blocks a subject unless a block is in force already; true when this made it. */
+  block(input: {
+    kind: GuestBlockKind;
+    subject: string;
+    reason: GuestBlockReason;
+    paymentId: string | null;
+    actor: string;
+  }): Promise<boolean>;
+  /** Charges whose token is still active though the charge is final (command IDs). */
+  listTokensToEnd(limit: number): Promise<string[]>;
 
   getSettings(): Promise<GuestSettings>;
   /** Compare-and-set on `rev`, audited in the same write. Null when `rev` has moved. */
@@ -207,6 +297,16 @@ export class MemoryGuestStore implements GuestStore {
   retentionRanAt: string | null = null;
   /** The audit rows saveSettings wrote, for tests. */
   readonly audits: { actor: string; from: unknown; to: unknown }[] = [];
+  readonly blocks: {
+    kind: GuestBlockKind;
+    subject: string;
+    reason: GuestBlockReason;
+    paymentId: string | null;
+    actor: string;
+    liftedAt: string | null;
+  }[] = [];
+  readonly declineLog: { commandId: string; at: string }[] = [];
+  links: MemoryGuestLinks = {};
 
   async createGuest(input: {
     secretHash: string;
@@ -327,6 +427,121 @@ export class MemoryGuestStore implements GuestStore {
       .sort((a, b) => ms(b.createdAt) - ms(a.createdAt))
       .slice(0, limit)
       .map((c) => structuredClone(c));
+  }
+
+  async updateCharge(
+    commandId: string,
+    patch: GuestChargePatch,
+    now: string,
+    opts: { ifCardStepOpen?: boolean } = {},
+  ) {
+    const c = this.charges.get(commandId.toLowerCase());
+    if (!c) return null;
+    if (opts.ifCardStepOpen && c.cardStepEndedAt !== null) return null;
+    Object.assign(c, structuredClone(patch), { updatedAt: now });
+    return structuredClone(c);
+  }
+
+  async listOpenCardSteps(limit: number) {
+    return [...this.charges.values()]
+      .filter((c) => c.cardStepEndedAt === null)
+      .sort((a, b) => ms(a.createdAt) - ms(b.createdAt))
+      .slice(0, limit)
+      .map((c) => structuredClone(c));
+  }
+
+  async startCounts(input: {
+    now: string;
+    guestId: string;
+    clientHash: string | null;
+    peerId: string;
+    locationId: string;
+    evseUid: string | null;
+    connectorId: string | null;
+  }): Promise<GuestStartCounts> {
+    const t = ms(input.now);
+    const day = [...this.charges.values()].filter(
+      (c) => ms(c.createdAt) >= t - DAY,
+    );
+    const hour = day.filter((c) => ms(c.createdAt) >= t - HOUR);
+    const mine = (c: GuestCharge) => c.guestId === input.guestId;
+    const client = (c: GuestCharge) =>
+      input.clientHash !== null && c.clientHash === input.clientHash;
+    const failed = (c: GuestCharge) =>
+      c.endReason !== null && FAILED_STEP_REASONS.includes(c.endReason);
+    return {
+      guestHour: hour.filter(mine).length,
+      guestDay: day.filter(mine).length,
+      clientHour: hour.filter(client).length,
+      clientDay: day.filter(client).length,
+      connectorUnpaidHour: hour.filter((c) => {
+        const x = this.links.command?.(c.commandId);
+        return (
+          !!x &&
+          x.status === "hold_failed" &&
+          x.peerId === input.peerId &&
+          x.locationId === input.locationId &&
+          x.evseUid === input.evseUid &&
+          x.connectorId === input.connectorId
+        );
+      }).length,
+      totalHour: hour.length,
+      guestFailedDay: day.filter((c) => mine(c) && failed(c)).length,
+      clientFailedDay: day.filter((c) => client(c) && failed(c)).length,
+      declinesRecent: this.declineLog.filter((d) => ms(d.at) >= t - 15 * 60_000)
+        .length,
+    };
+  }
+
+  async recordDecline(commandId: string, now: string) {
+    const c = this.charges.get(commandId.toLowerCase());
+    if (!c) return null;
+    c.declines++;
+    c.updatedAt = now;
+    this.declineLog.push({ commandId: c.commandId, at: now });
+    return c.declines;
+  }
+
+  async blocked(subjects: { kind: GuestBlockKind; subject: string }[]) {
+    return this.blocks.some(
+      (b) =>
+        b.liftedAt === null &&
+        subjects.some((s) => s.kind === b.kind && s.subject === b.subject),
+    );
+  }
+
+  async block(input: {
+    kind: GuestBlockKind;
+    subject: string;
+    reason: GuestBlockReason;
+    paymentId: string | null;
+    actor: string;
+  }) {
+    if (await this.blocked([input])) return false;
+    this.blocks.push({ ...input, liftedAt: null });
+    return true;
+  }
+
+  async listTokensToEnd(limit: number) {
+    const finalCommand = [
+      "succeeded",
+      "failed",
+      "not_supported",
+      "timed_out",
+      "hold_failed",
+    ];
+    return [...this.charges.values()]
+      .filter((c) => {
+        if (!this.links.tokenActive?.(c.tokenId)) return false;
+        const p = this.links.paymentStatus?.(c.commandId);
+        if (p !== undefined)
+          return ["failed", "captured", "released", "expired"].includes(p);
+        const x = this.links.command?.(c.commandId);
+        return !!x && finalCommand.includes(x.status);
+      })
+      .sort((a, b) => ms(a.createdAt) - ms(b.createdAt))
+      .slice(0, limit)
+      .map((c) => c.commandId);
   }
 
   async getSettings() {
