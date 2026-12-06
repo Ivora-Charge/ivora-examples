@@ -22,6 +22,8 @@ export type ProblemRow = {
   peerId: string | null;
   evseUid: string | null;
   driverRef: string;
+  /** The guest charge a guest reported it from. */
+  commandId?: string | null;
   hasPhoto: boolean;
   resolvedBy: string | null;
   resolvedAt: string | null;
@@ -56,6 +58,7 @@ async function row(r: ProblemReport): Promise<ProblemRow> {
     peerId: key?.peerId ?? null,
     evseUid: r.evseUid,
     driverRef: r.driverRef,
+    commandId: r.commandId,
     hasPhoto: r.photoType !== null,
     resolvedBy: r.resolvedBy,
     resolvedAt: r.resolvedAt,

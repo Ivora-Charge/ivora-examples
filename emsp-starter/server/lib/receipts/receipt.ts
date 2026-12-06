@@ -14,7 +14,13 @@ export function receiptEmail(
   to: string,
   payment: Payment,
   cdr: Cdr,
-  options: { demo?: boolean } = {},
+  options: {
+    demo?: boolean;
+    /** Words for a shortfall other than the account's (a guest's, by its reason). */
+    shortfallNote?: string | null;
+    /** Lines after the notes (a guest's charge link). */
+    closing?: string[];
+  } = {},
 ): Email {
   const where = [
     cdr.cdr_location.name,
@@ -45,8 +51,10 @@ export function receiptEmail(
     notes.push("Nothing was charged: the hold on your card has been released.");
   if (payment.shortfallAmount)
     notes.push(
-      `The session cost more than the amount held on your card. Only ${charged} was charged; the rest is not charged automatically.`,
+      options.shortfallNote ??
+        `The session cost more than the amount held on your card. Only ${charged} was charged; the rest is not charged automatically.`,
     );
+  notes.push(...(options.closing ?? []));
   if (options.demo)
     notes.unshift(
       "Demo mode: this receipt was not sent and nothing was charged.",

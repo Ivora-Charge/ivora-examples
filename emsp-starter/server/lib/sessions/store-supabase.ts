@@ -385,6 +385,25 @@ export class SupabaseSessionStore implements SessionStore {
     );
   }
 
+  async costReporting(since: string) {
+    const rows = await this.rest<
+      {
+        peer_id: string;
+        country_code: string;
+        party_id: string;
+        sessions: number;
+        reported: number;
+      }[]
+    >("POST", "rpc/emsp_session_cost_reports", { p_since: since });
+    return rows.map((r) => ({
+      peerId: r.peer_id,
+      countryCode: r.country_code,
+      partyId: r.party_id,
+      sessions: r.sessions,
+      reported: r.reported,
+    }));
+  }
+
   async reconcile(q: ReconciliationQuery): Promise<ReconciliationRow[]> {
     const rows = await this.rest<ReconciliationDbRow[]>(
       "POST",

@@ -36,6 +36,10 @@ export const PAYMENT_STATUSES = [
 ] as const;
 export type PaymentStatus = (typeof PAYMENT_STATUSES)[number];
 
+/** True for a status a payment ends in. */
+export const isFinalPayment = (s: PaymentStatus) =>
+  s === "failed" || s === "captured" || s === "released" || s === "expired";
+
 export const REVIEW_REASONS = [
   /** The CDR is above what the hold allowed: the hold was captured, the rest is not. */
   "cdr_above_hold",
@@ -169,6 +173,12 @@ export type Payment = {
   limitAmount: number | null;
   /** Why the shortfall was charged to nobody, for guest payments. */
   shortfallReason: ShortfallReason | null;
+  /**
+   * When the payment entered its final status (the database sets it); null while it is
+   * pending or held, and on a database without the 202612050001 migration. Later writes
+   * (a refund, a review, the sweep's lookups) leave it.
+   */
+  settledAt: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -188,6 +198,7 @@ export type PaymentPatch = Partial<
     | "refundedAmount"
     | "settlementMode"
     | "limitAmount"
+    | "settledAt"
     | "createdAt"
     | "updatedAt"
   >
@@ -322,6 +333,25 @@ export interface PaymentStore {
   ): Promise<Payment[]>;
   listByDriver(driverRef: string, limit: number): Promise<Payment[]>;
   /**
+   * Guest payments made since `since`, newest first; with `borne`, only those with a
+   * part of the bill that was charged to nobody (a shortfall with its reason). None on
+   * a database without the guest migration.
+   */
+  listGuest(q: {
+    since: string;
+    borne?: boolean;
+    limit: number;
+  }): Promise<Payment[]>;
+  /**
+   * What the operator bore of guest bills, for the CDRs of a period: the grouping of
+   * reconcileCdrs (emsp_guest_shortfalls). None before the 202612050001 migration.
+   */
+  guestShortfalls(
+    query: ReconciliationQuery,
+  ): Promise<
+    { peerId: string; day: string; currency: string; amount: number }[]
+  >;
+  /**
    * Reserves a refund in one step: the refunds that are not failed, with this one, may
    * not exceed what was captured. The same request ID again returns its refund.
    */
@@ -403,6 +433,7 @@ export class MemoryPaymentStore implements PaymentStore {
       settlementMode: p.settlementMode ?? null,
       limitAmount: p.limitAmount ?? null,
       shortfallReason: null,
+      settledAt: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -449,7 +480,11 @@ export class MemoryPaymentStore implements PaymentStore {
     if (options.ifUnqueued && p.releaseAfter !== null) return null;
     if (options.ifReview !== undefined && p.review !== options.ifReview)
       return null;
+    const before = p.status;
     Object.assign(p, structuredClone(patch), { updatedAt: now });
+    // As the database's trigger (emsp_payments_settled_at).
+    if (!isFinalPayment(p.status)) p.settledAt = null;
+    else if (p.status !== before) p.settledAt = now;
     return structuredClone(p);
   }
 
@@ -515,6 +550,42 @@ export class MemoryPaymentStore implements PaymentStore {
 
   async listByDriver(driverRef: string, limit: number) {
     return this.list((p) => p.driverRef === driverRef, limit, true);
+  }
+
+  async listGuest(q: { since: string; borne?: boolean; limit: number }) {
+    return this.list(
+      (p) =>
+        p.settlementMode !== null &&
+        ms(p.createdAt) >= ms(q.since) &&
+        (!q.borne || p.shortfallReason !== null),
+      q.limit,
+      true,
+    );
+  }
+
+  /** The same figures as the database function emsp_guest_shortfalls. */
+  async guestShortfalls(q: ReconciliationQuery) {
+    const rows = new Map<
+      string,
+      { peerId: string; day: string; currency: string; amount: number }
+    >();
+    for (const c of this.cdrs()) {
+      if (c.cdr.credit || !inRange(c.cdr.start_date_time, q)) continue;
+      if (q.peerId && c.peerId !== q.peerId) continue;
+      const p = [...this.payments.values()].find((x) => x.cdrId === c.id);
+      if (!p?.shortfallReason || !p.shortfallAmount) continue;
+      const day = utcDay(c.cdr.start_date_time);
+      const key = JSON.stringify([c.peerId, day, c.cdr.currency]);
+      const row = rows.get(key) ?? {
+        peerId: c.peerId,
+        day,
+        currency: c.cdr.currency,
+        amount: 0,
+      };
+      row.amount += p.shortfallAmount;
+      rows.set(key, row);
+    }
+    return [...rows.values()];
   }
 
   async reserveRefund(input: {

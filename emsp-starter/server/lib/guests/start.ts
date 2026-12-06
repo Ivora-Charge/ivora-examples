@@ -37,6 +37,7 @@ import { config } from "@/lib/server/config";
 import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
 import { GUEST_LIMITS, limitRefusal } from "./limits";
+import { sendFirstLinkEmail } from "./email";
 import { guestPrice, priceShown } from "./price";
 import { guestRef, isUuid } from "./ref";
 import { keyedHash } from "./secret";
@@ -921,6 +922,8 @@ async function carryOn(
       { ifCardStepOpen: true },
     )
     .catch(() => null);
+  // An address typed before the card gets the link, now that the hold exists.
+  await sendFirstLinkEmail(c.id, deps);
   return "started";
 }
 

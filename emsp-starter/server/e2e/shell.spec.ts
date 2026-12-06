@@ -111,10 +111,12 @@ test("the menu reaches every place: a rail on desktop, a tab bar and More on a p
     ["Peers", "Peers"],
     ["Sessions", "Sessions"],
     ["Problems", "Problems"],
+    ["Guest support", "Guest support"],
     ["Payments", "Payments"],
     ["Reconciliation", "Reconciliation"],
     ["Drivers", "Drivers"],
     ["Tokens", "Tokens"],
+    ["Settings", "Guest charging"],
     ["Account", "Sign in"],
     ["Setup", "Get this network live"],
   ];

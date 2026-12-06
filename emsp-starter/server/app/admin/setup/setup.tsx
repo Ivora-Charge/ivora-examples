@@ -21,6 +21,7 @@ import {
   type GeneratedSetting,
 } from "@/lib/setup/generate";
 import { Generator } from "./generate";
+import { GuestHealth } from "../settings/guest-health";
 
 /**
  * What every visitor's page carries: the mode, which the banner shows, and two
@@ -996,7 +997,13 @@ function Stops({ facts }: { facts: SetupFacts }) {
     if (health) document.title = document.title.replace(/^Setup\b/, "Health");
   }, [health]);
 
-  if (s) return <StatusView facts={facts} status={s} />;
+  if (s)
+    return (
+      <>
+        <StatusView facts={facts} status={s} />
+        <GuestHealth />
+      </>
+    );
   return (
     <>
       <Head crumbs={["Setup"]} title="Get this network live" />

@@ -10,6 +10,9 @@ import {
 import {
   LIMIT_MULTIPLE_DEFAULT,
   type Guest,
+  type GuestBlock,
+  type GuestEmailClaim,
+  type GuestEmailOutcome,
   type GuestBlockKind,
   type GuestBlockReason,
   type GuestCharge,
@@ -45,6 +48,9 @@ type ChargeRow = {
   email: string | null;
   email_sends: number;
   link_version: number;
+  /** Absent before 202612050001. */
+  link_off?: boolean;
+  problem_reports?: number;
   price_shown: Record<string, unknown> | null;
   consent_at: string | null;
   card_step_id: string | null;
@@ -58,6 +64,17 @@ type ChargeRow = {
   agreed_max_rest: number | string | null;
   created_at: string;
   updated_at: string;
+};
+
+type BlockRow = {
+  id: string;
+  kind: GuestBlockKind;
+  subject: string;
+  reason: GuestBlockReason;
+  payment_id: string | null;
+  actor: string;
+  created_at: string;
+  lifted_at: string | null;
 };
 
 type SettingsRow = {
@@ -110,6 +127,8 @@ const charge = (r: ChargeRow): GuestCharge => ({
   email: r.email,
   emailSends: r.email_sends,
   linkVersion: r.link_version,
+  linkOff: r.link_off ?? false,
+  problemReports: r.problem_reports ?? 0,
   priceShown: r.price_shown,
   consentAt: isoOrNull(r.consent_at),
   cardStepId: r.card_step_id,
@@ -123,6 +142,17 @@ const charge = (r: ChargeRow): GuestCharge => ({
   agreedMaxRest: r.agreed_max_rest === null ? null : Number(r.agreed_max_rest),
   createdAt: iso(r.created_at),
   updatedAt: iso(r.updated_at),
+});
+
+const block = (r: BlockRow): GuestBlock => ({
+  id: r.id,
+  kind: r.kind,
+  subject: r.subject,
+  reason: r.reason,
+  paymentId: r.payment_id,
+  actor: r.actor,
+  createdAt: iso(r.created_at),
+  liftedAt: isoOrNull(r.lifted_at),
 });
 
 const settings = (r: SettingsRow): GuestSettings => ({
@@ -393,6 +423,84 @@ export class SupabaseGuestStore implements GuestStore {
       },
     );
     return !!r?.created;
+  }
+
+  async listBlocks(limit: number) {
+    const rows = await this.rest<BlockRow[]>(
+      "GET",
+      `emsp_guest_blocks?lifted_at=is.null&select=*&order=created_at.asc&limit=${limit}`,
+    );
+    return rows.map(block);
+  }
+
+  async liftBlock(id: string, actor: string, now: string) {
+    const [row] = await this.rest<BlockRow[]>(
+      "PATCH",
+      `emsp_guest_blocks?id=${eq(id)}&lifted_at=is.null&select=*`,
+      { lifted_at: now, lifted_by: actor },
+      "return=representation",
+    );
+    return row ? block(row) : null;
+  }
+
+  async setEmail(commandId: string, email: string, now: string) {
+    const [row] = await this.rest<ChargeRow[]>(
+      "PATCH",
+      `emsp_guest_charges?command_id=${eq(commandId.toLowerCase())}&select=*`,
+      { email, updated_at: now },
+      "return=representation",
+    );
+    return row ? charge(row) : null;
+  }
+
+  async changeLink(
+    commandId: string,
+    expectedVersion: number,
+    off: boolean,
+    now: string,
+  ) {
+    const [row] = await this.rest<ChargeRow[]>(
+      "PATCH",
+      `emsp_guest_charges?command_id=${eq(commandId.toLowerCase())}&link_version=eq.${Math.floor(expectedVersion)}&select=*`,
+      { link_version: expectedVersion + 1, link_off: off, updated_at: now },
+      "return=representation",
+    );
+    return row ? charge(row) : null;
+  }
+
+  async claimEmail(q: GuestEmailClaim): Promise<GuestEmailOutcome> {
+    const [r] = await this.rest<{ outcome: GuestEmailOutcome }[]>(
+      "POST",
+      "rpc/emsp_guest_claim_email",
+      {
+        p_command_id: q.commandId.toLowerCase(),
+        p_kind: q.kind,
+        p_address_hash: q.addressHash,
+        p_now: q.now,
+        p_per_charge: q.perCharge,
+        p_per_address: q.perAddress,
+        p_total: q.total,
+      },
+    );
+    if (!r) throw new Error("Database request failed: emsp_guest_claim_email");
+    return r.outcome;
+  }
+
+  async claimReport(commandId: string, max: number, now: string) {
+    const [r] = await this.rest<{ claimed: boolean }[]>(
+      "POST",
+      "rpc/emsp_guest_claim_report",
+      { p_command_id: commandId.toLowerCase(), p_max: max, p_now: now },
+    );
+    return !!r?.claimed;
+  }
+
+  async listChargesBetween(from: string, to: string, limit: number) {
+    const rows = await this.rest<ChargeRow[]>(
+      "GET",
+      `emsp_guest_charges?created_at=gte.${encodeURIComponent(from)}&created_at=lt.${encodeURIComponent(to)}&select=*&order=created_at.desc&limit=${limit}`,
+    );
+    return rows.map(charge);
   }
 
   async listTokensToEnd(limit: number) {

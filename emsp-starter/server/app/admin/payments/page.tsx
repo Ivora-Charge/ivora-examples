@@ -17,11 +17,12 @@ export default async function PaymentsPage({
   searchParams: Promise<{
     find?: string | string[];
     driver?: string | string[];
+    borne?: string | string[];
   }>;
 }) {
   // A link from another page names the payment (a flagged one on Reconciliation) or
   // the driver (a driver's page).
-  const { find, driver } = await searchParams;
+  const { find, driver, borne } = await searchParams;
   // Whether the key is set, never the key; and only for an admin signed in by email.
   const stripeSet = await forEmailAdmin(() => Boolean(config.stripeSecretKey));
   return (
@@ -37,6 +38,7 @@ export default async function PaymentsPage({
           stripeSet={stripeSet}
           find={typeof find === "string" && ID.test(find) ? find : undefined}
           driver={isDriverReference(driver) ? driver : undefined}
+          borne={borne === "1"}
         />
       </Gated>
     </>

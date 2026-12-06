@@ -23,7 +23,10 @@ import type { ReconciliationRow, SessionStore } from "@/lib/sessions/store";
 type PaymentSide = Omit<
   PaymentReconciliationRow,
   "peerId" | "day" | "currency"
->;
+> & {
+  /** What the operator bore of guest bills (their shortfall), in minor units. */
+  borneAmount: number;
+};
 
 export type ReconciledDay = ReconciliationRow & PaymentSide;
 
@@ -57,6 +60,7 @@ const NO_PAYMENTS: PaymentSide = {
   refundedAmount: 0,
   amountMismatches: 0,
   amountMismatchIds: [],
+  borneAmount: 0,
 };
 
 const dayKey = (r: { peerId: string; day: string; currency: string }) =>
@@ -90,6 +94,7 @@ const PAYMENT_NUMBERS = [
   "capturedAmount",
   "refundedAmount",
   "amountMismatches",
+  "borneAmount",
 ] as const;
 
 /** Reconciliation of the UTC days `from` to `to`, inclusive; optionally one peer. */
@@ -99,21 +104,36 @@ export async function reconcileWithPayments(
 ): Promise<ReconciliationReport> {
   // Validates the days (ReconciliationError) before anything else is read.
   const base: Reconciliation = await reconcile(input, deps);
-  const paid = await deps.payments.reconcileCdrs({
+  const range = {
     from: `${base.from}T00:00:00.000Z`,
     to: new Date(Date.parse(`${base.to}T00:00:00Z`) + 86_400_000).toISOString(),
     peerId: input.peerId,
-  });
+  };
+  const paid = await deps.payments.reconcileCdrs(range);
+  const borne = new Map(
+    (await deps.payments.guestShortfalls(range)).map((r) => [
+      dayKey(r),
+      r.amount,
+    ]),
+  );
   const byKey = new Map(paid.map((p) => [dayKey(p), p]));
   const days: ReconciledDay[] = base.days.map((d) => {
     const p = byKey.get(dayKey(d));
     byKey.delete(dayKey(d));
-    return { ...d, ...(p ? paymentSide(p) : NO_PAYMENTS) };
+    return {
+      ...d,
+      ...(p ? paymentSide(p) : NO_PAYMENTS),
+      borneAmount: borne.get(dayKey(d)) ?? 0,
+    };
   });
   // Every CDR group is in `base` already; anything left is a CDR that arrived between
   // the two reads. Keep it rather than drop money.
   for (const p of byKey.values())
-    days.push({ ...emptyDay(p), ...paymentSide(p) });
+    days.push({
+      ...emptyDay(p),
+      ...paymentSide(p),
+      borneAmount: borne.get(dayKey(p)) ?? 0,
+    });
 
   const totals = new Map<string, ReconciledTotal>();
   const totalOf = (t: ReconciliationTotal): ReconciledTotal => ({
@@ -124,6 +144,7 @@ export async function reconcileWithPayments(
     capturedAmount: 0,
     refundedAmount: 0,
     amountMismatches: 0,
+    borneAmount: 0,
     mismatches: 0,
   });
   for (const t of base.totals) totals.set(totalKey(t), totalOf(t));
@@ -146,7 +167,9 @@ export async function reconcileWithPayments(
   return { from: base.from, to: base.to, days, totals: [...totals.values()] };
 }
 
-function paymentSide(p: PaymentReconciliationRow): PaymentSide {
+function paymentSide(
+  p: PaymentReconciliationRow,
+): Omit<PaymentSide, "borneAmount"> {
   const { peerId: _p, day: _d, currency: _c, ...side } = p;
   return side;
 }
@@ -240,6 +263,8 @@ export const CSV_COLUMNS = [
   "cdrs_currency_mismatch_ids",
   "cdrs_unpaid_ids",
   "amount_mismatch_payment_ids",
+  // Added last, so a reader of the columns before it is not moved.
+  "guest_shortfall_borne",
 ] as const;
 
 /** The days of a report as CSV (RFC 4180, CRLF line ends), one row per peer, day and currency. */
@@ -282,6 +307,7 @@ export function reconciliationCsv(
       d.cdrsCurrencyMismatchIds.join(" "),
       d.cdrsUnpaidIds.join(" "),
       d.amountMismatchIds.join(" "),
+      money(d.borneAmount),
     ];
     // Our own decimals stay numbers, a credit CDR's negative total too; any other text
     // goes through csvCell.

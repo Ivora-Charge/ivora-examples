@@ -25,6 +25,8 @@ export type Place =
   | "Peers"
   | "Sessions"
   | "Problems"
+  | "Guest support"
+  | "Settings"
   | "Payments"
   | "Reconciliation"
   | "Drivers"

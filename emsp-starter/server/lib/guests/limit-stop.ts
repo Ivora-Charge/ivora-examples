@@ -6,6 +6,7 @@ import type { Payment } from "@/lib/payments/store";
 import type { StoredSession } from "@/lib/sessions/store";
 import { logText } from "@/lib/server/log-error";
 import { guestCommandDeps, type GuestStartDeps } from "./deps";
+import { HOLD_LIMIT_REASON, SESSION_LIMIT_REASON } from "./reasons";
 import { estimateCost } from "./price";
 import { isGuestRef } from "./ref";
 import { A7_RULE, STOP_AT_PERCENT } from "./wording";
@@ -35,8 +36,7 @@ import { A7_RULE, STOP_AT_PERCENT } from "./wording";
 export const SESSION_MAX_MS = 24 * 60 * 60_000;
 export const STOP_REPEAT_MS = 5 * 60_000;
 export const STOP_TRIES = 3;
-export const HOLD_LIMIT_REASON = "hold_limit_reached";
-export const SESSION_LIMIT_REASON = "session_limit_reached";
+export { HOLD_LIMIT_REASON, SESSION_LIMIT_REASON };
 export const NOT_STOPPED_ERROR =
   "The session did not stop after three stop requests";
 
