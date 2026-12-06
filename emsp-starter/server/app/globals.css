@@ -1552,3 +1552,16 @@ button.item .h3 {
 .data .c-main .mono {
   overflow-wrap: anywhere;
 }
+
+/* A group of choices that reads as part of its form, without the browser's frame. */
+fieldset.plain {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+fieldset.plain legend {
+  padding: 0;
+  margin-bottom: 0.5rem;
+  font-weight: 600;
+}

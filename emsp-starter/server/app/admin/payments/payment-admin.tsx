@@ -7,7 +7,9 @@ import { useAdmin } from "../ui/admin-context";
 import { Icon, Result, State, Tile, utc } from "../ui/kit";
 import { ActionForm, ConfirmButton } from "../ui/parts";
 import { fields, useAction, useList } from "../ui/use-action";
+import { SHORTFALL_TEXT } from "../settings/names";
 import {
+  borneAction,
   decideAction,
   driverPaymentsAction,
   leftBehindAction,
@@ -624,11 +626,103 @@ function DriverPayments({ driver }: { driver?: string }) {
   );
 }
 
+/** What the operator bore of guest bills: a filter on shortfalls, with totals. */
+export function BorneByYou({ open: openAtOnce }: { open?: boolean }) {
+  const { signedIn } = useAdmin();
+  const list = useAction(borneAction);
+  const [open, setOpen] = useState<string | null>(null);
+  const { run } = list;
+  useEffect(() => {
+    if (signedIn && openAtOnce) void run(fields({ days: "30" }));
+  }, [signedIn, openAtOnce, run]);
+  const payments = list.state.ok ? (list.state.payments ?? []) : [];
+  const opened = payments.find((p) => p.id === open);
+  return (
+    <section className="stack" aria-labelledby="borne-h">
+      <h2 id="borne-h">Borne by you</h2>
+      <ActionForm
+        className="card form"
+        onSend={async (form) => {
+          setOpen(null);
+          await run(form);
+        }}
+      >
+        <p className="small muted">
+          Parts of guests&apos; bills that were charged to nobody, and why.
+        </p>
+        <div className="field">
+          <label htmlFor="borne-days">Period</label>
+          <select id="borne-days" name="days" defaultValue="30">
+            <option value="30">Last 30 days</option>
+            <option value="90">Last 90 days</option>
+            <option value="365">Last 365 days</option>
+          </select>
+        </div>
+        <div>
+          <button className="btn ghost sm" type="submit">
+            Show what you bore
+          </button>
+        </div>
+      </ActionForm>
+      {list.state.ok === false && <Result state={list.state} />}
+      {list.state.ok && (
+        <p className="muted small" role="status">
+          {list.state.message}
+        </p>
+      )}
+      {!!list.state.borne?.length && (
+        <dl className="facts small" aria-label="Totals borne">
+          {list.state.borne.map((b) => (
+            <div
+              key={`${b.currency}-${b.reason}`}
+              style={{ display: "contents" }}
+            >
+              <dt>{SHORTFALL_TEXT[b.reason]}</dt>
+              <dd>
+                {formatMinorAmount(b.amount, b.currency)} ({b.payments})
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {payments.length > 0 && (
+        <ul className="stack tight">
+          {payments.map((p) => (
+            <li key={p.id} className="card row between">
+              <span className="small">
+                <span className="mono">{p.id}</span>, {utc(p.createdAt)}:{" "}
+                {formatMinorAmount(
+                  p.shortfallAmount ?? 0,
+                  p.shortfallReason === "hold_expired"
+                    ? (p.cdrCurrency ?? p.currency)
+                    : p.currency,
+                )}
+                {p.shortfallReason && `, ${SHORTFALL_TEXT[p.shortfallReason]}`}
+              </span>
+              <button
+                className="btn ghost sm"
+                type="button"
+                aria-expanded={open === p.id}
+                onClick={() => setOpen(open === p.id ? null : p.id)}
+              >
+                {open === p.id ? "Close" : "Open"}
+                <span className="sr"> payment {p.id}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {opened && <PaymentPanel key={opened.id} payment={opened} />}
+    </section>
+  );
+}
+
 export function PaymentAdmin({
   demo,
   stripeSet,
   find,
   driver,
+  borne,
 }: {
   demo: boolean;
   /**
@@ -640,6 +734,8 @@ export function PaymentAdmin({
   find?: string;
   /** A driver reference whose payments are listed at once (from a link). */
   driver?: string;
+  /** "Borne by you" is listed at once (from Settings). */
+  borne?: boolean;
 }) {
   return (
     <div className="stack">
@@ -669,9 +765,11 @@ export function PaymentAdmin({
       )}
       {/* A driver named in the address is what was asked for: first. */}
       {driver && <DriverPayments key={driver} driver={driver} />}
+      {borne && <BorneByYou open />}
       <ReviewList />
       <FindPayment find={find} />
       {!driver && <DriverPayments />}
+      {!borne && <BorneByYou />}
       <LeftBehind />
     </div>
   );

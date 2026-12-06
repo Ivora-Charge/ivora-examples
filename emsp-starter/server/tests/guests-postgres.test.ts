@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
 import { SupabaseGuestStore } from "@/lib/guests/store-supabase";
+import { SupabaseDriverAppStore } from "@/lib/driver-app/store-supabase";
+import { SupabaseSessionStore } from "@/lib/sessions/store-supabase";
 import { hashGuestSecret, newGuestSecret } from "@/lib/guests/secret";
 import { SupabasePaymentStore } from "@/lib/payments/store-supabase";
 import { saveGuestSettings } from "@/lib/guests/settings";
@@ -1417,5 +1419,281 @@ describe("the guest start's functions (migration 202612040001)", () => {
       ])
         await expect(asRole(db, role, () => db.query(sql))).rejects.toThrow();
     }
+  });
+});
+
+describe("after the start (migration 202612050001)", () => {
+  const rest = () => pgliteRest(db);
+  const payStore = () =>
+    new SupabasePaymentStore("https://db.example.test", "key", rest());
+  const at = (daysAgo: number) =>
+    new Date(Date.now() - daysAgo * 86_400_000).toISOString();
+
+  async function newGuestRow(createdDaysAgo = 60) {
+    const g = await guests.createGuest({
+      secretHash: hashGuestSecret(newGuestSecret()),
+      clientHash: null,
+      now: at(createdDaysAgo),
+    });
+    return g.id;
+  }
+
+  it("stamps settled_at when a payment enters a final status, and later writes leave it", async () => {
+    const g = await newGuestRow();
+    const { paymentId } = await guestStart(g, { payment: "held" });
+    const store = payStore();
+    expect((await store.get(paymentId!))!.settledAt).toBeNull();
+    const settled = at(40);
+    const done = await store.transition(
+      paymentId!,
+      ["held"],
+      { status: "captured", capturedAmount: 1800 },
+      settled,
+    );
+    expect(done!.settledAt).toBe(settled);
+    // The sweep's hourly write, a review closed, a refund: none moves it.
+    const later = await store.transition(
+      paymentId!,
+      ["captured"],
+      { error: "looked up" },
+      new Date().toISOString(),
+    );
+    expect(later!.settledAt).toBe(settled);
+    expect(later!.updatedAt).not.toBe(settled);
+  });
+
+  it("retention counts 30 days from settlement though the sweep keeps writing the payment", async () => {
+    // Two guests with a settled charge 40 and 20 days old, each also with a payment
+    // the sweep wrote an hour ago (an unreviewed hold_unknown).
+    const make = async (settledDaysAgo: number) => {
+      const g = await newGuestRow();
+      for (const payment of ["captured", "expired"]) {
+        const { commandId, paymentId } = await guestStart(g, {
+          payment,
+          paymentUpdatedAt: at(settledDaysAgo),
+          commandUpdatedAt: at(settledDaysAgo),
+        });
+        await addCharge({ commandId, guestId: g }, at(settledDaysAgo));
+        if (payment === "expired")
+          await db.query(
+            "update public.emsp_payments set review = 'hold_unknown', updated_at = $2 where id = $1",
+            [paymentId, at(1 / 24)],
+          );
+      }
+      return g;
+    };
+    const old = await make(40);
+    const recent = await make(20);
+    await retention();
+    expect((await guests.getGuest(old))!.secretClearedAt).not.toBeNull();
+    expect((await guests.getGuest(recent))!.secretHash).not.toBeNull();
+  });
+
+  it("clears the email 30 days after settlement, not after the last write, and keeps it before", async () => {
+    const make = async (settledDaysAgo: number) => {
+      const g = await newGuestRow();
+      const { commandId, paymentId } = await guestStart(g, {
+        payment: "captured",
+        paymentUpdatedAt: at(settledDaysAgo),
+        commandUpdatedAt: at(settledDaysAgo),
+      });
+      await addCharge(
+        { commandId, guestId: g, email: "driver@example.com" },
+        at(settledDaysAgo),
+      );
+      await db.query(
+        "update public.emsp_payments set updated_at = now() where id = $1",
+        [paymentId],
+      );
+      return commandId;
+    };
+    const old = await make(31);
+    const recent = await make(29);
+    await retention();
+    expect((await guests.getChargeById(old))!.email).toBeNull();
+    expect((await guests.getChargeById(recent))!.email).toBe(
+      "driver@example.com",
+    );
+  });
+
+  async function chargeRow() {
+    const g = await newGuestRow(0);
+    const { commandId } = await guestStart(g, { payment: "held" });
+    await addCharge({ commandId, guestId: g }, at(0));
+    return commandId;
+  }
+
+  it("claims emails within the caps: per charge, per address a day, in total an hour", async () => {
+    await db.query("delete from public.emsp_guest_emails");
+    const a = await chargeRow();
+    const b = await chargeRow();
+    const claim = (
+      commandId: string,
+      address: string,
+      o: Partial<{ kind: "link" | "copy"; total: number; now: string }> = {},
+    ) =>
+      guests.claimEmail({
+        commandId,
+        kind: o.kind ?? "link",
+        addressHash: address.padEnd(20, "x"),
+        now: o.now ?? new Date().toISOString(),
+        perCharge: 2,
+        perAddress: 3,
+        total: o.total ?? 50,
+      });
+    expect(await claim(a, "one")).toBe("ok");
+    expect(await claim(a, "one")).toBe("ok");
+    expect(await claim(a, "two")).toBe("charge");
+    expect((await guests.getChargeById(a))!.emailSends).toBe(2);
+    expect(await claim(b, "one")).toBe("ok");
+    expect(await claim(b, "one")).toBe("address");
+    expect(await claim(b, "two", { total: 3 })).toBe("total");
+    // Another kind is counted apart, per charge in the last day.
+    expect(await claim(a, "one", { kind: "copy" })).toBe("ok");
+    expect(await claim(a, "one", { kind: "copy" })).toBe("ok");
+    expect(await claim(a, "one", { kind: "copy" })).toBe("charge");
+    // The link emails of a charge are counted for good; the log only for a day.
+    const nextWeek = at(-7);
+    expect(await claim(a, "one", { now: nextWeek })).toBe("charge");
+    expect(await claim(a, "one", { kind: "copy", now: nextWeek })).toBe("ok");
+    expect(await claim(randomUUID(), "one")).toBe("not_found");
+  });
+
+  it("counts at most the reports a charge may have, and changes a link only at its version", async () => {
+    const a = await chargeRow();
+    const now = new Date().toISOString();
+    for (let i = 0; i < 3; i++)
+      expect(await guests.claimReport(a, 3, now)).toBe(true);
+    expect(await guests.claimReport(a, 3, now)).toBe(false);
+    expect((await guests.getChargeById(a))!.problemReports).toBe(3);
+    expect(await guests.changeLink(a, 1, true, now)).toMatchObject({
+      linkVersion: 2,
+      linkOff: true,
+    });
+    expect(await guests.changeLink(a, 1, false, now)).toBeNull();
+    expect(await guests.setEmail(a, "a@example.com", now)).toMatchObject({
+      email: "a@example.com",
+    });
+    expect(
+      (await guests.listChargesBetween(at(1), at(-1), 500)).map(
+        (c) => c.commandId,
+      ),
+    ).toContain(a);
+  });
+
+  it("keeps a guest report's charge, and takes an account report as before", async () => {
+    const a = await chargeRow();
+    const store = new SupabaseDriverAppStore(
+      "https://db.example.test",
+      "key",
+      rest(),
+    );
+    const base = {
+      locationId: "loc",
+      evseUid: null,
+      category: "other" as const,
+      message: "Broken",
+      photoType: null,
+      photoBase64: null,
+    };
+    const guest = await store.addReport(
+      { ...base, driverRef: `guest:${randomUUID()}`, commandId: a },
+      new Date().toISOString(),
+    );
+    const account = await store.addReport(
+      { ...base, driverRef: randomUUID() },
+      new Date().toISOString(),
+    );
+    const listed = await store.listReports({ limit: 100 });
+    expect(listed.find((r) => r.id === guest.id)!.commandId).toBe(a);
+    expect(listed.find((r) => r.id === account.id)!.commandId).toBeNull();
+  });
+
+  it("lists and lifts blocks", async () => {
+    const subject = randomUUID().replace(/-/g, "");
+    await guests.block({
+      kind: "card",
+      subject,
+      reason: "admin",
+      paymentId: null,
+      actor: "admin:x",
+    });
+    const mine = (await guests.listBlocks(500)).find(
+      (b) => b.subject === subject,
+    )!;
+    const now = new Date().toISOString();
+    expect(await guests.liftBlock(mine.id, "admin:y", now)).toMatchObject({
+      liftedAt: now,
+    });
+    expect(await guests.liftBlock(mine.id, "admin:y", now)).toBeNull();
+    expect(await guests.blocked([{ kind: "card", subject }])).toBe(false);
+  });
+
+  it("reads guest payments, shortfalls and the running cost by operator; only the service role may", async () => {
+    const g = await newGuestRow(0);
+    const { commandId, paymentId } = await guestStart(g, { payment: "held" });
+    const {
+      rows: [cdr],
+    } = await db.query<{ id: string }>(
+      `insert into public.emsp_cdrs
+         (peer_id, country_code, party_id, cdr_id, data, start_date_time, end_date_time,
+          currency, total_energy_e4, total_cost_excl_vat_e4, last_updated, command_id, source)
+       values ($1, 'NL', 'CPO', $2, '{}', now(), now(), 'EUR', 0, 0, now(), $3, 'push')
+       returning id`,
+      [PEER, `cdr-${randomUUID().slice(0, 20)}`, commandId],
+    );
+    await db.query(
+      `update public.emsp_payments
+       set settlement_mode = 'cover_rest', limit_amount = 7500, cdr_id = $2,
+           shortfall_amount = 500, shortfall_reason = 'covered'
+       where id = $1`,
+      [paymentId, cdr.id],
+    );
+    await db.query(
+      `insert into public.emsp_sessions
+         (peer_id, country_code, party_id, session_id, data, start_date_time, status,
+          kwh_e4, currency, last_updated)
+       values ($1, 'NL', 'CPO', $2, '{"total_cost":{"excl_vat":1}}', now(), 'ACTIVE',
+          0, 'EUR', now())`,
+      [PEER, `s-${randomUUID().slice(0, 20)}`],
+    );
+    const store = payStore();
+    const borne = await store.listGuest({
+      since: at(1),
+      borne: true,
+      limit: 100,
+    });
+    expect(borne.map((p) => p.id)).toContain(paymentId);
+    const range = { from: at(30), to: at(-1) };
+    expect(await store.guestShortfalls(range)).toEqual([
+      {
+        peerId: PEER,
+        day: new Date().toISOString().slice(0, 10),
+        currency: "EUR",
+        amount: 500,
+      },
+    ]);
+    const sessions = new SupabaseSessionStore(
+      "https://db.example.test",
+      "key",
+      rest(),
+    );
+    expect(await sessions.costReporting(at(30))).toContainEqual(
+      expect.objectContaining({
+        peerId: PEER,
+        countryCode: "NL",
+        partyId: "CPO",
+      }),
+    );
+    for (const call of [
+      "select * from public.emsp_guest_emails",
+      "select * from public.emsp_guest_shortfalls(now(), now(), null)",
+      "select * from public.emsp_session_cost_reports(now())",
+      `select * from public.emsp_guest_claim_report('${commandId}', 3, now())`,
+    ])
+      for (const role of ["anon", "authenticated"] as const)
+        await expect(asRole(db, role, () => db.query(call))).rejects.toThrow(
+          /permission denied/,
+        );
   });
 });

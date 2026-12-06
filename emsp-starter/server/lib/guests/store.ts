@@ -49,6 +49,10 @@ export type GuestCharge = {
   email: string | null;
   emailSends: number;
   linkVersion: number;
+  /** "Turn the link off": no link works until the guest asks for a new one. */
+  linkOff: boolean;
+  /** Problems reported from this charge. */
+  problemReports: number;
   priceShown: Record<string, unknown> | null;
   consentAt: string | null;
   cardStepId: string | null;
@@ -114,6 +118,41 @@ export type GuestStartCounts = {
 export type GuestBlockReason =
   "admin" | "above_hold" | "rest_refused" | "dispute";
 export type GuestBlockKind = "card" | "client" | "guest";
+
+export type GuestBlock = {
+  id: string;
+  kind: GuestBlockKind;
+  /** A keyed hash (card, client) or the guest's ID. */
+  subject: string;
+  reason: GuestBlockReason;
+  paymentId: string | null;
+  actor: string;
+  createdAt: string;
+  liftedAt: string | null;
+};
+
+/**
+ * Whose count an email is claimed against (emsp_guest_claim_email): a link email, a
+ * copy of the receipt, or one an admin sends.
+ */
+export type GuestEmailKind = "link" | "copy" | "support";
+
+export type GuestEmailClaim = {
+  commandId: string;
+  kind: GuestEmailKind;
+  /** The keyed hash of the address. */
+  addressHash: string;
+  now: string;
+  /** For `link`: over the charge's life. Else in the last day. */
+  perCharge: number;
+  /** In the last day, within the kind. */
+  perAddress: number;
+  /** In the last hour, within the kind. */
+  total: number;
+};
+
+export type GuestEmailOutcome =
+  "ok" | "charge" | "address" | "total" | "not_found";
 
 /** The end reasons of a card step that count as declined or abandoned. */
 export const FAILED_STEP_REASONS = ["card_declined", "card_step_expired"];
@@ -245,6 +284,36 @@ export interface GuestStore {
     paymentId: string | null;
     actor: string;
   }): Promise<boolean>;
+  /** The blocks in force, oldest first. */
+  listBlocks(limit: number): Promise<GuestBlock[]>;
+  /** Lifts a block in force; null when there is none with this ID. */
+  liftBlock(id: string, actor: string, now: string): Promise<GuestBlock | null>;
+  /** Saves the charge's email address (typed by its guest); null for no such charge. */
+  setEmail(
+    commandId: string,
+    email: string,
+    now: string,
+  ): Promise<GuestCharge | null>;
+  /**
+   * Raises the charge's link version (every older link stops) and sets whether the link
+   * is off, only while the version is still `expectedVersion`. Null otherwise.
+   */
+  changeLink(
+    commandId: string,
+    expectedVersion: number,
+    off: boolean,
+    now: string,
+  ): Promise<GuestCharge | null>;
+  /** Claims one email before it is sent: the caps, counted in one step. */
+  claimEmail(claim: GuestEmailClaim): Promise<GuestEmailOutcome>;
+  /** Counts one problem report against a charge; false once it has had `max`. */
+  claimReport(commandId: string, max: number, now: string): Promise<boolean>;
+  /** Charges made in [from, to), newest first. */
+  listChargesBetween(
+    from: string,
+    to: string,
+    limit: number,
+  ): Promise<GuestCharge[]>;
   /** Charges whose token is still active though the charge is final (command IDs). */
   listTokensToEnd(limit: number): Promise<string[]>;
 
@@ -297,13 +366,12 @@ export class MemoryGuestStore implements GuestStore {
   retentionRanAt: string | null = null;
   /** The audit rows saveSettings wrote, for tests. */
   readonly audits: { actor: string; from: unknown; to: unknown }[] = [];
-  readonly blocks: {
-    kind: GuestBlockKind;
-    subject: string;
-    reason: GuestBlockReason;
-    paymentId: string | null;
-    actor: string;
-    liftedAt: string | null;
+  readonly blocks: (GuestBlock & { liftedBy: string | null })[] = [];
+  readonly emailLog: {
+    commandId: string;
+    kind: GuestEmailKind;
+    addressHash: string;
+    at: string;
   }[] = [];
   readonly declineLog: { commandId: string; at: string }[] = [];
   links: MemoryGuestLinks = {};
@@ -375,6 +443,8 @@ export class MemoryGuestStore implements GuestStore {
       email: c.email ?? null,
       emailSends: 0,
       linkVersion: 1,
+      linkOff: false,
+      problemReports: 0,
       priceShown: c.priceShown ?? null,
       consentAt: c.consentAt ?? null,
       cardStepId: null,
@@ -518,8 +588,97 @@ export class MemoryGuestStore implements GuestStore {
     actor: string;
   }) {
     if (await this.blocked([input])) return false;
-    this.blocks.push({ ...input, liftedAt: null });
+    this.blocks.push({
+      ...input,
+      id: randomUUID(),
+      createdAt: new Date().toISOString(),
+      liftedAt: null,
+      liftedBy: null,
+    });
     return true;
+  }
+
+  async listBlocks(limit: number) {
+    return this.blocks
+      .filter((b) => b.liftedAt === null)
+      .slice(0, limit)
+      .map(({ liftedBy: _by, ...b }) => ({ ...b }));
+  }
+
+  async liftBlock(id: string, actor: string, now: string) {
+    const b = this.blocks.find((x) => x.id === id && x.liftedAt === null);
+    if (!b) return null;
+    Object.assign(b, { liftedAt: now, liftedBy: actor });
+    const { liftedBy: _by, ...rest } = b;
+    return { ...rest };
+  }
+
+  async setEmail(commandId: string, email: string, now: string) {
+    const c = this.charges.get(commandId.toLowerCase());
+    if (!c) return null;
+    Object.assign(c, { email, updatedAt: now });
+    return structuredClone(c);
+  }
+
+  async changeLink(
+    commandId: string,
+    expectedVersion: number,
+    off: boolean,
+    now: string,
+  ) {
+    const c = this.charges.get(commandId.toLowerCase());
+    if (!c || c.linkVersion !== expectedVersion) return null;
+    Object.assign(c, {
+      linkVersion: expectedVersion + 1,
+      linkOff: off,
+      updatedAt: now,
+    });
+    return structuredClone(c);
+  }
+
+  // No awaits before the writes: the checks and the claim are one step.
+  async claimEmail(q: GuestEmailClaim): Promise<GuestEmailOutcome> {
+    const c = this.charges.get(q.commandId.toLowerCase());
+    if (!c) return "not_found";
+    const t = ms(q.now);
+    const day = this.emailLog.filter(
+      (e) => e.kind === q.kind && ms(e.at) >= t - DAY,
+    );
+    const ofCharge =
+      q.kind === "link"
+        ? c.emailSends
+        : day.filter((e) => e.commandId === c.commandId).length;
+    if (ofCharge >= q.perCharge) return "charge";
+    if (
+      day.filter((e) => e.addressHash === q.addressHash).length >= q.perAddress
+    )
+      return "address";
+    if (day.filter((e) => ms(e.at) >= t - HOUR).length >= q.total)
+      return "total";
+    this.emailLog.push({
+      commandId: c.commandId,
+      kind: q.kind,
+      addressHash: q.addressHash,
+      at: q.now,
+    });
+    if (q.kind === "link") c.emailSends++;
+    return "ok";
+  }
+
+  async claimReport(commandId: string, max: number, now: string) {
+    const c = this.charges.get(commandId.toLowerCase());
+    if (!c || c.problemReports >= max) return false;
+    c.problemReports++;
+    c.updatedAt = now;
+    return true;
+  }
+
+  async listChargesBetween(from: string, to: string, limit: number) {
+    return [...this.charges.values()]
+      .filter((c) => ms(c.createdAt) >= ms(from) && ms(c.createdAt) < ms(to))
+      .sort((a, b) => ms(b.createdAt) - ms(a.createdAt))
+      .slice(0, limit)
+      .map((c) => structuredClone(c));
   }
 
   async listTokensToEnd(limit: number) {

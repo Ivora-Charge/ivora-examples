@@ -1,5 +1,7 @@
 import "server-only";
 import {
+  ABSENT_CODES,
+  DatabaseRequestError,
   eq,
   supabaseRest,
   type SupabaseTransport,
@@ -29,6 +31,8 @@ type ReportRow = {
   driver_ref: string;
   location_id: string;
   evse_uid: string | null;
+  /** Absent before 202612050001, and from the answer to an account's report. */
+  command_id?: string | null;
   category: ProblemReport["category"];
   message: string;
   photo_type: ProblemReport["photoType"];
@@ -58,6 +62,7 @@ const toReport = (r: ReportRow): ProblemReport => ({
   driverRef: r.driver_ref,
   locationId: r.location_id,
   evseUid: r.evse_uid,
+  commandId: r.command_id ?? null,
   category: r.category,
   message: r.message,
   photoType: r.photo_type,
@@ -172,11 +177,32 @@ export class SupabaseDriverAppStore implements DriverAppStore {
     return rows.length > 0;
   }
 
+  /**
+   * Reads reports without their photos, with the guest charge of each where the
+   * database has that column (202612050001).
+   */
+  private async reportRows(query: (columns: string) => Promise<ReportRow[]>) {
+    try {
+      return await query(`${REPORT_LIST_COLUMNS},command_id`);
+    } catch (e) {
+      if (
+        e instanceof DatabaseRequestError &&
+        e.code !== null &&
+        ABSENT_CODES.has(e.code)
+      )
+        return query(REPORT_LIST_COLUMNS);
+      throw e;
+    }
+  }
+
   async addReport(r: NewProblemReport, now: string) {
+    // The charge is named only for a guest's report: a database without the column
+    // keeps taking account reports.
     const [row] = await this.rest<ReportRow[]>(
       "POST",
-      `${REPORTS}?on_conflict=id&select=${REPORT_LIST_COLUMNS}`,
+      `${REPORTS}?on_conflict=id&select=${REPORT_LIST_COLUMNS}${r.commandId ? ",command_id" : ""}`,
       {
+        ...(r.commandId ? { command_id: r.commandId } : {}),
         driver_ref: r.driverRef,
         location_id: r.locationId,
         evse_uid: r.evseUid,
@@ -209,9 +235,11 @@ export class SupabaseDriverAppStore implements DriverAppStore {
     const filter =
       (q.status ? `status=${eq(q.status)}&` : "") +
       (q.driverRef !== undefined ? `driver_ref=${eq(q.driverRef)}&` : "");
-    const rows = await this.rest<ReportRow[]>(
-      "GET",
-      `${REPORTS}?${filter}select=${REPORT_LIST_COLUMNS}&order=created_at.desc&limit=${q.limit}`,
+    const rows = await this.reportRows((columns) =>
+      this.rest<ReportRow[]>(
+        "GET",
+        `${REPORTS}?${filter}select=${columns}&order=created_at.desc&limit=${q.limit}`,
+      ),
     );
     return rows.map(toReport);
   }

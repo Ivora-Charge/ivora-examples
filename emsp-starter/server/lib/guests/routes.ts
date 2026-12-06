@@ -12,7 +12,9 @@ import {
   notFound,
   withGuest,
 } from "./api";
-import { guestRef, isUuid } from "./ref";
+import { guestRef } from "./ref";
+import { withCharge } from "./access";
+import { chargeReference } from "./after";
 import { guestStore } from "./registry";
 import {
   clientHash,
@@ -35,8 +37,8 @@ import {
 import type { Guest, GuestCharge, GuestStore } from "./store";
 
 /**
- * The guest endpoints (the session, stop, receipt, link and email come in a later
- * build):
+ * The guest endpoints of the guest and its start (those after the start are in
+ * after-routes.ts):
  *
  *   POST /api/v1/guest                 -> 201 a new guest (200: the one this device has)
  *   GET  /api/v1/guest                 -> the guest of this device, or 401
@@ -79,7 +81,10 @@ export type GuestRouteDeps = {
  * The start's deps. `actor`: the audit log's actor for what the guest does itself,
  * `guest:<id>` (README "Same strictness as accounts").
  */
-const startDeps = (deps: GuestRouteDeps, actor = "guest"): GuestStartDeps => {
+export const startDeps = (
+  deps: GuestRouteDeps,
+  actor = "guest",
+): GuestStartDeps => {
   const d =
     deps.start ??
     guestDeps({
@@ -182,24 +187,33 @@ export function listGuestChargesRoute(
   );
 }
 
-/** GET /api/v1/guest/charges/{id}: the guest's own charge, else 404. */
+/**
+ * GET /api/v1/guest/charges/{id}: the guest's own charge, or the one charge of a link;
+ * else 404. A link holder is not told about the email.
+ */
 export function getGuestChargeRoute(
   request: Request,
   id: string,
   deps: GuestRouteDeps = {},
 ) {
   const store = deps.store ?? guestStore();
-  return withGuest(
+  return withCharge(
     request,
-    async ({ guest }) => {
-      const c = isUuid(id) ? await store.getCharge(guest.id, id) : null;
-      if (!c) return guestJson(request, { error: "Not found." }, 404);
-      const d = startDeps({ ...deps, store });
-      await refreshDemoCardStep(c, d);
-      const fresh = (await store.getCharge(guest.id, id)) ?? c;
-      return guestJson(request, await guestChargeView(fresh, d));
+    id,
+    {
+      link: true,
+      deps: (actor) => startDeps({ ...deps, store }, actor),
     },
-    { store },
+    async ({ charge, via, deps: d }) => {
+      if (via === "device") await refreshDemoCardStep(charge, d);
+      const fresh = (await d.guests.getChargeById(charge.commandId)) ?? charge;
+      const { hasEmail, ...view } = await guestChargeView(fresh, d);
+      return guestJson(request, {
+        ...view,
+        reference: chargeReference(fresh.commandId),
+        ...(via === "device" ? { hasEmail } : {}),
+      });
+    },
   );
 }
 

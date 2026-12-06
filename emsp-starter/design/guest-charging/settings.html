@@ -1034,13 +1034,13 @@ main {
 }
 </style>
 </head>
-<body data-states="current blocked change first">
+<body data-states="current blocked change first locked">
 
 
 <div class="mock" role="region" aria-label="Mockup controls, not part of the design">
   <b>MOCKUP</b>
   <a href="index.html">All screens</a>
-  <a href="#current" data-state="current">In use</a><a href="#blocked" data-state="blocked">No running cost</a><a href="#change" data-state="change">Changing the mode</a><a href="#first" data-state="first">Not chosen yet</a>
+  <a href="#current" data-state="current">In use</a><a href="#blocked" data-state="blocked">No running cost</a><a href="#change" data-state="change">Changing the mode</a><a href="#first" data-state="first">Not chosen yet</a><a href="#locked" data-state="locked">Second charge not built</a>
   <span class="gap"></span>
   <button type="button" data-theme-set="auto">Auto</button>
   <button type="button" data-theme-set="light">Light</button>
@@ -1152,6 +1152,35 @@ main {
     <dl class="facts"><div><dt>A guest pays at most</dt><dd>€75.00 in Charge the rest, €25.00 in the other modes</dd></div><div><dt>You bear, per session</dt><dd>Up to about €50.00, in any mode</dd></div></dl>
     <p class="small muted">You bear it when a second charge is refused, in Cover the rest, and in Stop at the hold when the stop comes too late. A stop is a request: what a bill is above €75.00 is yours as well.</p>
 </section></div>
+      <div class="stack" data-show="locked">
+<section class="card ">
+  <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3.5 6h17v12h-17z"/><path d="M3.5 10h17"/><path d="M7 15h4"/></svg></span><h2>Settlement mode</h2></div>
+  <p class="small muted">What happens when a guest's session costs more than the hold. A change applies to charges started after you save. A charge keeps the mode it started with.</p>
+    <div role="radiogroup" aria-label="Settlement mode" class="choices">
+<button type="button" role="radio" aria-checked="false" class="choice tall" disabled>
+  <span class="dot" aria-hidden="true"></span>
+  <span class="grow"><span><strong>Charge the rest</strong></span><span class="small">Not available in this version: the second charge is not built yet.</span></span>
+</button>
+<button type="button" role="radio" aria-checked="false" class="choice tall">
+  <span class="dot" aria-hidden="true"></span>
+  <span class="grow"><span><strong>Stop at the hold</strong></span><span class="small">Ask the charger to stop as the cost nears the hold. The guest never pays more than the hold and no card is saved. Exact only where operators report the running cost. Available from the first charge. Where an operator reports no running cost, the charge is stopped on this server's estimate of the cost at the listed price; you bear what the estimate misses.</span></span>
+</button>
+<button type="button" role="radio" aria-checked="false" class="choice tall">
+  <span class="dot" aria-hidden="true"></span>
+  <span class="grow"><span><strong>Cover the rest</strong></span><span class="small">Never charge more than the hold and never stop near it. You bear every amount above the hold, including any part of a bill above the session limit. No card is saved.</span></span>
+</button></div>
+    
+</section>
+<section class="card ">
+  <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 7h10v10H7z"/></svg></span><h2>Session limit</h2></div>
+  <div class="field">
+      <label for="multiple-locked">Times the hold</label>
+      <div class="multiple"><input id="multiple-locked" class="mono" inputmode="numeric" value="3" aria-describedby="multiple-hint-locked"><span>= <strong>€75.00</strong>, $75.00, £75.00</span></div>
+      <p id="multiple-hint-locked" class="small muted">A whole number from 2 to 5. In every mode the server asks the charger to stop before a guest session's cost reaches this, and asks any guest session to stop after 24 hours. A guest is never charged more than this for one session.</p>
+    </div>
+    <dl class="facts"><div><dt>A guest pays at most</dt><dd>€75.00 in Charge the rest, €25.00 in the other modes</dd></div><div><dt>You bear, per session</dt><dd>Up to about €50.00, in any mode</dd></div></dl>
+    <p class="small muted">You bear it when a second charge is refused, in Cover the rest, and in Stop at the hold when the stop comes too late. A stop is a request: what a bill is above €75.00 is yours as well.</p>
+</section><button type="button" class="btn primary" aria-disabled="true" title="Not in this mockup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span>Save</span></button></div>
       <div class="stack" data-show="first">
 <section class="card ">
   <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3.5 6h17v12h-17z"/><path d="M3.5 10h17"/><path d="M7 15h4"/></svg></span><h2>Settlement mode</h2></div>
@@ -1183,7 +1212,7 @@ main {
 </section><button type="button" class="btn primary" aria-disabled="true" title="Not in this mockup"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span>Save</span></button></div>
     </div>
     <div class="stack">
-      <div class="stack" data-show="current change first">
+      <div class="stack" data-show="current change first locked">
 <section class="card ">
   <div class="card-head"><span class="chip-icon"><svg class="i" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12l1-8Z"/></svg></span><h2>Running cost</h2></div>
   <dl class="facts"><div><dt>Sample Charging Operator</dt><dd>41 of 41 sessions</dd></div><div><dt>Other Sample Operator</dt><dd>12 of 12 sessions</dd></div></dl>

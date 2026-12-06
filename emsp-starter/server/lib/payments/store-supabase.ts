@@ -58,6 +58,8 @@ type PaymentRow = {
   settlement_mode?: PaymentSettlementMode | null;
   limit_amount?: number | string | null;
   shortfall_reason?: ShortfallReason | null;
+  /** Absent before 202612050001; written by the database alone. */
+  settled_at?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -88,6 +90,12 @@ type RefundRow = {
   created_at: string;
   updated_at: string;
 };
+
+/** The database has not had the migration that adds what was asked for. */
+const absent = (e: unknown) =>
+  e instanceof DatabaseRequestError &&
+  e.code !== null &&
+  ABSENT_CODES.has(e.code);
 
 /** Postgres returns `+00:00`; the rest of the server works with `Z` ISO strings. */
 const iso = (v: string) => new Date(v).toISOString();
@@ -125,6 +133,7 @@ const payment = (r: PaymentRow): Payment => ({
   settlementMode: r.settlement_mode ?? null,
   limitAmount: numOrNull(r.limit_amount ?? null),
   shortfallReason: r.shortfall_reason ?? null,
+  settledAt: isoOrNull(r.settled_at ?? null),
   createdAt: iso(r.created_at),
   updatedAt: iso(r.updated_at),
 });
@@ -288,6 +297,44 @@ export class SupabasePaymentStore implements PaymentStore {
         return [];
       throw e;
     }
+  }
+
+  async listGuest(q: { since: string; borne?: boolean; limit: number }) {
+    try {
+      return await this.many(
+        `settlement_mode=not.is.null${q.borne ? "&shortfall_reason=not.is.null" : ""}&created_at=gte.${encodeURIComponent(q.since)}&order=created_at.desc&limit=${q.limit}`,
+      );
+    } catch (e) {
+      if (absent(e)) return [];
+      throw e;
+    }
+  }
+
+  async guestShortfalls(q: ReconciliationQuery) {
+    let rows;
+    try {
+      rows = await this.rest<
+        {
+          peer_id: string;
+          day: string;
+          currency: string;
+          shortfall_amount: number | string;
+        }[]
+      >("POST", "rpc/emsp_guest_shortfalls", {
+        p_from: q.from,
+        p_to: q.to,
+        p_peer_id: q.peerId ?? null,
+      });
+    } catch (e) {
+      if (absent(e)) return [];
+      throw e;
+    }
+    return rows.map((r) => ({
+      peerId: r.peer_id,
+      day: r.day.slice(0, 10),
+      currency: r.currency,
+      amount: Number(r.shortfall_amount),
+    }));
   }
 
   listPending(before: string, limit: number) {

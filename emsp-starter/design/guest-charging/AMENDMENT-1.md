@@ -308,7 +308,7 @@ Under Stop at the hold, a bill above the hold from a session that reported no co
 A new place in the admin, **Settings**, with one section for now: **Guest charging** ([mockup](settings.html#current)). The mockup is drawn with this folder's kit to fix the content and the words; the built screen takes the admin's own layout and sits under More.
 
 - **Settlement mode**: three options, each with what it does for the guest and what the operator bears, in the words of the mockup.
-- **Settlement mode, before the second charge is built:** Charge the rest is shown and cannot be chosen, with "Not available in this version: the second charge is not built yet". The save action refuses it as well ([section 12](#12-what-changes-in-the-builds)).
+- **Settlement mode, before the second charge is built:** Charge the rest is shown and cannot be chosen, with "Not available in this version: the second charge is not built yet". The save action refuses it as well ([section 12](#12-what-changes-in-the-builds)). Nothing is preselected during that time ([mockup](settings.html#locked)).
 - **Session limit**: the multiple (2 to 5), with the amounts it gives for each hold currency, and next to it what it puts at stake: the most a guest pays, and what the operator can bear in one session.
 - **Running cost**: the evidence of [section 8](#8-hubs-that-do-not-report-the-running-cost).
 - **Last 30 days**: guest charges, how many cost more than the hold, what was charged as a rest, and what the operator bore, by reason. This is the figure for sizing the hold.

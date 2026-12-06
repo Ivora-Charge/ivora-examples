@@ -213,7 +213,20 @@ export interface SessionStore {
   listSessions(query: SessionListQuery): Promise<StoredSession[]>;
   /** The totals behind the list, in one call. */
   countSessions(query: SessionCountQuery): Promise<SessionCounts>;
+  /**
+   * Sessions that started since `since` (INVALID ones left out) by operator: how many,
+   * and how many carried a cost before they ended (emsp_session_cost_reports).
+   */
+  costReporting(since: string): Promise<CostReporting[]>;
 }
+
+export type CostReporting = {
+  peerId: string;
+  countryCode: string;
+  partyId: string;
+  sessions: number;
+  reported: number;
+};
 
 const e4 = (n: number) => Number(toE4(n));
 /** The UTC day of an OCPI DateTime, YYYY-MM-DD. */
@@ -421,6 +434,33 @@ export class MemorySessionStore implements SessionStore {
       )
       .slice(0, q.limit)
       .map((s) => structuredClone(s));
+  }
+
+  /** The same figures as the database function emsp_session_cost_reports. */
+  async costReporting(since: string) {
+    const rows = new Map<string, CostReporting>();
+    for (const s of this.sessions.values()) {
+      if (
+        s.session.status === "INVALID" ||
+        dateTimeMs(s.session.start_date_time) < Date.parse(since)
+      )
+        continue;
+      const { country_code: countryCode, party_id: partyId } = s.session;
+      const key = JSON.stringify([countryCode, partyId, s.peerId]);
+      const r = rows.get(key) ?? {
+        peerId: s.peerId,
+        countryCode,
+        partyId,
+        sessions: 0,
+        reported: 0,
+      };
+      r.sessions++;
+      if (s.costFirstSeenAt) r.reported++;
+      rows.set(key, r);
+    }
+    return [...rows.entries()]
+      .sort(([a], [b]) => byCode(a, b))
+      .map(([, r]) => r);
   }
 
   /** The same figures as the database function emsp_reconciliation. */

@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useId, useState } from "react";
+import { isGuestRef } from "@/lib/guests/ref";
 import { driverHref } from "../drivers/reference";
 import { Result, State, Tile, utc } from "../ui/kit";
 import { ActionForm } from "../ui/parts";
@@ -57,10 +58,20 @@ function ReportDetail({
         </dd>
         <dt>EVSE</dt>
         <dd>{report.evseUid ? <code>{report.evseUid}</code> : "-"}</dd>
-        <dt>Driver</dt>
+        <dt>{isGuestRef(report.driverRef) ? "Guest" : "Driver"}</dt>
         <dd>
           <code>{report.driverRef}</code>
         </dd>
+        {report.commandId && (
+          <>
+            <dt>Charge</dt>
+            <dd>
+              <Link href={`/admin/guests?charge=${report.commandId}`}>
+                Open the guest charge
+              </Link>
+            </dd>
+          </>
+        )}
         <dt>Status</dt>
         <dd>
           {report.status}
@@ -118,6 +129,7 @@ function ReportRow({
           </span>
         </th>
         <td className="c-kv" data-l="Driver">
+          {isGuestRef(r.driverRef) && "Guest "}
           <span className="mono">{r.driverRef}</span>
         </td>
         <td className="c-kv" data-l="Reported">

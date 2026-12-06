@@ -2,6 +2,9 @@ import "server-only";
 import { isGuestRef } from "@/lib/guests/ref";
 import { stopSession, type CommandDeps } from "@/lib/commands/manage";
 import { FINAL_STATUSES, type Command } from "@/lib/commands/store";
+import { linkState } from "@/lib/guests/charge-link";
+import { guestReceiptEmail } from "@/lib/receipts/guest";
+import type { Email } from "@/lib/receipts/mailer";
 import { receiptEmail } from "@/lib/receipts/receipt";
 import type { StoredCdr, StoredSession } from "@/lib/sessions/store";
 import { config } from "@/lib/server/config";
@@ -477,6 +480,30 @@ async function withdrawRelease(
   return back;
 }
 
+/**
+ * The receipt email and where it goes: an account's to the account's address; a guest's
+ * to the address typed for that charge, with the charge's link where it has one. Null
+ * when there is nobody to send it to.
+ */
+async function receiptFor(
+  p: Payment,
+  cdr: StoredCdr,
+  deps: PaymentDeps,
+): Promise<Email | null> {
+  if (isGuestRef(p.driverRef)) {
+    const charge = await deps.guests?.getChargeById(p.commandId);
+    if (!charge?.email) return null;
+    return guestReceiptEmail(charge.email, p, cdr.cdr, {
+      link: linkState(charge, p, nowOf(deps)).url,
+      demo: isDemo(),
+    });
+  }
+  const driver = await deps.accounts.getDriver(p.driverRef);
+  return driver
+    ? receiptEmail(driver.email, p, cdr.cdr, { demo: isDemo() })
+    : null;
+}
+
 /** Sends the receipt of a settled payment, once. A failure is logged, not retried. */
 export async function sendReceipt(
   p: Payment,
@@ -484,17 +511,19 @@ export async function sendReceipt(
   deps: PaymentDeps,
 ): Promise<void> {
   if (!deps.mailer) return;
-  // An account's receipt goes to the account's email. A guest's goes to the address
-  // typed for that charge, by the guest receipt (a later build): never from here.
-  if (isGuestRef(p.driverRef)) return;
-  const driver = await deps.accounts.getDriver(p.driverRef);
-  if (!driver) return;
+  let email: Email;
+  try {
+    const made = await receiptFor(p, cdr, deps);
+    if (!made) return;
+    email = made;
+  } catch (e) {
+    console.error(`Receipt of payment ${p.id} failed: ${logText(e)}`);
+    return;
+  }
   if (!(await deps.payments.claimReceipt(p.id, nowOf(deps).toISOString())))
     return;
   try {
-    await deps.mailer.send(
-      receiptEmail(driver.email, p, cdr.cdr, { demo: isDemo() }),
-    );
+    await deps.mailer.send(email);
     await audit(deps, "payment.receipt", p, { mailer: deps.mailer.name });
   } catch (e) {
     console.error(`Receipt of payment ${p.id} failed: ${logText(e)}`);

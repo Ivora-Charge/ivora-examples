@@ -18,10 +18,13 @@ const MODES = {
   ],
 };
 
-const choice = (id, { checked = false, tag = "", off = "" } = {}) => `
+const choice = (
+  id,
+  { checked = false, tag = "", off = "", note = "" } = {},
+) => `
 <button type="button" role="radio" aria-checked="${checked}" class="choice tall"${off ? " disabled" : ""}>
   <span class="dot" aria-hidden="true"></span>
-  <span class="grow"><span><strong>${MODES[id][0]}</strong>${tag ? `<span class="tag">${tag}</span>` : ""}</span><span class="small">${off || MODES[id][1]}</span></span>
+  <span class="grow"><span><strong>${MODES[id][0]}</strong>${tag ? `<span class="tag">${tag}</span>` : ""}</span><span class="small">${off || MODES[id][1]}${note ? ` ${note}` : ""}</span></span>
 </button>`;
 
 const mode = (state, choices, after = "") =>
@@ -31,6 +34,20 @@ const mode = (state, choices, after = "") =>
     ${after}`,
     { title: "Settlement mode", icon: "card" },
   );
+
+// While the second charge is not built (Amendment 1, section 12; N4 and N7): Charge
+// the rest is shown and cannot be chosen, nothing is preselected, and Stop at the hold
+// says what it does where no running cost is reported (decision A7, option (i)).
+const locked = mode(
+  "locked",
+  choice("rest", {
+    off: "Not available in this version: the second charge is not built yet.",
+  }) +
+    choice("stop", {
+      note: "Available from the first charge. Where an operator reports no running cost, the charge is stopped on this server's estimate of the cost at the listed price; you bear what the estimate misses.",
+    }) +
+    choice("cover"),
+);
 
 const limit = (state) =>
   card(
@@ -84,6 +101,7 @@ export const settings = {
     ["blocked", "No running cost"],
     ["change", "Changing the mode"],
     ["first", "Not chosen yet"],
+    ["locked", "Second charge not built"],
   ],
   body: (brand) => `
 <div class="page wide">
@@ -140,6 +158,7 @@ export const settings = {
             `<div class="row">${button("Cancel", { variant: "secondary", go: "current" })}${button("Change the mode")}</div>`,
         ) + limit("change"),
       )}
+      ${when("locked", locked + limit("locked") + save)}
       ${when(
         "first",
         mode(
@@ -153,7 +172,7 @@ export const settings = {
       )}
     </div>
     <div class="stack">
-      ${when("current change first", reported)}
+      ${when("current change first locked", reported)}
       ${when(
         "blocked",
         running(

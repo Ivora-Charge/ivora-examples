@@ -29,6 +29,16 @@ const PROBLEMS: Place = {
   label: "Problems",
   icon: "flag",
 };
+const GUESTS: Place = {
+  href: "/admin/guests",
+  label: "Guest support",
+  icon: "user",
+};
+const SETTINGS: Place = {
+  href: "/admin/settings",
+  label: "Settings",
+  icon: "setup",
+};
 const PAYMENTS: Place = {
   href: "/admin/payments",
   label: "Payments",
@@ -58,6 +68,7 @@ const RAIL: (Place | { group: string })[] = [
   { group: "Charging" },
   SESSIONS,
   PROBLEMS,
+  GUESTS,
   { group: "Money" },
   PAYMENTS,
   RECON,
@@ -65,9 +76,10 @@ const RAIL: (Place | { group: string })[] = [
   DRIVERS,
   TOKENS,
   { group: "Account" },
+  SETTINGS,
   ACCOUNT,
 ];
-const MORE = [PROBLEMS, RECON, DRIVERS, TOKENS, ACCOUNT];
+const MORE = [PROBLEMS, GUESTS, RECON, DRIVERS, TOKENS, SETTINGS, ACCOUNT];
 
 const isAt = (path: string, href: string) =>
   href === HOME ? path === HOME : path === href || path.startsWith(`${href}/`);

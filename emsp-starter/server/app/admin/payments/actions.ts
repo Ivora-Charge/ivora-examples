@@ -1,5 +1,6 @@
 "use server";
 
+import { borneTotals, type BorneTotal } from "@/lib/guests/support";
 import { listLeftBehind, type LeftBehindRow } from "@/lib/payments/left-behind";
 import { paymentDeps } from "@/lib/payments/registry";
 import {
@@ -39,6 +40,10 @@ export type PaymentSummary = Pick<
   | "releaseReason"
   | "createdAt"
 > & {
+  /** A guest payment's mode, limit and why part of its bill was borne. */
+  settlementMode?: Payment["settlementMode"];
+  limitAmount?: number | null;
+  shortfallReason?: Payment["shortfallReason"];
   refunds?: Pick<
     Refund,
     "id" | "amount" | "status" | "reason" | "actor" | "createdAt"
@@ -86,6 +91,8 @@ export type PaymentActionState = {
   audit?: AuditLine[];
   /** The read-only report of holds a start left behind. */
   leftBehind?: LeftBehindRow[];
+  /** What the operator bore of guest bills, by currency and reason. */
+  borne?: BorneTotal[];
 };
 
 const summary = (p: Payment, refunds?: Refund[]): PaymentSummary => ({
@@ -107,6 +114,9 @@ const summary = (p: Payment, refunds?: Refund[]): PaymentSummary => ({
   error: p.error,
   releaseReason: p.releaseReason,
   createdAt: p.createdAt,
+  settlementMode: p.settlementMode,
+  limitAmount: p.limitAmount,
+  shortfallReason: p.shortfallReason,
   refunds: refunds?.map((r) => ({
     id: r.id,
     amount: r.amount,
@@ -219,6 +229,38 @@ export async function driverPaymentsAction(
         ? `${payments.length} payment(s)${payments.length === DRIVER_LIMIT ? `, the newest ${DRIVER_LIMIT}` : ""}.`
         : "No payments for this driver.",
       payments,
+    };
+  });
+}
+
+/** Payments read for "Borne by you". */
+const BORNE_LIMIT = 500;
+const BORNE_DAYS = [30, 90, 365];
+
+/**
+ * Guest payments with a part of the bill that nobody was charged, newest first, made in
+ * the last 30, 90 or 365 days, with the totals by currency and reason.
+ */
+export async function borneAction(
+  _prev: PaymentActionState,
+  form: FormData,
+): Promise<PaymentActionState> {
+  return asAdmin(form, async () => {
+    const days = Number(field(form, "days") || 30);
+    if (!BORNE_DAYS.includes(days))
+      return { ok: false, message: "Choose 30, 90 or 365 days." };
+    const found = await paymentDeps("admin").payments.listGuest({
+      since: new Date(Date.now() - days * 86_400_000).toISOString(),
+      borne: true,
+      limit: BORNE_LIMIT,
+    });
+    return {
+      ok: true,
+      message: found.length
+        ? `${found.length} payment(s) of the last ${days} days${found.length === BORNE_LIMIT ? `, the newest ${BORNE_LIMIT}: the totals are theirs alone` : ""}.`
+        : `Nothing borne in the last ${days} days.`,
+      payments: found.map((p) => summary(p)),
+      borne: borneTotals(found),
     };
   });
 }

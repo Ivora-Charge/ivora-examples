@@ -36,6 +36,8 @@ export type ProblemReport = {
   driverRef: string;
   locationId: string;
   evseUid: string | null;
+  /** The guest charge it was reported from; null for an account's report. */
+  commandId: string | null;
   category: ProblemCategory;
   message: string;
   photoType: PhotoType | null;
@@ -55,7 +57,8 @@ export type NewProblemReport = Pick<
   | "message"
   | "photoType"
   | "photoBase64"
->;
+> &
+  Partial<Pick<ProblemReport, "commandId">>;
 
 /** Most push tokens kept per driver: the oldest goes first. */
 export const MAX_PUSH_TOKENS = 10;
@@ -168,6 +171,7 @@ export class MemoryDriverAppStore implements DriverAppStore {
   async addReport(r: NewProblemReport, now: string) {
     const report: ProblemReport = {
       ...r,
+      commandId: r.commandId ?? null,
       id: randomUUID(),
       status: "open",
       resolvedBy: null,

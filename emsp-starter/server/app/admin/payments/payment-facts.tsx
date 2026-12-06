@@ -1,5 +1,6 @@
 import { isGuestRef } from "@/lib/guests/ref";
 import { formatMinorAmount } from "@/lib/locations/pricing";
+import { MODE_NAMES, SHORTFALL_TEXT } from "../settings/names";
 import { utc } from "../ui/kit";
 import { CommandFacts } from "./command-outcome";
 import type { PaymentSummary } from "./actions";
@@ -54,8 +55,22 @@ export function PaymentFacts({ p }: { p: PaymentSummary }) {
     [
       "Not charged",
       p.shortfallAmount
-        ? formatMinorAmount(p.shortfallAmount, p.currency)
+        ? formatMinorAmount(
+            p.shortfallAmount,
+            p.shortfallReason === "hold_expired"
+              ? (p.cdrCurrency ?? p.currency)
+              : p.currency,
+          )
         : null,
+    ],
+    [
+      "Borne by you",
+      p.shortfallReason ? SHORTFALL_TEXT[p.shortfallReason] : null,
+    ],
+    ["Mode", p.settlementMode ? MODE_NAMES[p.settlementMode] : null],
+    [
+      "Session limit",
+      p.limitAmount ? formatMinorAmount(p.limitAmount, p.currency) : null,
     ],
     ["Review", p.review ? (REVIEW_TEXT[p.review] ?? p.review) : null],
     ["Reviewed", p.reviewedAt ? utc(p.reviewedAt) : null],
