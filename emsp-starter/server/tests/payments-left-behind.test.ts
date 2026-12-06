@@ -1120,6 +1120,52 @@ describe("a payment still pending after its start ended", () => {
     );
   });
 
+  it("is not started when a slow release used up the pass, which is still recorded", async () => {
+    const c = await stoppedDuringHold();
+    const pi = onlyIntent();
+    await handleEvent(capturableEvent(pi), deps());
+    const ended = await endClaim(c);
+    // A held payment left behind, taken up first: its release takes the whole budget.
+    const held = await leftBehind("failed");
+    const start = Date.now() + (ended + WAIT_MIN + 1) * MINUTE;
+    let clock = start;
+    const slow: StripeApi = {
+      ...realStripe,
+      cancel: async (id, key) => {
+        clock = start + SWEEP_BUDGET_MS + 10_000;
+        return realStripe.cancel(id, key);
+      },
+    };
+    expect(
+      await sweepPayments(deps({ now: () => new Date(clock), stripe: slow })),
+    ).toEqual(RELEASED);
+    expect((await paymentOf(held.id)).status).toBe("released");
+    // The pending payment is not started: not marked, nothing asked of Stripe.
+    expect(await paymentOf(c.id)).toMatchObject({
+      status: "pending",
+      paymentIntentId: pi.id,
+      releaseReason: null,
+      review: null,
+    });
+    const pendingId = (await paymentOf(c.id)).id;
+    expect(
+      audited("payment.release_queued").filter(
+        (a) => a.subjectId === pendingId,
+      ),
+    ).toHaveLength(0);
+    expect(cancels().map((x) => x.key)).toEqual([`emsp:${held.id}:cancel`]);
+    expect(stripe.intent(pi.id)!.status).toBe("requires_capture");
+    // The pass still records that it ran, and says what it left.
+    expect(await payments.lastSweptAt()).toBe(new Date(start).toISOString());
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringMatching(/ran out of time.*: 1 payments wait/),
+    );
+    // The next pass takes it up.
+    await sweepAt(ended + WAIT_MIN + 2);
+    expect((await paymentOf(c.id)).status).toBe("failed");
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+  });
+
   it("is flagged for a person when no webhook ever named its hold, and a late one cancels it", async () => {
     const c = await stoppedDuringHold();
     const pi = onlyIntent();

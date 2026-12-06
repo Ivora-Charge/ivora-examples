@@ -1039,8 +1039,9 @@ async function flagIfCapturedOutside(
  * the idempotency key `emsp:<command>:cancel`, so a pass that runs twice, or again
  * after Stripe did not answer, cancels once.
  *
- * A pass takes up payments for SWEEP_BUDGET_MS (`budgetMs`) and no longer: past that,
- * the payments it has not started wait for the next pass, in each of the three steps.
+ * A pass takes up payments for SWEEP_BUDGET_MS (`budgetMs`) in all, one budget shared by
+ * its three steps: past that, the payments it has not started, in whichever step, wait
+ * for the next pass.
  *
  * A pass that gets through records when it ran (`markSwept`), cut short or not: live
  * holds are refused when it has not run for SWEEP_MAX_AGE_MS (lib/payments/hold.ts).
