@@ -17,6 +17,8 @@ import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
 import { DatabaseRequestError } from "@/lib/server/supabase-rest";
 import { publicStops, type PublicStop, type SetupStatus } from "./checks";
+import { guestStore } from "@/lib/guests/registry";
+import type { GuestStore } from "@/lib/guests/store";
 import { databaseCheck, type DatabaseCheck } from "./database";
 import { lastWebhookNotes, listJobRuns } from "./log";
 
@@ -24,6 +26,8 @@ export type SetupDeps = {
   accounts: AccountStore;
   peers: PeerStore;
   payments: PaymentStore;
+  /** The guest settings, for the guest charging check. */
+  guests?: GuestStore;
   /** The database check; `fresh` asks past what the process remembers. */
   database: (fresh: boolean) => Promise<DatabaseCheck>;
   now?: () => Date;
@@ -34,6 +38,7 @@ export function setupDeps(): SetupDeps {
     accounts: accountStore(),
     peers: peerStore(),
     payments: paymentStore(),
+    guests: guestStore(),
     database: (fresh) => databaseCheck({ fresh }),
   };
 }
@@ -108,8 +113,8 @@ async function gather(
       }));
   // With no tables there is nothing to read, and nothing is asked.
   const empty = database?.state === "empty";
-  const [events, notes, runs, sweptAt, admins, peers] = empty
-    ? [null, null, null, null, 0, null]
+  const [events, notes, runs, sweptAt, admins, mode, peers] = empty
+    ? [null, null, null, null, 0, { saved: false }, null]
     : await Promise.all([
         known("the last payment event", async () => ({
           last: await deps.payments.lastEvent(),
@@ -120,6 +125,14 @@ async function gather(
           at: await deps.payments.lastSweptAt(),
         })),
         adminsRead ?? readAdmins(deps, brief),
+        // Only asked when guest charging is on: off needs no read.
+        config.guestCharging
+          ? known("the guest settings", async () => ({
+              saved:
+                (await (deps.guests ?? guestStore()).getSettings())
+                  .settlementMode !== null,
+            }))
+          : { saved: false },
         known("the peers", async () => {
           if (brief) {
             const any = Number(await deps.peers.hasRegisteredPeer());
@@ -175,6 +188,11 @@ async function gather(
         : null,
     job: runs && sweptAt ? { runs, sweptAt: sweptAt.at } : null,
     admins,
+    guest: {
+      enabled: config.guestCharging,
+      appAddress: config.driverAppUrl !== undefined,
+      modeSaved: mode ? mode.saved : null,
+    },
     peers:
       peers ??
       (empty ? { total: 0, registered: 0, hubs: 0, trustedParties: 0 } : null),

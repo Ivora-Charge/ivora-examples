@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, type ReactNode } from "react";
 import {
+  guestCheck,
   HOLD_SWEEP_MAX_AGE_MS,
   intervalWords,
   jobInterval,
@@ -867,6 +868,70 @@ function firstPeer(s: SetupStatus): Stop {
   };
 }
 
+/**
+ * The one more check, after the six stops and not one of them: guest charging is off,
+ * or on with what it needs in order, or on with something to put right. It is shown
+ * to the admin only and carries no value of any setting.
+ */
+export function GuestSetupCheck({ status: s }: { status: SetupStatus }) {
+  const check = guestCheck(s, Date.parse(s.checkedAt));
+  return (
+    <section className="card stack" aria-labelledby="guest-check-h">
+      <h2 className="h3" id="guest-check-h">
+        Guest charging{" "}
+        <State
+          kind={
+            check.state === "ok"
+              ? "ok"
+              : check.state === "attention"
+                ? "todo"
+                : "off"
+          }
+        >
+          {check.state === "ok"
+            ? "In order"
+            : check.state === "attention"
+              ? "Needs you"
+              : check.state === "demo"
+                ? "Demo"
+                : "Off"}
+        </State>
+      </h2>
+      {check.state === "off" && (
+        <p>
+          Guest charging is off, as it is by default: drivers must sign in to
+          charge. Switching it on is your decision, and the README lists what to
+          do first (the roaming hub&apos;s answers, a test-mode run with each
+          kind of card, the sweep every minute, the app address, the terms, the
+          privacy notice and the support address).
+        </p>
+      )}
+      {check.state === "demo" && (
+        <p>
+          Demo mode needs none of this: guests use a labelled demo card step and
+          no card is charged.
+        </p>
+      )}
+      {check.state === "ok" && (
+        <p>
+          Guest charging is on. Payments, the webhook, the payment sweep, the
+          app address and a saved settlement mode are all in order.
+        </p>
+      )}
+      {check.state === "attention" && (
+        <>
+          <p>Guest charging is on, but not everything it needs is in order:</p>
+          <ul className="stack tight">
+            {check.problems.map((p) => (
+              <li key={p}>{p}</li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}
+
 /** The six stops of a status, in the order of STOP_NAMES. */
 export function buildStops(
   s: SetupStatus,
@@ -1097,6 +1162,7 @@ export function StatusView({
               />
             ))}
           </ol>
+          <GuestSetupCheck status={s} />
         </div>
         <aside className="stack" aria-label="About this deployment">
           <section className="card">

@@ -32,6 +32,11 @@ export type Status = {
   mode: "demo" | "live" | "setup";
   name: string;
   ocpi: { version: string; country_code: string; party_id: string };
+  /**
+   * Whether this network lets a driver charge without an account. Absent from a server
+   * that predates guest charging: read as off.
+   */
+  guest_charging?: boolean;
 };
 
 /** What the offline demo shows. Matches the server's own demo identity. */
@@ -39,6 +44,7 @@ export const DEMO_STATUS: Status = {
   mode: "demo",
   name: "Demo network",
   ocpi: { version: "2.2.1", country_code: "ZZ", party_id: "DMO" },
+  guest_charging: true,
 };
 
 /** The code every demo sign-in takes, as on a server in demo mode. Nothing is emailed. */
@@ -57,6 +63,8 @@ export class ApiError extends Error {
     readonly code: string,
     message: string,
     readonly retryAfter?: number,
+    /** The server's own code for a refusal, when it gave one (`busy`, `limit`, ...). */
+    readonly detail?: string,
   ) {
     super(message);
     this.name = "ApiError";
@@ -70,12 +78,16 @@ const EMAIL =
  * The only place the app makes a network request, and only to its own server.
  * In offline demo mode it refuses before anything is sent.
  */
-async function request<T>(
+export async function request<T>(
   path: string,
   init: {
     method?: "GET" | "POST" | "PUT" | "DELETE";
     body?: unknown;
     token?: string;
+    /** Another Authorization header (a guest's secret or a charge link's token). */
+    authorization?: string;
+    /** Send the browser's cookies: a guest's cookie, on the guest routes only. */
+    credentials?: boolean;
   } = {},
 ): Promise<T> {
   if (isOfflineDemo())
@@ -83,12 +95,14 @@ async function request<T>(
   const headers: Record<string, string> = { Accept: "application/json" };
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
   if (init.token) headers.Authorization = `Bearer ${init.token}`;
+  else if (init.authorization) headers.Authorization = init.authorization;
   let res: Response;
   try {
     res = await fetch(`${config.apiUrl}${path}`, {
       method: init.method ?? "GET",
       headers,
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      ...(init.credentials ? { credentials: "include" as const } : {}),
     });
   } catch {
     throw new ApiError("unreachable", "Could not reach the server.");
@@ -105,10 +119,18 @@ async function request<T>(
               ? "not_found"
               : `http_${res.status}`;
     const retry = Number(res.headers.get("retry-after"));
+    // The server's own code (the guest routes give one), beside the status's.
+    const detail = await res
+      .json()
+      .then((b: { code?: unknown }) =>
+        typeof b?.code === "string" ? b.code : undefined,
+      )
+      .catch(() => undefined);
     throw new ApiError(
       code,
       `The server answered ${res.status}.`,
       Number.isFinite(retry) && retry > 0 ? retry : undefined,
+      detail,
     );
   }
   if (res.status === 202 || res.status === 204) return undefined as T;

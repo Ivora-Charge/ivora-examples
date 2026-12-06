@@ -36,6 +36,7 @@ import { SupabaseAccountStore } from "@/lib/accounts/store-supabase";
 import { SupabasePeerStore } from "@/lib/ocpi/store-supabase";
 import { publicStatus } from "@/lib/server/status";
 import {
+  guestCheck,
   HOLD_SWEEP_MAX_AGE_MS,
   intervalWords,
   jobInterval,
@@ -451,6 +452,7 @@ describe("the setup status read", () => {
       },
       job: { runs: [], sweptAt: new Date(T0 - 30_000).toISOString() },
       admins: 2,
+      guest: { enabled: false, appAddress: false, modeSaved: false },
       peers: { total: 2, registered: 1, hubs: 0, trustedParties: 0 },
     });
     const sent = JSON.stringify(s);
@@ -1479,5 +1481,133 @@ describe("what the reads ask the database for", () => {
       "emsp_admins?select=role&limit=1",
       "emsp_ocpi_peers?status=eq.registered&select=id&limit=1",
     ]);
+  });
+});
+
+describe("the guest charging check", () => {
+  /** A live deployment with guest charging on and everything it needs in place. */
+  async function ready() {
+    Object.assign(process.env, {
+      GUEST_CHARGING: "true",
+      DRIVER_APP_URL: "https://drive.example.test",
+    });
+    const guests = new MemoryGuestStore();
+    await guests.saveSettings({
+      rev: 0,
+      mode: "stop_at_hold",
+      limitMultiple: 3,
+      actor: "admin",
+    });
+    await healthyButAdmin();
+    const read = (over: Partial<SetupDeps> = {}) =>
+      readSetupStatus(deps({ guests, ...over }));
+    return { guests, read };
+  }
+  const live = (s: SetupStatus): SetupStatus => ({ ...s, demo: false });
+
+  it("is off while GUEST_CHARGING is unset, and asks nothing of the guest settings", async () => {
+    await healthyButAdmin();
+    const boom = async () => {
+      throw new Error("no read expected");
+    };
+    const s = live(
+      await readSetupStatus(deps({ guests: { getSettings: boom } as never })),
+    );
+    expect(s.guest).toEqual({
+      enabled: false,
+      appAddress: false,
+      modeSaved: false,
+    });
+    expect(guestCheck(s, T0)).toEqual({ state: "off", problems: [] });
+  });
+
+  it("is in order when payments, the webhook, the sweep, the app address and a mode are", async () => {
+    const { read } = await ready();
+    const s = live(await read());
+    expect(s.guest).toEqual({
+      enabled: true,
+      appAddress: true,
+      modeSaved: true,
+    });
+    expect(guestCheck(s, T0)).toEqual({ state: "ok", problems: [] });
+  });
+
+  it("says what is out of order, by name", async () => {
+    const { read } = await ready();
+    const s = live(await read());
+    const problems = (over: Partial<SetupStatus>, at = T0) => {
+      const c = guestCheck({ ...s, ...over }, at);
+      expect(c.state).toBe("attention");
+      return c.problems.join(" | ");
+    };
+    expect(
+      problems({ environment: { ...s.environment, stripeKey: false } }),
+    ).toContain("STRIPE_SECRET_KEY");
+    expect(
+      problems({ environment: { ...s.environment, webhookSecret: false } }),
+    ).toContain("STRIPE_WEBHOOK_SECRET");
+    expect(
+      problems({ webhook: { lastSigned: null, lastRefused: null } }),
+    ).toContain("has not handled a signed event");
+    expect(problems({ webhook: null })).toContain("could not be read");
+    expect(
+      problems({ environment: { ...s.environment, cronSecret: false } }),
+    ).toContain("CRON_SECRET");
+    expect(problems({ job: { runs: [], sweptAt: null as never } })).toContain(
+      "has not run yet",
+    );
+    expect(problems({}, T0 + HOLD_SWEEP_MAX_AGE_MS + 31_000)).toContain(
+      "more than 5 minutes old",
+    );
+    expect(problems({ guest: { ...s.guest, appAddress: false } })).toContain(
+      "DRIVER_APP_URL",
+    );
+    expect(problems({ guest: { ...s.guest, modeSaved: false } })).toContain(
+      "No settlement mode is saved",
+    );
+    expect(problems({ guest: { ...s.guest, modeSaved: null } })).toContain(
+      "could not be read",
+    );
+  });
+
+  it("reads an unset or malformed app address as not set", async () => {
+    const { read } = await ready();
+    for (const v of ["", "ftp://drive.example.test", "not a url"]) {
+      process.env.DRIVER_APP_URL = v;
+      expect((await read()).guest.appAddress).toBe(false);
+    }
+  });
+
+  it("is not a stop: the six stay six and carry no guest word", async () => {
+    const { read } = await ready();
+    const s = live(await read());
+    expect(passes(s, T0)).toHaveLength(6);
+    expect(STOP_NAMES).toHaveLength(6);
+    const sent = JSON.stringify(s);
+    for (const value of ["drive.example.test", "stop_at_hold"])
+      expect(sent).not.toContain(value);
+  });
+
+  it("is demo in demo mode, which needs none of it", async () => {
+    const { read } = await ready();
+    const s = await read();
+    expect(guestCheck({ ...s, demo: true }, T0).state).toBe("demo");
+  });
+
+  it("does not count a guest settings read that failed as a saved mode", async () => {
+    const { read } = await ready();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const s = live(
+      await read({
+        guests: {
+          getSettings: async () => {
+            throw new Error("boom");
+          },
+        } as never,
+      }),
+    );
+    expect(s.guest.modeSaved).toBeNull();
+    expect(guestCheck(s, T0).state).toBe("attention");
+    log.mockRestore();
   });
 });

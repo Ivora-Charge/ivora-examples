@@ -3,6 +3,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { AddCard, addCardHere } from "../../components/AddCard";
 import { useAuth } from "../../components/AuthProvider";
+import { useGuestCharging } from "../../components/StatusProvider";
+import { GuestAction, GuestTerms } from "../../components/GuestPay";
 import { Choice, ChoiceGroup } from "../../components/Choice";
 import { EvseIdText } from "../../components/ChargerList";
 import { Button } from "../../components/Controls";
@@ -16,9 +18,24 @@ import {
   getQuote,
   startCharge,
 } from "../../lib/api";
+import {
+  ensureGuest,
+  getGuestQuote,
+  startGuestCharge,
+} from "../../lib/guest-api";
+import { openCardStep } from "../../lib/guest-card";
+import { rememberStart } from "../../lib/guest-pending";
+import {
+  refusalOf,
+  typedEmail,
+  type GuestQuote,
+  type Refusal,
+} from "../../lib/guest";
+import { FINAL_REFUSALS, refusalText } from "../../lib/guest-words";
 import { cardReturnNotice, useCardReturn } from "../../lib/card-return";
 import { cardStep, withReturnedCard } from "../../lib/card-step";
 import { cardLabel, problemText } from "../../lib/charge-words";
+import { isOfflineDemo } from "../../lib/config";
 import {
   oneRequest,
   startProblem,
@@ -73,9 +90,18 @@ export default function ConfirmCharge() {
     ids?: string;
   }>();
   const token = auth.token;
+  // Signed out on a network that lets a driver charge without an account: the guest's
+  // confirm screen, with "Sign in instead" under it (README decision 11).
+  const guestOn = useGuestCharging();
+  const guest = auth.state === "signedOut" && guestOn;
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const [picked, setPicked] = useState<string | null>(null);
   const [quote, setQuote] = useState<Quote | null>(null);
+  const [guestQuote, setGuestQuote] = useState<GuestQuote | null>(null);
+  const [refusal, setRefusal] = useState<Refusal | null>(null);
+  const [email, setEmail] = useState("");
+  const [emailBad, setEmailBad] = useState(false);
+  const [openCharge, setOpenCharge] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   // What "Add a card" said, in demo mode or when it failed.
@@ -89,9 +115,12 @@ export default function ConfirmCharge() {
   const returned = useRef<CardCheckoutResult | null>(null);
 
   useEffect(() => {
-    if (!token) return;
+    if (!token && !guest) return;
     let live = true;
-    Promise.all([getLocation(id), getCards(token)]).then(
+    Promise.all([
+      getLocation(id),
+      token ? getCards(token) : Promise.resolve([] as SavedCard[]),
+    ]).then(
       ([location, cards]) =>
         live &&
         setLoad({
@@ -112,7 +141,7 @@ export default function ConfirmCharge() {
     return () => {
       live = false;
     };
-  }, [id, token]);
+  }, [id, token, guest]);
 
   const options = useMemo<Option[]>(() => {
     if (load.state !== "ready") return [];
@@ -167,6 +196,21 @@ export default function ConfirmCharge() {
   }, [options, evse, picked]);
 
   const choice = options.find((o) => o.key === picked);
+
+  // A guest's quote: the price, hold and terms, read before any card page.
+  useEffect(() => {
+    if (!guest || !choice) return;
+    let live = true;
+    setGuestQuote(null);
+    setRefusal(null);
+    getGuestQuote(id, choice.evseUid, choice.connectorId).then(
+      (q) => live && setGuestQuote(q),
+      (e: unknown) => live && setRefusal(refusalOf(e)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [guest, id, choice?.evseUid, choice?.connectorId]);
 
   useEffect(() => {
     if (!token || !choice) return;
@@ -243,7 +287,62 @@ export default function ConfirmCharge() {
     }
   };
 
-  if (auth.state === "signedOut")
+  /**
+   * The first step of a guest start: the card step is opened on Stripe's own surface
+   * (a redirect on the web, the PaymentSheet on phones, a labelled stand-in in the
+   * demo), and the charge page takes it from there. The request ID is kept until the
+   * server answers for sure, so a retry replays the same start.
+   */
+  const startAsGuest = async () => {
+    if (!choice || !guestQuote) return;
+    const typed = typedEmail(email);
+    setEmailBad(typed === null);
+    if (typed === null) return;
+    setBusy(true);
+    setError("");
+    setRefusal(null);
+    setOpenCharge(null);
+    let left = false;
+    try {
+      await ensureGuest();
+      const input = {
+        locationId: id,
+        evseUid: choice.evseUid,
+        connectorId: choice.connectorId,
+        ...(typed ? { email: typed } : {}),
+        mode: guestQuote.mode,
+        limitMultiple: guestQuote.limitMultiple,
+      };
+      const used = request.id;
+      const res = await request.send(
+        (requestId) => startGuestCharge({ ...input, requestId }),
+        (r) => r.state === "busy",
+      );
+      if (res.state === "busy") return setOpenCharge(res.charge.id);
+      rememberStart(res.charge.id, { ...input, requestId: used });
+      const outcome = await openCardStep(
+        res.cardStep ?? { kind: "demo" },
+        { amount: guestQuote.holdAmount, currency: guestQuote.currency },
+        res.charge.id,
+      );
+      left = outcome === "left";
+      if (!left)
+        router.replace({
+          pathname: "/c/[id]",
+          params: {
+            id: res.charge.id,
+            ...(outcome === "paid" ? { card: "return" } : {}),
+          },
+        });
+    } catch (e) {
+      setRefusal(refusalOf(e));
+    } finally {
+      // On the web the page is gone once Stripe's has opened: stay busy until then.
+      if (!left) setBusy(false);
+    }
+  };
+
+  if (auth.state === "signedOut" && !guest)
     return (
       <Page title={t("confirm.title")}>
         <Notice kind="info">{t("confirm.signIn")}</Notice>
@@ -291,7 +390,10 @@ export default function ConfirmCharge() {
     ]),
   ];
   return (
-    <Page title={t("confirm.title")} testID="confirm-screen">
+    <Page
+      title={guest ? t("guest.confirmTitle") : t("confirm.title")}
+      testID="confirm-screen"
+    >
       <Text
         style={[type.strong, { color: c.text, fontSize: fs(fontSize.lg) }]}
         testID="confirm-place"
@@ -407,30 +509,38 @@ export default function ConfirmCharge() {
               ))}
           </View>
         ) : null}
-        <Fact
-          label={t("confirm.hold")}
-          value={
-            quote?.holdAmount != null
-              ? i18n.minor(quote.holdAmount, quote.currency)
-              : "…"
-          }
-          strong
-          testID="confirm-hold"
-        />
-        <Fact
-          label={t("confirm.card")}
-          value={card ? cardLabel(card) : t("confirm.noCard")}
-          testID="confirm-card"
-        />
+        {guest ? (
+          <GuestTerms quote={guestQuote} />
+        ) : (
+          <>
+            <Fact
+              label={t("confirm.hold")}
+              value={
+                quote?.holdAmount != null
+                  ? i18n.minor(quote.holdAmount, quote.currency)
+                  : "…"
+              }
+              strong
+              testID="confirm-hold"
+            />
+            <Fact
+              label={t("confirm.card")}
+              value={card ? cardLabel(card) : t("confirm.noCard")}
+              testID="confirm-card"
+            />
+          </>
+        )}
         <View style={styles.gap}>
-          <Text
-            style={[
-              type.body,
-              { color: c.muted, fontSize: fs(fontSize.sm + 1) },
-            ]}
-          >
-            {t("confirm.holdNote")}
-          </Text>
+          {!guest && (
+            <Text
+              style={[
+                type.body,
+                { color: c.muted, fontSize: fs(fontSize.sm + 1) },
+              ]}
+            >
+              {t("confirm.holdNote")}
+            </Text>
+          )}
           {quote?.mayRaise && (
             <Text
               style={[
@@ -441,18 +551,18 @@ export default function ConfirmCharge() {
               {t("confirm.raiseNote")}
             </Text>
           )}
-          {quote?.demo && (
+          {(quote?.demo || (guest && isOfflineDemo())) && (
             <Text
               style={[
                 type.strong,
                 { color: c.text, fontSize: fs(fontSize.sm + 1) },
               ]}
             >
-              {t("confirm.demo")}
+              {guest ? t("guest.demo") : t("confirm.demo")}
             </Text>
           )}
         </View>
-        {addHere ? (
+        {guest ? null : addHere ? (
           <>
             {cardNote && (
               <Notice kind={cardNote.kind} testID="confirm-add-card-note">
@@ -488,16 +598,59 @@ export default function ConfirmCharge() {
         )}
       </Card>
 
-      {quote && quote.holdAmount === null && (
+      {guest && refusal && (
+        <Notice kind="error" testID="guest-refusal">
+          {refusalText(refusal)}
+        </Notice>
+      )}
+      {guest && openCharge && (
+        <Notice
+          kind="warning"
+          title={t("guest.open.title")}
+          testID="guest-open"
+        >
+          {t("guest.open.body")}
+        </Notice>
+      )}
+      {guest && openCharge && (
+        <Button
+          label={t("guest.open.show")}
+          onPress={() =>
+            router.push({ pathname: "/c/[id]", params: { id: openCharge } })
+          }
+          testID="guest-open-show"
+        />
+      )}
+      {guest &&
+        (refusal && FINAL_REFUSALS.includes(refusal) ? (
+          <Button
+            label={t("guest.signInInstead")}
+            onPress={() => router.push("/account")}
+            testID="guest-sign-in"
+          />
+        ) : (
+          <GuestAction
+            email={email}
+            onEmail={(v) => {
+              setEmail(v);
+              setEmailBad(false);
+            }}
+            emailBad={emailBad}
+            quote={guestQuote}
+            busy={busy}
+            onContinue={() => void startAsGuest()}
+          />
+        ))}
+      {!guest && quote && quote.holdAmount === null && (
         <Notice kind="error">{t("confirm.noPayments")}</Notice>
       )}
-      {error ? (
+      {!guest && error ? (
         <Notice kind="error" testID="confirm-error">
           {error}
         </Notice>
       ) : null}
       {/* No card yet on the web: "Add a card" above is the one way on. */}
-      {!addHere && (
+      {!guest && !addHere && (
         <>
           {!card && (
             <Notice kind="info">

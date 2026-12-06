@@ -1018,6 +1018,7 @@ describe("setup: nothing for a visitor who is not signed in", () => {
       sweptAt: ago(40_000),
     },
     admins: 2,
+    guest: { enabled: false, appAddress: false, modeSaved: false },
     peers: { total: 3, registered: 3, hubs: 1, trustedParties: 2 },
     ...over,
   });
@@ -1042,6 +1043,29 @@ describe("setup: nothing for a visitor who is not signed in", () => {
   afterEach(() => {
     signedInAdmin.current = null;
     process.env = { ...saved };
+  });
+
+  it("shows the guest charging check after the six stops, off by default and by name when on", () => {
+    const off = view(healthy());
+    expect(off).toContain('aria-labelledby="guest-check-h"');
+    expect(off).toContain("Guest charging is off, as it is by default");
+    // It is not a seventh stop: the lane still lists six.
+    expect(off.match(/id="stop-\d"/g)).toHaveLength(6);
+    const on = view(
+      healthy({
+        guest: { enabled: true, appAddress: true, modeSaved: true },
+      }),
+    );
+    expect(on).toContain("In order");
+    expect(on).toContain("all in order");
+    const broken = view(
+      healthy({
+        guest: { enabled: true, appAddress: false, modeSaved: false },
+      }),
+    );
+    expect(broken).toContain("DRIVER_APP_URL");
+    expect(broken).toContain("No settlement mode is saved");
+    expect(broken).not.toContain("drive.example");
   });
 
   it("the server sends a visitor no setting's name, no config error and no secret flag", async () => {

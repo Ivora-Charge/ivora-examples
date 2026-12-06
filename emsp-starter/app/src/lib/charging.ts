@@ -60,9 +60,16 @@ export type CommandView = {
 
 /**
  * Why we stopped a session: `hold_increment_declined` when the card did not approve a
- * higher hold (never a charger fault), `other`, or null when we did not stop it.
+ * higher hold (never a charger fault); for a guest, `hold_limit_reached` (the cost came
+ * near the hold) or `session_limit_reached` (the session limit); `other`; or null when
+ * we did not stop it.
  */
-export type StopCode = "hold_increment_declined" | "other" | null;
+export type StopCode =
+  | "hold_increment_declined"
+  | "hold_limit_reached"
+  | "session_limit_reached"
+  | "other"
+  | null;
 
 export type PaymentStatus =
   "pending" | "held" | "failed" | "captured" | "released" | "expired";

@@ -28,6 +28,7 @@ import {
   type Palette,
 } from "../theme";
 import { useAuth } from "./AuthProvider";
+import { useGuestCharging } from "./StatusProvider";
 import { Button, Section } from "./Controls";
 import { ChargerList, rowsOf, type Row } from "./ChargerList";
 import { Icon, StatusGlyph } from "./Icon";
@@ -91,6 +92,11 @@ export function ChargerDetail({
   const wide = useWide();
   const insets = useSafeAreaInsets();
   const auth = useAuth();
+  // Signed out, a driver can still charge where the network allows it without an
+  // account: "Charge here" opens the guest confirm screen.
+  const guestOn = useGuestCharging();
+  const canCharge =
+    auth.state === "signedIn" || (auth.state === "signedOut" && guestOn);
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const [attempt, setAttempt] = useState(0);
   // Starred when any member is, as the server counts a place; starring sets all.
@@ -175,7 +181,7 @@ export function ChargerDetail({
   const evseIdsOf = (all: Row[]) =>
     all.flatMap((r) => (r.evse.evse_id ? [r.evse.evse_id] : []));
   const charge = (r: Row, all: Row[]) =>
-    auth.state === "signedIn"
+    canCharge
       ? router.push({
           pathname: "/charge/[id]",
           params: {
@@ -455,10 +461,8 @@ export function ChargerDetail({
           <ChargerList
             locations={locs}
             level={sectionLevel}
-            signedIn={auth.state === "signedIn"}
-            onScan={() =>
-              router.push(auth.state === "signedIn" ? "/start" : "/account")
-            }
+            signedIn={canCharge}
+            onScan={() => router.push(canCharge ? "/start" : "/account")}
             onCharge={(r) => charge(r, rows)}
           />
         </Section>
@@ -572,15 +576,15 @@ export function ChargerDetail({
       />
       <Button
         label={
-          auth.state !== "signedIn"
+          !canCharge
             ? t("detail.signInToCharge")
             : single
               ? t("detail.chargeHere")
               : t("charger.scanOrType")
         }
-        icon={single || auth.state !== "signedIn" ? "bolt" : "scan"}
+        icon={single || !canCharge ? "bolt" : "scan"}
         onPress={() =>
-          auth.state !== "signedIn"
+          !canCharge
             ? router.push("/account")
             : single
               ? router.push(`/charge/${ids[0]}`)

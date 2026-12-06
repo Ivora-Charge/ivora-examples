@@ -4,7 +4,9 @@ import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { useAuth } from "../../components/AuthProvider";
 import { FavouriteList, HistoryList } from "../../components/ChargeLists";
 import { Button } from "../../components/Controls";
+import { GuestCharges } from "../../components/GuestCharges";
 import { LiveCharge } from "../../components/LiveCharge";
+import { useGuestCharging } from "../../components/StatusProvider";
 import { Card, Notice } from "../../components/Page";
 import { t } from "../../i18n";
 import { getActiveCharge, getFavourites, getHistory } from "../../lib/api";
@@ -20,6 +22,7 @@ export default function Charging() {
   const { c } = useTheme();
   const { fs } = useScale();
   const auth = useAuth();
+  const guestOn = useGuestCharging();
   const token = auth.token;
   const [charge, setCharge] = useState<Charge | null>(null);
   const [history, setHistory] = useState<HistoryItem[] | null>(null);
@@ -85,7 +88,9 @@ export default function Charging() {
       contentContainerStyle={styles.page}
     >
       {title}
-      {auth.state === "signedOut" ? (
+      {auth.state === "signedOut" && guestOn ? (
+        <GuestCharges />
+      ) : auth.state === "signedOut" ? (
         <View style={[styles.card, { backgroundColor: c.surface }]}>
           <Text
             style={[type.body, { color: c.muted, fontSize: fs(fontSize.md) }]}

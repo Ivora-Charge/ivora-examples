@@ -2,12 +2,14 @@ import { router } from "expo-router";
 import { useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useAuth } from "../components/AuthProvider";
+import { useGuestCharging } from "../components/StatusProvider";
 import { Button } from "../components/Controls";
 import { Field } from "../components/Field";
 import { Card, Notice, Page } from "../components/Page";
 import { Scanner, scannerAvailable } from "../components/Scanner";
 import { t } from "../i18n";
 import { ApiError, getLocation, searchLocations } from "../lib/api";
+import { openGuestChargeAt } from "../lib/guest-api";
 import { chargerCode, evseForCode } from "../lib/qr";
 import { NO_FILTERS } from "../lib/search";
 import type { LocationSummary } from "../lib/types";
@@ -22,6 +24,7 @@ export default function Start() {
   const { c } = useTheme();
   const { fs } = useScale();
   const auth = useAuth();
+  const guestOn = useGuestCharging();
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -29,6 +32,12 @@ export default function Start() {
 
   const open = async (locationId: string, id: string) => {
     const location = await getLocation(locationId);
+    // A guest who scans the charger of a charge this device has open gets that charge.
+    if (auth.state === "signedOut") {
+      const held = await openGuestChargeAt(location.id).catch(() => null);
+      if (held)
+        return router.replace({ pathname: "/c/[id]", params: { id: held } });
+    }
     const evse = evseForCode(location.evses, id);
     router.push({
       pathname: "/charge/[id]",
@@ -59,7 +68,7 @@ export default function Start() {
     }
   };
 
-  if (auth.state === "signedOut")
+  if (auth.state === "signedOut" && !guestOn)
     return (
       <Page title={t("start.title")}>
         <Notice kind="info">{t("confirm.signIn")}</Notice>
