@@ -148,7 +148,7 @@ async function onGuestCardStep(
 
 async function onIntent(type: string, pi: PaymentIntent, deps: PaymentDeps) {
   // A second charge's own PaymentIntent: never the hold's (see the file comment).
-  if (await onRestIntent(pi, deps)) return;
+  if (await onRestIntent(type, pi, deps)) return;
   const p = await paymentOf(pi, deps);
   if (!p) return;
   if (await onGuestCardStep(type, pi, p, deps)) return;

@@ -1437,6 +1437,48 @@ describe("N3: a payment_intent.succeeded for the second charge and the deadline,
     expect(await blockedCard()).toBe(true);
     expect(stripe.intent(pi.id)!.status).toBe("canceled");
   });
+
+  it("an event that says nothing of the end (created, processing, requires_action) is never read as a refusal", async () => {
+    const g = await charging();
+    noAnswer(CHARGE, 2, true);
+    await billed(g, 40);
+    const [pi] = stripe.restIntents();
+    expect(pi.status).toBe("succeeded");
+    // As Stripe may show it before the confirm had its answer.
+    for (const [type, status] of [
+      ["payment_intent.created", "requires_payment_method"],
+      ["payment_intent.created", "requires_confirmation"],
+      ["payment_intent.processing", "processing"],
+      ["payment_intent.requires_action", "requires_action"],
+      // A snapshot that contradicts its own event is not acted on either.
+      ["payment_intent.succeeded", "requires_payment_method"],
+      ["payment_intent.payment_failed", "succeeded"],
+    ])
+      await webhook(type, { ...pi, status, amount_received: 0 });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "pending",
+      failureCode: null,
+    });
+    const p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({
+      status: "captured",
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: null,
+      cardDeletedAt: null,
+    });
+    expect(await blockedCard()).toBe(false);
+    // Nothing was cancelled, and the hold's payment was not touched.
+    expect(stripe.intent(pi.id)!.status).toBe("succeeded");
+    expect(stripe.restIntents()).toHaveLength(1);
+    // The event that does say it ends it, once.
+    await webhook("payment_intent.succeeded", { ...pi });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      paymentIntentId: pi.id,
+    });
+    expect((await paymentOf(g.commandId)).cardDeletedAt).not.toBeNull();
+  });
 });
 
 describe("disputes of either charge (section 6, N5)", () => {

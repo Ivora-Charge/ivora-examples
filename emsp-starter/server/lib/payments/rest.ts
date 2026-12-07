@@ -1003,8 +1003,20 @@ export async function finishRestSafely(
  * call that made it, and these events back it up. It never touches the hold: a
  * `payment_intent.canceled` here confirms the cancel of a failed second charge and
  * nothing else. True when the event was a second charge's.
+ *
+ * Only the three events that say how it ended are acted on. Any other
+ * (`payment_intent.created`, `.processing`, `.requires_action`, …) may show the
+ * PaymentIntent as it was before its confirm had an answer, which looks like a refusal
+ * and is not one: it changes nothing here.
  */
+export const REST_INTENT_EVENTS: readonly string[] = [
+  "payment_intent.succeeded",
+  "payment_intent.payment_failed",
+  "payment_intent.canceled",
+];
+
 export async function onRestIntent(
+  type: string,
   pi: PaymentIntent,
   deps: PaymentDeps,
 ): Promise<boolean> {
@@ -1019,7 +1031,11 @@ export async function onRestIntent(
     if (p) rest = await deps.payments.getRest(p.id);
   }
   // Marked as a second charge: from here on it is never read as a hold's event.
-  if (!p || !rest) return true;
+  if (!p || !rest || !REST_INTENT_EVENTS.includes(type)) return true;
+  // The event's own word, not only the snapshot's status: a success is taken from
+  // `succeeded` alone, and the other two never from a snapshot that says "paid".
+  if ((type === "payment_intent.succeeded") !== (pi.status === "succeeded"))
+    return true;
   await applyIntent(p, rest, pi, deps, "webhook");
   await finishRest(p, deps);
   return true;
