@@ -83,7 +83,7 @@ const https = (url: string | null | undefined) =>
 /**
  * The agreement of Charge the rest: a box, not ticked until the guest ticks it, with
  * the server's sentence as its label. The whole row is the control, so the tap target
- * is the text as well as the box.
+ * is the text as well as the box. With a keyboard, Space or Enter ticks it.
  */
 function Agreement({
   text,
@@ -102,6 +102,15 @@ function Agreement({
       aria-checked={ticked}
       aria-label={text}
       onPress={() => onChange(!ticked)}
+      // Web: a checkbox is ticked with Space; a Pressable alone answers only Enter
+      // unless it is a button. React Native's types lack `onKeyDown`.
+      {...({
+        onKeyDown: (e: { key?: string; preventDefault?: () => void }) => {
+          if (e.key !== " " && e.key !== "Spacebar") return;
+          e.preventDefault?.();
+          onChange(!ticked);
+        },
+      } as object)}
       style={styles.agree}
       testID="guest-agree"
     >

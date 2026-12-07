@@ -223,6 +223,121 @@ test("the link can be replaced and turned off", async ({ page }) => {
   await expect(page.getByTestId("keep-url")).toHaveCount(0);
 });
 
+// Charge the rest, at the one sample place the demo shows it at (Ring Road Services
+// East): the agreement's box before the card, a cost above the hold, and the receipt
+// with two charges.
+const REST_CODE = "zz-mck-e111";
+
+test("Charge the rest: the later charge and the saved card are on screen, and nothing goes on until the box is ticked", async ({
+  page,
+}) => {
+  await offline(page);
+  await confirmAt(page, REST_CODE);
+  await expect(page.getByTestId("confirm-place")).toHaveText(
+    "Ring Road Services East",
+  );
+  await expect(page.getByTestId("guest-hold")).toContainText("€25.00 held");
+  await expect(page.getByTestId("guest-bill")).toContainText(
+    "Up to €25.00 it comes from the hold",
+  );
+  await expect(page.getByTestId("guest-later")).toContainText(
+    "we charge the amount above €25.00 to the same card",
+  );
+  await expect(page.getByTestId("guest-later")).toContainText(
+    "never more than €75.00",
+  );
+  await expect(page.getByTestId("guest-stop")).toContainText(
+    "before the cost reaches €75.00",
+  );
+  // The card is saved in this mode, and the screen never says otherwise.
+  await expect(page.getByTestId("guest-not-saved")).toContainText(
+    "saves your card",
+  );
+  await expect(page.getByTestId("guest-ceiling")).toHaveCount(0);
+  await expect(page.getByText("Your card is not saved.")).toHaveCount(0);
+
+  // The box is not ticked for the guest, and its label is the whole agreement.
+  const box = page.getByTestId("guest-agree");
+  await expect(box).toHaveAttribute("aria-checked", "false");
+  await expect(box).toContainText(
+    "may charge it once more, without asking me again",
+  );
+  await expect(box).toContainText("at most €50.00, within 7 days from now");
+  await expect(page.getByTestId("guest-agree-hint")).toHaveText(
+    "Tick the box to continue.",
+  );
+  expect(await scan(page)).toEqual([]);
+
+  // "Continue to card" does nothing until then.
+  await page.getByTestId("guest-continue").click();
+  await expect(page.getByTestId("guest-agree-hint")).toHaveAttribute(
+    "role",
+    "alert",
+  );
+  await expect(page.getByTestId("guest-demo-card")).toHaveCount(0);
+  await expect(page.getByTestId("confirm-screen")).toBeVisible();
+
+  // By keyboard too: the box is a checkbox.
+  await box.focus();
+  await page.keyboard.press("Space");
+  await expect(box).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("guest-agree-hint")).toHaveCount(0);
+  expect(await scan(page)).toEqual([]);
+  await page.getByTestId("guest-continue").click();
+  await expect(page.getByTestId("guest-demo-card")).toBeVisible();
+});
+
+test("Charge the rest: above the hold the page says the rest is charged at the end, and the receipt shows both charges", async ({
+  page,
+}) => {
+  // The demo's cost follows the clock: it is moved on, so nobody waits minutes.
+  await page.clock.install();
+  const external = await offline(page);
+  await confirmAt(page, REST_CODE);
+  await page.getByTestId("guest-agree").click();
+  await page.getByTestId("guest-continue").click();
+  await expect(page.getByTestId("guest-demo-card")).toBeVisible();
+  await page.getByTestId("demo-approve").click();
+  await expect(page.getByTestId("live-stop")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId("guest-hold-note")).toContainText(
+    "We ask the charger to stop before the cost reaches €75.00",
+  );
+
+  // Three minutes on: about €30 at this charger's price, above the €25.00 hold.
+  await page.clock.fastForward("03:00");
+  await expect(page.getByTestId("guest-hold-note")).toContainText(
+    "€25.00 is held; the rest is charged to your card at the end",
+    { timeout: 15_000 },
+  );
+  await expect(page.getByTestId("guest-hold-note")).toContainText("€75.00");
+  expect(await scan(page)).toEqual([]);
+
+  await page.getByTestId("live-stop").click();
+  await expect(page.getByTestId("receipt-charged")).toBeVisible({
+    timeout: 15_000,
+  });
+  await expect(page.getByTestId("receipt-from-hold")).toContainText("€25.00");
+  const cents = async (id: string) =>
+    Math.round(
+      Number(
+        ((await page.getByTestId(id).textContent()) ?? "").replace(
+          /[^0-9.]/g,
+          "",
+        ),
+      ) * 100,
+    );
+  const above = await cents("receipt-above-hold");
+  expect(above).toBeGreaterThan(0);
+  // The total is the two charges, to the cent.
+  expect(await cents("receipt-charged")).toBe(2500 + above);
+  await expect(page.getByTestId("receipt-two-charges")).toContainText(
+    "Your statement shows two charges for this session: €25.00 and",
+  );
+  await expect(page.getByTestId("guest-above-hold")).toHaveCount(0);
+  expect(await scan(page)).toEqual([]);
+  expect(external).toEqual([]);
+});
+
 test("a signed-in driver keeps today's confirm screen", async ({ page }) => {
   await offline(page);
   await page.getByTestId("tab-account").click();
