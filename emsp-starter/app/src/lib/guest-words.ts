@@ -171,8 +171,7 @@ export function holdNote(
   cost: GuestSession["cost"],
 ): { above: boolean; text: string } {
   const money = (minor: number) => i18n.minor(minor, pay.currency);
-  const held =
-    pay.charges?.hold.held || pay.authorizedAmount || pay.holdAmount;
+  const held = pay.charges?.hold.held || pay.authorizedAmount || pay.holdAmount;
   if (pay.settlementMode !== "charge_rest" || !pay.limitAmount)
     return {
       above: false,
@@ -217,7 +216,8 @@ export function receiptNotes(
             rest: money(m.rest.charged),
           })
         : null,
-    pending: m.rest?.status === "pending" ? t("guest.receipt.restPending") : null,
+    pending:
+      m.rest?.status === "pending" ? t("guest.receipt.restPending") : null,
     shortfall:
       m.shortfallText ??
       (r.shortfall
