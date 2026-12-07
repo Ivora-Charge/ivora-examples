@@ -253,3 +253,35 @@ test("the status API and OCPI versions answer programs as before", async ({
   ]);
   expect(await versions.json()).toMatchObject({ status_code: 2000 });
 });
+
+test("signed out where guest charging is off, the app asks for sign-in alone", async ({
+  page,
+  request,
+}) => {
+  // The demo server leaves GUEST_CHARGING unset, as a deployment does by default.
+  expect(
+    (await (await request.get("/api/v1/status")).json()).guest_charging,
+  ).toBe(false);
+  const seen = await watch(page);
+  await page.goto("/");
+  // The banner shows once the app has read the status: what follows is not just the
+  // screen of a status still loading.
+  await expect(page.getByTestId("demo-banner")).toBeVisible();
+  await page.getByTestId("place-Station Square").click();
+  await expect(page.getByTestId("charge")).toHaveText("Sign in to charge");
+
+  // A link to a charger's confirm screen offers no guest start either.
+  const search = await request.get("/api/v1/locations");
+  const { id } = (await search.json()).items[0];
+  await page.goto(`/charge/${id}`);
+  await expect(page.getByTestId("demo-banner")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Sign in to charge" }),
+  ).toBeVisible();
+  await expect(page.getByTestId("guest-continue")).toHaveCount(0);
+  expect(seen.api().filter((r) => r.url().includes("/api/v1/guest"))).toEqual(
+    [],
+  );
+  expect(seen.refused).toEqual([]);
+  expect(seen.outside()).toEqual([]);
+});

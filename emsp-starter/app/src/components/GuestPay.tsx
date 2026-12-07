@@ -243,14 +243,19 @@ export function GuestAction({
             minutes: i18n.number(quote?.cardPageMinutes ?? 10),
           })}
         </Text>
-        <Text style={small}>{t("guest.accept")}</Text>
+        {/* Nothing to accept where there is nothing to read. */}
         {(termsUrl || config.privacyUrl) && (
-          <View style={styles.links}>
-            {termsUrl && <Out label={t("guest.terms")} url={termsUrl} />}
-            {config.privacyUrl && (
-              <Out label={t("guest.privacy")} url={config.privacyUrl} />
-            )}
-          </View>
+          <>
+            <Text style={small} testID="guest-accept">
+              {t("guest.accept")}
+            </Text>
+            <View style={styles.links}>
+              {termsUrl && <Out label={t("guest.terms")} url={termsUrl} />}
+              {config.privacyUrl && (
+                <Out label={t("guest.privacy")} url={config.privacyUrl} />
+              )}
+            </View>
+          </>
         )}
       </View>
       <Button
