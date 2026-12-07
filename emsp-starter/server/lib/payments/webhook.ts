@@ -6,6 +6,7 @@ import { confirmCardStep, recordCardDecline } from "@/lib/guests/start";
 import { logText, SafeLogError } from "@/lib/server/log-error";
 import { onCheckoutCompleted } from "./cards";
 import type { PaymentDeps } from "./registry";
+import { finishRestSafely, onRestIntent } from "./rest";
 import {
   audit,
   blockGuestCard,
@@ -17,7 +18,13 @@ import {
   settleCdr,
   unqueued,
 } from "./settle";
-import { isHoldUnknown, refundStatusOf, type Payment } from "./store";
+import {
+  isHoldUnknown,
+  refundStatusOf,
+  type ChargeKind,
+  type Payment,
+  type RestCharge,
+} from "./store";
 import type { Charge, PaymentIntent, Refund as StripeRefund } from "./stripe";
 
 /**
@@ -36,6 +43,15 @@ import type { Charge, PaymentIntent, Refund as StripeRefund } from "./stripe";
  * it had before is kept in its note and the audit entry. Once Stripe has stopped
  * delivering an event, the payment sweep looks such a PaymentIntent up instead
  * (lib/payments/settle.ts, lookUpHoldUnknown).
+ *
+ * **Two charges.** A guest payment in Charge the rest may have a second PaymentIntent,
+ * the second charge (lib/payments/rest.ts). Its events are told apart first, by
+ * `kind: rest` in the metadata or by its ID on the reserved row, and never read as the
+ * hold's: a `payment_intent.canceled` for it confirms the cancel of a failed second
+ * charge and does not release, expire or change the hold's payment. A
+ * `payment_intent.succeeded` for it that comes after the row was ended as not paid is
+ * recorded as money received, for a person (`rest_late_success`). Refunds and disputes
+ * are matched to the charge they are of.
  */
 export const SIGNATURE_TOLERANCE_S = 300;
 
@@ -131,6 +147,8 @@ async function onGuestCardStep(
 }
 
 async function onIntent(type: string, pi: PaymentIntent, deps: PaymentDeps) {
+  // A second charge's own PaymentIntent: never the hold's (see the file comment).
+  if (await onRestIntent(pi, deps)) return;
   const p = await paymentOf(pi, deps);
   if (!p) return;
   if (await onGuestCardStep(type, pi, p, deps)) return;
@@ -158,6 +176,26 @@ async function onIntent(type: string, pi: PaymentIntent, deps: PaymentDeps) {
         );
       return;
     }
+    // Charge the rest: the card step saved the card on a Customer. Keep it on the
+    // payment, so the sweep deletes the card and the Customer of a hold that came too
+    // late (lib/payments/rest.ts).
+    if (
+      p.settlementMode === "charge_rest" &&
+      !p.stripeCustomerId &&
+      typeof pi.customer === "string" &&
+      /^cus_[A-Za-z0-9_]+$/.test(pi.customer)
+    )
+      await deps.payments.transition(
+        p.id,
+        [p.status],
+        {
+          stripeCustomerId: pi.customer,
+          ...(!p.paymentMethodId && typeof pi.payment_method === "string"
+            ? { paymentMethodId: pi.payment_method }
+            : {}),
+        },
+        now,
+      );
     // An orphan is never `held`, so there is only its PaymentIntent to cancel.
     const on = await cancelIntent(
       { ...p, paymentIntentId: pi.id },
@@ -262,12 +300,31 @@ async function onIntent(type: string, pi: PaymentIntent, deps: PaymentDeps) {
   }
 }
 
+/** The payment and the charge of a PaymentIntent: the hold's, or the second charge's. */
+async function chargeOfIntent(
+  paymentIntentId: string,
+  deps: PaymentDeps,
+): Promise<{ p: Payment; charge: ChargeKind; rest: RestCharge | null } | null> {
+  const hold = await deps.payments.getByIntent(paymentIntentId);
+  if (hold) return { p: hold, charge: "hold", rest: null };
+  const rest = await deps.payments.getRestByIntent(paymentIntentId);
+  if (!rest) return null;
+  const p = await deps.payments.get(rest.paymentId);
+  return p ? { p, charge: "rest", rest } : null;
+}
+
 async function onCharge(type: string, charge: Charge, deps: PaymentDeps) {
   if (!charge.payment_intent) return;
-  const p = await deps.payments.getByIntent(charge.payment_intent);
-  if (!p) return;
+  const found = await chargeOfIntent(charge.payment_intent, deps);
+  if (!found) return;
+  const { p } = found;
   const now = nowOf(deps).toISOString();
-  if (type === "charge.expired" && p.status === "held") {
+  // Only the hold's own charge can expire the hold.
+  if (
+    type === "charge.expired" &&
+    found.charge === "hold" &&
+    p.status === "held"
+  ) {
     const done = await deps.payments.transition(
       p.id,
       ["held"],
@@ -277,9 +334,10 @@ async function onCharge(type: string, charge: Charge, deps: PaymentDeps) {
     if (done) await audit(deps, "payment.expired", done, { source: "webhook" });
   }
   if (type === "charge.refunded") {
-    // Refunds we made are counted already; more than that was refunded elsewhere.
+    // Refunds we made of this charge are counted already; more than that was refunded
+    // elsewhere.
     const ours = (await deps.payments.listRefunds(p.id))
-      .filter((r) => r.status !== "failed")
+      .filter((r) => r.charge === found.charge && r.status !== "failed")
       .reduce((sum, r) => sum + r.amount, 0);
     if (charge.amount_refunded > ours && p.review !== "refund_outside") {
       const done = await deps.payments.transition(
@@ -289,7 +347,10 @@ async function onCharge(type: string, charge: Charge, deps: PaymentDeps) {
         now,
       );
       if (done)
-        await audit(deps, "payment.review", done, { reason: "refund_outside" });
+        await audit(deps, "payment.review", done, {
+          reason: "refund_outside",
+          charge: found.charge,
+        });
     }
   }
 }
@@ -304,11 +365,16 @@ async function onRefund(re: StripeRefund, deps: PaymentDeps) {
     const paymentId = re.metadata?.payment_id;
     if (typeof id !== "string" || typeof paymentId !== "string") return;
     const p = await deps.payments.get(paymentId);
-    if (!p || !re.payment_intent || p.paymentIntentId !== re.payment_intent)
-      return;
+    if (!p || !re.payment_intent) return;
     r =
       (await deps.payments.listRefunds(p.id)).find((x) => x.id === id) ?? null;
     if (!r) return;
+    // Only a refund of the PaymentIntent of the row's own charge settles the row.
+    const intent =
+      r.charge === "rest"
+        ? ((await deps.payments.getRest(p.id))?.paymentIntentId ?? null)
+        : p.paymentIntentId;
+    if (intent !== re.payment_intent) return;
   }
   const status = refundStatusOf(re.status);
   const done = await deps.payments.settleRefund(r.id, status, re.id);
@@ -318,26 +384,90 @@ async function onRefund(re: StripeRefund, deps: PaymentDeps) {
       await audit(deps, `payment.refund_${done.status}`, p, {
         refund_id: done.id,
         amount: done.amount,
+        charge: done.charge,
         source: "webhook",
       });
   }
 }
 
-async function onDispute(dispute: Record<string, unknown>, deps: PaymentDeps) {
+/** Stripe's statuses of a dispute that is over. */
+const DISPUTE_CLOSED = ["won", "lost", "warning_closed"];
+
+/**
+ * A dispute of either charge (Amendment 1, section 6). Which charge is disputed is
+ * stored while the dispute is open (`hold_disputed_at` on the payment, `disputed_at` on
+ * the second charge), for the split refund, and cleared when it closes. Every dispute
+ * event puts the payment in review and blocks a guest's card. A dispute that comes
+ * before the second charge skips it, and the saved card is deleted at once (N5).
+ */
+async function onDispute(
+  type: string,
+  dispute: Record<string, unknown>,
+  deps: PaymentDeps,
+) {
   const pi = dispute.payment_intent;
   if (typeof pi !== "string") return;
-  const p = await deps.payments.getByIntent(pi);
-  if (!p) return;
+  const found = await chargeOfIntent(pi, deps);
+  if (!found) return;
+  const { p, charge, rest } = found;
   const now = nowOf(deps).toISOString();
+  const closed =
+    type === "charge.dispute.closed" ||
+    (typeof dispute.status === "string" &&
+      DISPUTE_CLOSED.includes(dispute.status));
+  if (closed) {
+    // Over: the charge can be refunded from here again.
+    let cleared = false;
+    if (charge === "rest" && rest?.disputedAt)
+      cleared = !!(await deps.payments.updateRest(
+        rest.id,
+        [rest.status],
+        { disputedAt: null },
+        now,
+      ));
+    else if (charge === "hold" && p.holdDisputedAt)
+      cleared = !!(await deps.payments.transition(
+        p.id,
+        [p.status],
+        { holdDisputedAt: null },
+        now,
+      ));
+    if (cleared)
+      await audit(deps, "payment.dispute_closed", p, {
+        charge,
+        dispute_status:
+          typeof dispute.status === "string"
+            ? dispute.status.slice(0, 40)
+            : null,
+      });
+  } else if (charge === "rest" && rest && !rest.disputedAt)
+    await deps.payments.updateRest(
+      rest.id,
+      [rest.status],
+      { disputedAt: now },
+      now,
+    );
+  // Every dispute event, its end included, is for a person to look at, as before.
   const done = await deps.payments.transition(
     p.id,
     [p.status],
-    { review: "dispute", reviewedAt: null },
+    {
+      review: "dispute",
+      reviewedAt: null,
+      // Named only for a guest payment: the column comes with the guest migration.
+      ...(!closed && charge === "hold" && p.settlementMode && !p.holdDisputedAt
+        ? { holdDisputedAt: now }
+        : {}),
+    },
     now,
   );
-  if (done) await audit(deps, "payment.review", done, { reason: "dispute" });
+  if (done)
+    await audit(deps, "payment.review", done, { reason: "dispute", charge });
   // A guest's disputed card is blocked from guest charging, in every mode (decision 12).
   await blockGuestCard(done ?? p, "dispute", deps);
+  // Charge the rest: a second charge not yet made is skipped, and the card deleted.
+  if (p.settlementMode === "charge_rest")
+    await finishRestSafely(done ?? p, deps);
 }
 
 /**
@@ -410,7 +540,7 @@ export async function handleEvent(
       if (object.object === "refund")
         await onRefund(object as unknown as StripeRefund, deps);
     } else if (event.type.startsWith("charge.dispute."))
-      await onDispute(object, deps);
+      await onDispute(event.type, object, deps);
     else if (event.type.startsWith("charge.") && object.object === "charge")
       await onCharge(event.type, object as unknown as Charge, deps);
     else if (event.type === "setup_intent.succeeded")

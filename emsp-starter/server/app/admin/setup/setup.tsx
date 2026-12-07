@@ -92,6 +92,7 @@ payment_intent.payment_failed
 charge.refunded
 charge.expired
 charge.dispute.created
+charge.dispute.closed
 refund.created
 refund.updated
 refund.failed

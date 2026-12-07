@@ -13,6 +13,8 @@ export type PendingStart = {
   email?: string;
   mode: string;
   limitMultiple: number;
+  /** Charge the rest: the agreement the guest ticked, sent again with a replay. */
+  agreement?: { version: string; agreed: true };
 };
 
 const memory = new Map<string, PendingStart>();

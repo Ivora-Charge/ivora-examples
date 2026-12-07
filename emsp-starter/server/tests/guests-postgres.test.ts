@@ -557,14 +557,27 @@ describe("the guest charging setting", () => {
     ]);
   });
 
-  it("refuses Charge the rest until its second charge is built, and a multiple outside 2 to 5", async () => {
+  it("saves Charge the rest now that its second charge is built, and refuses a multiple outside 2 to 5", async () => {
+    const before = await guests.getSettings();
+    const saved = await saveGuestSettings(
+      {
+        rev: before.rev,
+        mode: "charge_rest",
+        limitMultiple: 3,
+        actor: "admin:a",
+      },
+      guests,
+    );
+    expect(saved).toMatchObject({
+      ok: true,
+      settings: { settlementMode: "charge_rest", rev: before.rev + 1 },
+    });
+    // As it was, for the tests after this one.
+    await db.query(
+      "update public.emsp_guest_settings set settlement_mode = $1, limit_multiple = $2",
+      [before.settlementMode, before.limitMultiple],
+    );
     const { rev } = await guests.getSettings();
-    expect(
-      await saveGuestSettings(
-        { rev, mode: "charge_rest", limitMultiple: 3, actor: "admin:a" },
-        guests,
-      ),
-    ).toEqual({ ok: false, error: "mode_not_available" });
     for (const limitMultiple of [1, 6, 2.5])
       expect(
         await saveGuestSettings(

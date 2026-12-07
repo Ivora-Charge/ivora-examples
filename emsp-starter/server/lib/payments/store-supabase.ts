@@ -17,9 +17,13 @@ import {
   type PaymentReconciliationRow,
   type PaymentSettlementMode,
   type PaymentStatus,
+  type ChargeKind,
   type PaymentStore,
   type Refund,
   type RefundStatus,
+  type RestCharge,
+  type RestPatch,
+  type RestStatus,
   type ReleaseReason,
   type ReserveOutcome,
   type ReviewReason,
@@ -58,6 +62,10 @@ type PaymentRow = {
   settlement_mode?: PaymentSettlementMode | null;
   limit_amount?: number | string | null;
   shortfall_reason?: ShortfallReason | null;
+  stripe_customer_id?: string | null;
+  rest_deadline?: string | null;
+  card_deleted_at?: string | null;
+  hold_disputed_at?: string | null;
   /** Absent before 202612050001; written by the database alone. */
   settled_at?: string | null;
   created_at: string;
@@ -78,9 +86,26 @@ type PaymentReconciliationDbRow = {
   amount_mismatch_ids: string[];
 };
 
+type RestRow = {
+  id: string;
+  payment_id: string;
+  amount: number | string;
+  currency: string;
+  status: RestStatus;
+  payment_intent_id: string | null;
+  failure_code: string | null;
+  canceled_at: string | null;
+  refunded_amount: number | string;
+  disputed_at: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 type RefundRow = {
   id: string;
   payment_id: string;
+  /** Absent before the guest migration: every refund is the hold's. */
+  charge?: ChargeKind;
   request_id: string;
   amount: number;
   reason: string;
@@ -133,14 +158,42 @@ const payment = (r: PaymentRow): Payment => ({
   settlementMode: r.settlement_mode ?? null,
   limitAmount: numOrNull(r.limit_amount ?? null),
   shortfallReason: r.shortfall_reason ?? null,
+  stripeCustomerId: r.stripe_customer_id ?? null,
+  restDeadline: isoOrNull(r.rest_deadline ?? null),
+  cardDeletedAt: isoOrNull(r.card_deleted_at ?? null),
+  holdDisputedAt: isoOrNull(r.hold_disputed_at ?? null),
   settledAt: isoOrNull(r.settled_at ?? null),
   createdAt: iso(r.created_at),
   updatedAt: iso(r.updated_at),
 });
 
+const restCharge = (r: RestRow): RestCharge => ({
+  id: r.id,
+  paymentId: r.payment_id,
+  amount: num(r.amount),
+  currency: r.currency,
+  status: r.status,
+  paymentIntentId: r.payment_intent_id,
+  failureCode: r.failure_code,
+  canceledAt: isoOrNull(r.canceled_at),
+  refundedAmount: num(r.refunded_amount),
+  disputedAt: isoOrNull(r.disputed_at),
+  createdAt: iso(r.created_at),
+  updatedAt: iso(r.updated_at),
+});
+
+const REST_COLUMNS: Record<keyof RestPatch, keyof RestRow> = {
+  status: "status",
+  paymentIntentId: "payment_intent_id",
+  failureCode: "failure_code",
+  canceledAt: "canceled_at",
+  disputedAt: "disputed_at",
+};
+
 const refund = (r: RefundRow): Refund => ({
   id: r.id,
   paymentId: r.payment_id,
+  charge: r.charge ?? "hold",
   requestId: r.request_id,
   amount: num(r.amount),
   reason: r.reason,
@@ -174,6 +227,10 @@ const COLUMNS: Record<keyof PaymentPatch, keyof PaymentRow> = {
   error: "error",
   receiptSentAt: "receipt_sent_at",
   shortfallReason: "shortfall_reason",
+  stripeCustomerId: "stripe_customer_id",
+  restDeadline: "rest_deadline",
+  cardDeletedAt: "card_deleted_at",
+  holdDisputedAt: "hold_disputed_at",
 };
 
 /**
@@ -259,6 +316,12 @@ export class SupabasePaymentStore implements PaymentStore {
         options.ifReview === null
           ? "&review=is.null"
           : `&review=${eq(options.ifReview)}`;
+    if (options.ifShortfallReason !== undefined)
+      filter +=
+        options.ifShortfallReason === null
+          ? "&shortfall_reason=is.null"
+          : `&shortfall_reason=${eq(options.ifShortfallReason)}`;
+    if (options.ifCardKept) filter += "&card_deleted_at=is.null";
     const [row] = await this.rest<PaymentRow[]>(
       "PATCH",
       `emsp_payments?${filter}&select=*`,
@@ -367,6 +430,7 @@ export class SupabasePaymentStore implements PaymentStore {
     amount: number;
     reason: string;
     actor: string;
+    charge?: ChargeKind;
   }): Promise<ReserveOutcome> {
     const [row] = await this.rest<
       { outcome: ReserveOutcome["outcome"]; refund: RefundRow | null }[]
@@ -376,6 +440,9 @@ export class SupabasePaymentStore implements PaymentStore {
       p_amount: input.amount,
       p_reason: input.reason,
       p_actor: input.actor,
+      // Named only for the second charge: a database without the guest migration
+      // keeps refunding account payments with the five-argument function.
+      ...(input.charge === "rest" ? { p_charge: "rest" } : {}),
     });
     if (!row)
       throw new Error("Database request failed: emsp_payment_reserve_refund");
@@ -418,6 +485,106 @@ export class SupabasePaymentStore implements PaymentStore {
       `emsp_payment_refunds?payment_id=${eq(paymentId)}&select=*&order=created_at.asc`,
     );
     return rows.map(refund);
+  }
+
+  async reserveRest(
+    input: { paymentId: string; amount: number; currency: string },
+    now: string,
+  ) {
+    // The table's unique key on the payment: one insert wins, the others get nothing
+    // back and read the row that exists.
+    const [made] = await this.rest<RestRow[]>(
+      "POST",
+      "emsp_payment_rest_charges?on_conflict=payment_id&select=*",
+      {
+        payment_id: input.paymentId,
+        amount: input.amount,
+        currency: input.currency,
+        created_at: now,
+        updated_at: now,
+      },
+      "resolution=ignore-duplicates,return=representation",
+    );
+    if (made) return { created: true, rest: restCharge(made) };
+    const held = await this.getRest(input.paymentId);
+    if (!held)
+      throw new Error("Database request failed: emsp_payment_rest_charges");
+    return { created: false, rest: held };
+  }
+
+  private async rests(filter: string): Promise<RestCharge[]> {
+    try {
+      const rows = await this.rest<RestRow[]>(
+        "GET",
+        `emsp_payment_rest_charges?${filter}&select=*`,
+      );
+      return rows.map(restCharge);
+    } catch (e) {
+      // Before the guest migration: no second charges.
+      if (absent(e)) return [];
+      throw e;
+    }
+  }
+
+  async getRest(paymentId: string) {
+    return (await this.rests(`payment_id=${eq(paymentId)}`))[0] ?? null;
+  }
+
+  async getRestByIntent(paymentIntentId: string) {
+    return (
+      (await this.rests(`payment_intent_id=${eq(paymentIntentId)}`))[0] ?? null
+    );
+  }
+
+  async listRests(paymentIds: readonly string[]) {
+    if (!paymentIds.length) return [];
+    return this.rests(`payment_id=${inList([...paymentIds])}`);
+  }
+
+  async updateRest(
+    id: string,
+    from: readonly RestStatus[],
+    patch: RestPatch,
+    now: string,
+    options: { ifUncanceled?: boolean } = {},
+  ) {
+    const body: Record<string, unknown> = { updated_at: now };
+    for (const [k, v] of Object.entries(patch))
+      if (v !== undefined) body[REST_COLUMNS[k as keyof RestPatch]] = v;
+    let filter = `id=${eq(id)}&status=${inList([...from])}`;
+    if (options.ifUncanceled) filter += "&canceled_at=is.null";
+    const [row] = await this.rest<RestRow[]>(
+      "PATCH",
+      `emsp_payment_rest_charges?${filter}&select=*`,
+      body,
+      "return=representation",
+    );
+    return row ? restCharge(row) : null;
+  }
+
+  async listRestOpen(limit: number) {
+    // Two plain reads (the partial index emsp_payment_rest_charges_open_idx covers
+    // both), merged: the one changed longest ago first.
+    const [pending, uncancelled] = await Promise.all([
+      this.rests(`status=eq.pending&order=updated_at.asc&limit=${limit}`),
+      this.rests(
+        `status=eq.failed&payment_intent_id=not.is.null&canceled_at=is.null&order=updated_at.asc&limit=${limit}`,
+      ),
+    ]);
+    return [...pending, ...uncancelled]
+      .sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt))
+      .slice(0, limit);
+  }
+
+  async listSavedCards(limit: number) {
+    try {
+      return await this.many(
+        `stripe_customer_id=not.is.null&card_deleted_at=is.null&order=rest_deadline.asc&limit=${limit}`,
+      );
+    } catch (e) {
+      if (absent(e)) return [];
+      throw e;
+    }
   }
 
   async hasEvent(id: string) {
@@ -476,12 +643,40 @@ export class SupabasePaymentStore implements PaymentStore {
   async reconcileCdrs(
     q: ReconciliationQuery,
   ): Promise<PaymentReconciliationRow[]> {
+    const body = { p_from: q.from, p_to: q.to, p_peer_id: q.peerId ?? null };
     const rows = await this.rest<PaymentReconciliationDbRow[]>(
       "POST",
       "rpc/emsp_payment_reconciliation",
-      { p_from: q.from, p_to: q.to, p_peer_id: q.peerId ?? null },
+      body,
     );
+    // The second charges of the same CDRs, in the same grouping; none before the
+    // migration that adds the function.
+    let rests: {
+      peer_id: string;
+      day: string;
+      currency: string;
+      rest_amount: number | string;
+      rest_refunded_amount: number | string;
+    }[] = [];
+    try {
+      rests = await this.rest<typeof rests>(
+        "POST",
+        "rpc/emsp_payment_rest_reconciliation",
+        body,
+      );
+    } catch (e) {
+      if (!absent(e)) throw e;
+    }
+    const restOf = (r: PaymentReconciliationDbRow) =>
+      rests.find(
+        (x) =>
+          x.peer_id === r.peer_id &&
+          x.day.slice(0, 10) === r.day.slice(0, 10) &&
+          x.currency === r.currency,
+      );
     return rows.map((r) => ({
+      restAmount: num(restOf(r)?.rest_amount ?? 0),
+      restRefundedAmount: num(restOf(r)?.rest_refunded_amount ?? 0),
       peerId: r.peer_id,
       day: r.day.slice(0, 10),
       currency: r.currency,

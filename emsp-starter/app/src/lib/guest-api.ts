@@ -3,6 +3,7 @@ import { isOfflineDemo } from "./config";
 import { createDemoGuest } from "./guest-demo";
 import { loadGuestSecret, saveGuestSecret } from "./guest-secret";
 import type {
+  AgreementGiven,
   DemoCardAction,
   GuestChargeView,
   GuestLink,
@@ -85,6 +86,8 @@ export type GuestStartInput = {
   email?: string;
   mode: string;
   limitMultiple: number;
+  /** Charge the rest only: the agreement the guest ticked (see `agreementFor`). */
+  agreement?: AgreementGiven;
 };
 
 /** The first step of a start: claims the charge and opens the card step. */

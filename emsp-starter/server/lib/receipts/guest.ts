@@ -2,7 +2,11 @@ import "server-only";
 import { brand } from "@/brand";
 import type { Cdr } from "@/lib/ocpi/session-objects";
 import { formatMinor } from "@/lib/payments/money";
-import { underReviewForDriver, type Payment } from "@/lib/payments/store";
+import {
+  underReviewForDriver,
+  type Payment,
+  type RestCharge,
+} from "@/lib/payments/store";
 import type { Email } from "./mailer";
 import { receiptEmail } from "./receipt";
 
@@ -43,6 +47,7 @@ export function guestShortfallText(p: Payment): string | null {
       return `The rest was not charged. Your bank did not approve the ${rest} above the hold. Nothing more will be taken from this card for this session.`;
     case "rest_too_late":
     case "rest_below_minimum":
+    case "rest_skipped_dispute":
     case "above_limit":
       return `The rest, ${rest}, was not charged. Nothing more will be taken from your card for this session.`;
     default:
@@ -60,7 +65,12 @@ export function guestReceiptEmail(
   to: string,
   payment: Payment,
   cdr: Cdr,
-  options: { link: string | null; demo?: boolean },
+  options: {
+    link: string | null;
+    demo?: boolean;
+    /** The payment's second charge (Charge the rest), when it has one. */
+    rest?: RestCharge | null;
+  },
 ): Email {
   return receiptEmail(
     to,
@@ -69,6 +79,8 @@ export function guestReceiptEmail(
     {
       demo: options.demo,
       shortfallNote: guestShortfallText(payment),
+      restCharged:
+        options.rest?.status === "succeeded" ? options.rest.amount : undefined,
       closing: options.link
         ? [`Open this charge: ${options.link}`, LINK_RULES]
         : [],

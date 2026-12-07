@@ -7,6 +7,7 @@ import { config } from "@/lib/server/config";
 import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
 import type { PaymentDeps } from "./registry";
+import { finishRestSafely } from "./rest";
 import {
   audit,
   cancelHold,
@@ -43,6 +44,17 @@ import {
  *   cannot be cancelled while it is open); a completed one's PaymentIntent, and a
  *   phone's, is cancelled with the key `emsp:<command>:cancel`, which releases any hold.
  *
+ * - **Charge the rest** (Amendment 1, section 5) saves the card for the one later
+ *   charge: on the web Checkout makes a Customer when the page is confirmed
+ *   (`customer_creation: always`, so an abandoned page leaves none) and saves the card
+ *   on it (`setup_future_usage: off_session`); on phones the server makes a Customer
+ *   first (key `emsp:<command>:customer`, no name, email or address), keeps its ID on
+ *   the payment and puts it on the PaymentIntent. The message above Stripe's button
+ *   says what may be charged later and links the network's terms. The other two modes
+ *   make no Customer and save no card. The Customer is deleted when the payment can
+ *   take no second charge, a card step that ends with no hold included
+ *   (lib/payments/rest.ts).
+ *
  * Demo mode calls nothing: its card step is the labelled demo one (lib/guests/start.ts).
  */
 
@@ -75,6 +87,22 @@ export function holdMessage(amount: number, currency: string): string {
   return `This places a hold of ${held} on your card. Nothing is taken now: you pay only what the operator bills for this charging session, never more than ${held}, and the rest is released. Your card is not saved.`;
 }
 
+/**
+ * The words above Stripe's button in Charge the rest (Amendment 1, section 4): the
+ * hold, what may be charged later and at most, and a link to the network's terms
+ * (custom_text takes a Markdown link).
+ */
+export function restHoldMessage(
+  amount: number,
+  limitAmount: number,
+  currency: string,
+  termsUrl: string | undefined,
+): string {
+  const held = formatMinorAmount(amount, currency);
+  const most = formatMinorAmount(limitAmount - amount, currency);
+  return `This places a ${held} hold. If your session costs more, the amount above ${held}, at most ${most}, is charged to this card when the bill arrives.${termsUrl ? ` [Terms](${termsUrl})` : ""}`;
+}
+
 /** Where Stripe's page sends the guest back: the app's charge page. */
 export function returnUrls(commandId: string): {
   successUrl: string;
@@ -99,12 +127,14 @@ export async function openCardStep(
     placeName: string;
     email: string | null;
   },
-  deps: Pick<PaymentDeps, "stripe" | "now">,
+  deps: Pick<PaymentDeps, "stripe" | "now" | "payments">,
 ): Promise<CardStepOpened> {
   if (!deps.stripe) throw new StripeUnknownError("payments are not set up");
   const metadata = { payment_id: p.id, command_id: p.commandId };
   const key = holdKey(p.commandId, "card-step");
   const lineName = `Hold for charging at ${input.placeName}`.slice(0, 200);
+  // Only Charge the rest saves the card (for its one later charge).
+  const saveCard = p.settlementMode === "charge_rest";
   if (input.kind === "checkout") {
     const urls = returnUrls(p.commandId);
     if (!urls) throw new StripeUnknownError("DRIVER_APP_URL is not set");
@@ -113,8 +143,16 @@ export async function openCardStep(
         amount: p.holdAmount,
         currency: p.currency,
         lineName,
-        message: holdMessage(p.holdAmount, p.currency),
+        message: saveCard
+          ? restHoldMessage(
+              p.holdAmount,
+              p.limitAmount ?? p.holdAmount,
+              p.currency,
+              config.guestTermsUrl,
+            )
+          : holdMessage(p.holdAmount, p.currency),
         metadata,
+        saveCard,
         email: input.email,
         successUrl: urls.successUrl,
         cancelUrl: urls.cancelUrl,
@@ -128,12 +166,32 @@ export async function openCardStep(
       throw new StripeUnknownError("Checkout gave no page");
     return { kind: "checkout", id: s.id, url: s.url };
   }
+  let customer: string | undefined;
+  if (saveCard) {
+    // The sheet cannot make a Customer: the server makes one first, with nothing of
+    // the guest on it, and keeps its ID so it is deleted whatever becomes of the step.
+    const made = await deps.stripe.createGuestCustomer(
+      metadata,
+      holdKey(p.commandId, "customer"),
+    );
+    if (!/^cus_[A-Za-z0-9_]+$/.test(made.id))
+      throw new StripeUnknownError("the Customer could not be made");
+    customer = made.id;
+    if (p.stripeCustomerId !== customer)
+      await deps.payments.transition(
+        p.id,
+        [p.status],
+        { stripeCustomerId: customer },
+        nowOf(deps).toISOString(),
+      );
+  }
   const pi = await deps.stripe.createGuestIntent(
     {
       amount: p.holdAmount,
       currency: p.currency,
       description: lineName,
       metadata,
+      customer,
     },
     key,
   );
@@ -224,12 +282,24 @@ export async function readCardStep(
 }
 
 export type CloseOutcome =
-  /** Nothing can be paid on it any more, and no hold is on the card. */
-  | { state: "closed"; paymentIntentId: string | null }
+  /**
+   * Nothing can be paid on it any more, and no hold is on the card. `customerId`: the
+   * Customer its PaymentIntent has (Charge the rest), where Stripe showed one.
+   */
+  | {
+      state: "closed";
+      paymentIntentId: string | null;
+      customerId?: string | null;
+    }
   /** Stripe did not answer, or still shows it in progress: try again later. */
   | { state: "unknown"; paymentIntentId: string | null }
   /** Stripe shows its PaymentIntent captured: money was taken outside this server. */
   | { state: "captured"; pi: PaymentIntent };
+
+const customerOf = (pi: Pick<PaymentIntent, "customer"> | null | undefined) =>
+  typeof pi?.customer === "string" && /^cus_[A-Za-z0-9_]+$/.test(pi.customer)
+    ? pi.customer
+    : null;
 
 async function cancelIntentOf(
   pi: string,
@@ -237,8 +307,12 @@ async function cancelIntentOf(
   deps: Pick<PaymentDeps, "stripe">,
 ): Promise<CloseOutcome> {
   try {
-    await deps.stripe!.cancel(pi, holdKey(commandId, "cancel"));
-    return { state: "closed", paymentIntentId: pi };
+    const done = await deps.stripe!.cancel(pi, holdKey(commandId, "cancel"));
+    return {
+      state: "closed",
+      paymentIntentId: pi,
+      customerId: customerOf(done),
+    };
   } catch (e) {
     if (e instanceof StripeUnknownError)
       return { state: "unknown", paymentIntentId: pi };
@@ -246,7 +320,11 @@ async function cancelIntentOf(
     try {
       const now = await deps.stripe!.getPaymentIntent(pi);
       if (now.status === "canceled")
-        return { state: "closed", paymentIntentId: pi };
+        return {
+          state: "closed",
+          paymentIntentId: pi,
+          customerId: customerOf(now),
+        };
       if (now.status === "succeeded") return { state: "captured", pi: now };
     } catch {
       // Asked again later.
@@ -296,7 +374,16 @@ export async function closeCardStep(
     typeof session.payment_intent === "object"
       ? session.payment_intent?.status
       : undefined;
-  if (status === "canceled") return { state: "closed", paymentIntentId: pi };
+  if (status === "canceled")
+    return {
+      state: "closed",
+      paymentIntentId: pi,
+      customerId: customerOf(
+        typeof session.payment_intent === "object"
+          ? session.payment_intent
+          : null,
+      ),
+    };
   return cancelIntentOf(pi, commandId, deps);
 }
 
@@ -336,6 +423,18 @@ export async function endCardStep(
     return p;
   }
   const reason = endReasonOf(c);
+  // Charge the rest: a page completed too late left a Customer with the card saved on
+  // it. Keep its ID, so it is deleted below.
+  const customer: { stripeCustomerId?: string } =
+    p.settlementMode === "charge_rest" && !p.stripeCustomerId
+      ? closed.state === "captured"
+        ? customerOf(closed.pi)
+          ? { stripeCustomerId: customerOf(closed.pi)! }
+          : {}
+        : closed.customerId
+          ? { stripeCustomerId: closed.customerId }
+          : {}
+      : {};
   let done: Payment | null;
   if (closed.state === "captured") {
     // Money was taken outside this server: for a person, with the amount.
@@ -347,7 +446,7 @@ export async function endCardStep(
       (await deps.payments.transition(
         done.id,
         ["pending"],
-        { status: "failed" },
+        { status: "failed", ...customer },
         now,
       )) ?? done;
   } else {
@@ -360,6 +459,7 @@ export async function endCardStep(
         ...(closed.paymentIntentId && !p.paymentIntentId
           ? { paymentIntentId: closed.paymentIntentId }
           : {}),
+        ...customer,
       },
       now,
     );
@@ -387,6 +487,9 @@ export async function endCardStep(
       `Recording the end of card step ${c.id} failed: ${logText(e)}`,
     );
   }
+  // A card step that ended with no hold deletes the Customer made for it.
+  if (done.stripeCustomerId && !done.cardDeletedAt)
+    done = await finishRestSafely(done, deps);
   return done;
 }
 

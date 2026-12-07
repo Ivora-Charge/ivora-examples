@@ -88,13 +88,19 @@ export type SetupStatus = {
 
 /**
  * The facts behind the guest charging check: whether GUEST_CHARGING is on, whether the
- * app address (DRIVER_APP_URL) is set and well formed, and whether an admin has saved a
- * settlement mode (null: could not be read).
+ * app address (DRIVER_APP_URL) is set and well formed, whether an admin has saved a
+ * settlement mode (null: could not be read), and, in Charge the rest, whether the terms
+ * address is missing.
  */
 export type GuestSetup = {
   enabled: boolean;
   appAddress: boolean;
   modeSaved: boolean | null;
+  /**
+   * Set only when the saved mode is Charge the rest and the terms address
+   * (GUEST_TERMS_URL) is not set or not an https:// address: guests cannot start.
+   */
+  termsMissing?: true;
 };
 
 /**
@@ -233,6 +239,10 @@ export function guestCheck(s: SetupStatus, now: number): GuestCheck {
     );
   else if (s.guest.modeSaved === null)
     problems.push("The saved settlement mode could not be read just now.");
+  if (s.guest.termsMissing)
+    problems.push(
+      "The terms address is not set: the settlement mode is Charge the rest, and GUEST_TERMS_URL must be the https:// address of your terms, which Stripe's card page links to. Until then guests cannot start a charge.",
+    );
   return problems.length
     ? { state: "attention", problems }
     : { state: "ok", problems: [] };

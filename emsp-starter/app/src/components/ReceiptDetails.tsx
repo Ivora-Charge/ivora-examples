@@ -2,6 +2,7 @@ import { Text } from "react-native";
 import { i18n, t } from "../i18n";
 import { stopText } from "../lib/charge-words";
 import type { Receipt } from "../lib/charging";
+import type { ReceiptMoney } from "../lib/guest";
 import { present } from "../lib/present";
 import { fontSize, type, useScale, useTheme } from "../theme";
 import { EvseIdText } from "./ChargerList";
@@ -13,12 +14,26 @@ const p = present(i18n);
  * The parts of a receipt both screens show, the driver's and the guest's: where and
  * when, the energy, what the session cost, what was held, charged and refunded, and why
  * the session stopped when we stopped it. All figures are the payment's own.
+ *
+ * `guest` is a guest's receipt only (`receiptMoney` and `receiptNotes`): with a second
+ * charge that went through (Charge the rest) the payment shows both charges and their
+ * total, and says the statement has two; while it is on its way it says so. A
+ * shortfall's words are then the guest screen's own notice, not this card's.
  */
-export function ReceiptDetails({ receipt: r }: { receipt: Receipt }) {
+export function ReceiptDetails({
+  receipt: r,
+  guest,
+}: {
+  receipt: Receipt;
+  guest?: ReceiptMoney & { two: string | null; pending: string | null };
+}) {
   const { c } = useTheme();
   const { fs } = useScale();
   const money = (minor: number) => i18n.minor(minor, r.currency);
   const why = stopText(r.stopCode, { minor: r.held, currency: r.currency });
+  const two = guest?.rest?.status === "succeeded" ? guest.rest : null;
+  const refunded = guest?.refunded ?? r.refunded;
+  const line = [type.body, { color: c.text, fontSize: fs(fontSize.sm + 1) }];
   const where = [r.place.name, r.place.address, r.place.city]
     .filter(Boolean)
     .join(", ");
@@ -69,15 +84,46 @@ export function ReceiptDetails({ receipt: r }: { receipt: Receipt }) {
           )}
         />
         <Fact label={t("receipt.held")} value={money(r.held)} />
-        <Fact
-          label={t("receipt.charged")}
-          value={money(r.charged)}
-          strong
-          testID="receipt-charged"
-        />
-        {r.refunded > 0 && (
-          <Fact label={t("receipt.refunded")} value={money(r.refunded)} />
+        {guest && two ? (
+          <>
+            <Fact
+              label={t("guest.receipt.fromHold")}
+              value={money(guest.fromHold)}
+              testID="receipt-from-hold"
+            />
+            <Fact
+              label={t("guest.receipt.aboveHold")}
+              value={money(two.charged)}
+              testID="receipt-above-hold"
+            />
+            <Fact
+              label={t("guest.receipt.total")}
+              value={money(guest.total)}
+              strong
+              testID="receipt-charged"
+            />
+          </>
+        ) : (
+          <Fact
+            label={t("receipt.charged")}
+            value={money(guest?.total ?? r.charged)}
+            strong
+            testID="receipt-charged"
+          />
         )}
+        {refunded > 0 && (
+          <Fact label={t("receipt.refunded")} value={money(refunded)} />
+        )}
+        {guest?.two ? (
+          <Text style={line} testID="receipt-two-charges">
+            {guest.two}
+          </Text>
+        ) : null}
+        {guest?.pending ? (
+          <Text role="status" style={line} testID="receipt-rest-pending">
+            {guest.pending}
+          </Text>
+        ) : null}
         {r.paymentStatus === "released" && (
           <Text
             style={[
@@ -88,7 +134,7 @@ export function ReceiptDetails({ receipt: r }: { receipt: Receipt }) {
             {t("receipt.released")}
           </Text>
         )}
-        {r.shortfall ? (
+        {r.shortfall && !guest ? (
           <Text
             style={[
               type.body,

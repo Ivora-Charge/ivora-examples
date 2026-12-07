@@ -58,6 +58,8 @@ const NO_PAYMENTS: PaymentSide = {
   cdrAmount: 0,
   capturedAmount: 0,
   refundedAmount: 0,
+  restAmount: 0,
+  restRefundedAmount: 0,
   amountMismatches: 0,
   amountMismatchIds: [],
   borneAmount: 0,
@@ -93,6 +95,8 @@ const PAYMENT_NUMBERS = [
   "cdrAmount",
   "capturedAmount",
   "refundedAmount",
+  "restAmount",
+  "restRefundedAmount",
   "amountMismatches",
   "borneAmount",
 ] as const;
@@ -143,6 +147,8 @@ export async function reconcileWithPayments(
     cdrAmount: 0,
     capturedAmount: 0,
     refundedAmount: 0,
+    restAmount: 0,
+    restRefundedAmount: 0,
     amountMismatches: 0,
     borneAmount: 0,
     mismatches: 0,
@@ -265,6 +271,10 @@ export const CSV_COLUMNS = [
   "amount_mismatch_payment_ids",
   // Added last, so a reader of the columns before it is not moved.
   "guest_shortfall_borne",
+  // The second charges of Charge the rest that were paid, and what was refunded from
+  // them. `captured` and `refunded` before them are the first charge's (the hold's).
+  "second_charge",
+  "second_charge_refunded",
 ] as const;
 
 /** The days of a report as CSV (RFC 4180, CRLF line ends), one row per peer, day and currency. */
@@ -308,6 +318,8 @@ export function reconciliationCsv(
       d.cdrsUnpaidIds.join(" "),
       d.amountMismatchIds.join(" "),
       money(d.borneAmount),
+      money(d.restAmount),
+      money(d.restRefundedAmount),
     ];
     // Our own decimals stay numbers, a credit CDR's negative total too; any other text
     // goes through csvCell.

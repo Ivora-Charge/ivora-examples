@@ -17,7 +17,11 @@ import {
 import { advanceDemoCharge } from "@/lib/driver-app/demo-charging";
 import { adapterFor } from "@/lib/live-data/registry";
 import { sessionLive } from "@/lib/live-data/live";
-import { underReviewForDriver, type Payment } from "@/lib/payments/store";
+import {
+  underReviewForDriver,
+  type Payment,
+  type RestCharge,
+} from "@/lib/payments/store";
 import { guestShortfallText } from "@/lib/receipts/guest";
 import { isDemo } from "@/lib/server/demo";
 import { rateLimit } from "@/lib/server/rate-limit";
@@ -41,11 +45,28 @@ export function chargeReference(commandId: string): string {
 }
 
 /**
- * What a guest or a link holder sees of the payment: the mode and the limit fixed at
- * the start, both charges (the hold's, and the second charge of Charge the rest, which
- * is not built: always null) and a shortfall in the guest's words.
+ * The second charge as a guest sees it: its amount, whether it is still being made,
+ * was paid or was not, and what was refunded from it. Never Stripe's code or IDs.
  */
-export function guestPaymentView(p: Payment) {
+export function guestRestView(rest: RestCharge | null) {
+  return (
+    rest && {
+      amount: rest.amount,
+      status: rest.status,
+      charged: rest.status === "succeeded" ? rest.amount : 0,
+      refunded: rest.refundedAmount,
+    }
+  );
+}
+
+/**
+ * What a guest or a link holder sees of the payment: the mode and the limit fixed at
+ * the start, both charges (the hold's, and the second charge of Charge the rest where
+ * the bill was above the hold; null without one), what the card paid in all, and a
+ * shortfall in the guest's words.
+ */
+export function guestPaymentView(p: Payment, rest: RestCharge | null = null) {
+  const second = guestRestView(rest);
   return {
     status: p.status,
     currency: p.currency,
@@ -53,6 +74,9 @@ export function guestPaymentView(p: Payment) {
     authorizedAmount: p.authorizedAmount,
     capturedAmount: p.capturedAmount,
     refundedAmount: p.refundedAmount,
+    /** Both charges together. */
+    totalCharged: p.capturedAmount + (second?.charged ?? 0),
+    totalRefunded: p.refundedAmount + (second?.refunded ?? 0),
     sessionCost: p.cdrAmount,
     settlementMode: p.settlementMode,
     limitAmount: p.limitAmount,
@@ -62,7 +86,7 @@ export function guestPaymentView(p: Payment) {
         charged: p.capturedAmount,
         refunded: p.refundedAmount,
       },
-      rest: null,
+      rest: second,
     },
     shortfall: p.shortfallAmount
       ? {
@@ -98,6 +122,15 @@ function costView(
     }
   );
 }
+
+/** A Charge the rest payment's second charge; null in the other modes. */
+const restOf = (
+  p: Payment,
+  deps: GuestStartDeps,
+): Promise<RestCharge | null> =>
+  p.settlementMode === "charge_rest"
+    ? deps.payments.getRest(p.id)
+    : Promise.resolve(null);
 
 async function startOf(
   charge: GuestCharge,
@@ -140,7 +173,7 @@ export async function guestSessionAnswer(
     live: live?.live ?? {},
     liveSource: live?.source ?? null,
     cost: s && p ? costView(p, charge, s, deps.now?.() ?? new Date()) : null,
-    payment: p && guestPaymentView(p),
+    payment: p && guestPaymentView(p, await restOf(p, deps)),
     stop: {
       allowed: !!view?.open,
       requested: stopCodeOf(p?.stopReason ?? s?.stopReason),
@@ -255,7 +288,7 @@ export async function guestReceipt(charge: GuestCharge, deps: GuestStartDeps) {
     cdrOfStart(c, deps.sessions),
   ]);
   if (!p || !cdr || p.cdrId === null) return null;
-  const view = guestPaymentView(p);
+  const view = guestPaymentView(p, await restOf(p, deps));
   return {
     cdr: cdr.cdr,
     view: {
@@ -264,6 +297,8 @@ export async function guestReceipt(charge: GuestCharge, deps: GuestStartDeps) {
       settlementMode: view.settlementMode,
       limitAmount: view.limitAmount,
       charges: view.charges,
+      totalCharged: view.totalCharged,
+      totalRefunded: view.totalRefunded,
       shortfallReason: p.shortfallReason,
       shortfallText: guestShortfallText(p),
       // A receipt's figures are the operator's bill, never this server's estimate.

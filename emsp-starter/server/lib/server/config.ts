@@ -321,6 +321,24 @@ export const config = {
     if (v.includes(",")) return undefined;
     return parseOrigins(v.replace(/\/+$/, ""))?.[0];
   },
+  /**
+   * The network's terms (an https:// page), linked from Stripe's page at a guest's card
+   * step in Charge the rest: they must describe the later charge and the saved card.
+   * Without it, a guest start in that mode is refused. Undefined when unset or not an
+   * https:// address.
+   */
+  get guestTermsUrl(): string | undefined {
+    const v = env("GUEST_TERMS_URL");
+    if (!v || v.length > 500 || /[\s()<>\[\]]/.test(v)) return undefined;
+    try {
+      const url = new URL(v);
+      return url.protocol === "https:" && !url.username && !url.password
+        ? url.toString()
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  },
   /** Where the sign-in email's link points, if you send links (see the README). */
   get authRedirectUrl(): string | undefined {
     const v = env("AUTH_REDIRECT_URL");
@@ -462,6 +480,11 @@ export function configErrors(): string[] {
       "DRIVER_APP_URL",
       () => config.driverAppUrl,
       "must be an https:// origin (the driver app's web address)",
+    ],
+    [
+      "GUEST_TERMS_URL",
+      () => config.guestTermsUrl,
+      "must be an https:// address (your terms page)",
     ],
   ];
   for (const [name, value, message] of optional)

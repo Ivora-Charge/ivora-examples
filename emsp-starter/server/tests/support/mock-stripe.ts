@@ -19,6 +19,15 @@
  * The guest card step: Checkout Sessions in payment mode (manual capture, no Customer)
  * and unconfirmed PaymentIntents for the PaymentSheet; `guestPays` and `guestDeclined`
  * play the guest's part on Stripe's surface.
+ *
+ * Charge the rest: a card step that saves the card (`customer_creation: always` with
+ * `setup_future_usage: off_session` on Checkout, or a Customer on the PaymentIntent)
+ * attaches the card to a Customer when the guest pays; `guestPays(..., { later })` says
+ * how that card answers the later off-session charge (`visa`, `declined`,
+ * `insufficient`, `sca`, or `processing`). The second charge is a PaymentIntent
+ * confirmed off-session with automatic capture; an amount under `minimumCharge` is
+ * refused with `amount_too_small`. Customers can be deleted, and a Customer's
+ * PaymentIntents listed.
  */
 type Json = Record<string, unknown>;
 
@@ -45,6 +54,7 @@ type Intent = {
   refunded: number;
   capture_method?: string;
   client_secret?: string | null;
+  setup_future_usage?: string | null;
   /** The card's fingerprint (guest card steps). */
   fingerprint?: string;
   last_payment_error?: Json | null;
@@ -70,6 +80,8 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
     calls: [] as StripeCall[],
     /** Days a hold lasts (capture_before). */
     holdDays: 7,
+    /** Stripe's minimum charge, minor units: a smaller off-session charge is refused. */
+    minimumCharge: 50,
     /** Refuse every increment_authorization. */
     declineIncrements: false,
     /** The status a new refund gets (Stripe's: succeeded, pending, requires_action…). */
@@ -167,6 +179,32 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
       state.customers.set(c.id, c);
       return { status: 200, body: c };
     }
+    if (method === "DELETE" && (m = /^\/v1\/customers\/([^/]+)$/.exec(path))) {
+      if (!state.customers.delete(m[1]))
+        return error(404, "invalid_request_error", "resource_missing");
+      // Deleting a Customer removes its saved cards.
+      for (const card of state.cards.values())
+        if (card.customer === m[1]) card.customer = null;
+      return {
+        status: 200,
+        body: { id: m[1], object: "customer", deleted: true },
+      };
+    }
+    if (method === "GET" && path === "/v1/payment_intents") {
+      const customer = p.get("customer");
+      if (!customer || !state.customers.has(customer))
+        return error(400, "invalid_request_error", "resource_missing");
+      return {
+        status: 200,
+        body: {
+          object: "list",
+          data: [...state.intents.values()]
+            .filter((pi) => pi.customer === customer)
+            .reverse()
+            .map(view),
+        },
+      };
+    }
     if (method === "POST" && (m = /^\/v1\/customers\/([^/]+)$/.exec(path))) {
       const c = state.customers.get(m[1]);
       if (!c) return error(404, "invalid_request_error", "resource_missing");
@@ -195,8 +233,16 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
         p.get("payment_intent_data[capture_method]") !== "manual" ||
         p.get("payment_method_types[0]") !== "card" ||
         p.has("payment_method_types[1]") ||
-        p.has("customer") ||
-        p.has("payment_intent_data[setup_future_usage]")
+        p.has("customer")
+      )
+        return error(400, "invalid_request_error", "parameter_invalid");
+      // The card is saved only with both: a Customer made by Checkout, and the
+      // PaymentIntent set up for a later charge without the customer.
+      const saveCard =
+        p.get("payment_intent_data[setup_future_usage]") === "off_session";
+      if (
+        saveCard !== (p.get("customer_creation") === "always") ||
+        (p.has("payment_intent_data[setup_future_usage]") && !saveCard)
       )
         return error(400, "invalid_request_error", "parameter_invalid");
       const expiresAt = Number(p.get("expires_at"));
@@ -219,6 +265,7 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
         amount: Number(p.get("line_items[0][price_data][unit_amount]")),
         currency: p.get("line_items[0][price_data][currency]"),
         submit_message: p.get("custom_text[submit][message]"),
+        save_card: saveCard,
         setup_intent: null,
         payment_intent: null as string | null,
       };
@@ -266,11 +313,15 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
       path === "/v1/payment_intents" &&
       !p.has("confirm")
     ) {
-      // The guest card step on phones: not confirmed, no Customer.
+      // The guest card step on phones: not confirmed; no Customer, except with the
+      // card saved for a later charge (Charge the rest).
+      const customer = p.get("customer");
       if (
         p.get("capture_method") !== "manual" ||
-        p.has("customer") ||
-        p.get("payment_method_types[0]") !== "card"
+        p.get("payment_method_types[0]") !== "card" ||
+        (customer !== null) !==
+          (p.get("setup_future_usage") === "off_session") ||
+        (customer !== null && !state.customers.has(customer))
       )
         return error(400, "invalid_request_error", "parameter_invalid");
       const pid = id("pi");
@@ -282,13 +333,14 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
         amount_capturable: 0,
         amount_received: 0,
         currency: p.get("currency") ?? "",
-        customer: "",
+        customer: customer ?? "",
         payment_method: "",
         metadata: metadataOf(p),
         incremental: false,
         refunded: 0,
         capture_method: "manual",
         client_secret: `${pid}_secret_mock`,
+        setup_future_usage: customer ? "off_session" : null,
       };
       state.intents.set(pid, pi);
       return { status: 200, body: view(pi) };
@@ -393,6 +445,66 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
       const card = state.cards.get(pm);
       if (!card || card.customer !== p.get("customer"))
         return error(400, "invalid_request_error", "resource_missing");
+      if (
+        !p.has("capture_method") &&
+        p.get("confirm") === "true" &&
+        p.get("off_session") === "true"
+      ) {
+        // The second charge of Charge the rest: off-session, captured at once.
+        const amount = Number(p.get("amount"));
+        if (amount < state.minimumCharge)
+          return error(400, "invalid_request_error", "amount_too_small");
+        const pi: Intent = {
+          id: id("pi"),
+          object: "payment_intent",
+          status: "succeeded",
+          amount,
+          amount_capturable: 0,
+          amount_received: amount,
+          currency: p.get("currency") ?? "",
+          customer: p.get("customer") ?? "",
+          payment_method: pm,
+          metadata: metadataOf(p),
+          incremental: false,
+          refunded: 0,
+        };
+        state.intents.set(pi.id, pi);
+        if (card.behaviour === "processing") {
+          Object.assign(pi, { status: "processing", amount_received: 0 });
+          return { status: 200, body: view(pi) };
+        }
+        if (
+          ["declined", "insufficient", "sca", "expired"].includes(
+            card.behaviour,
+          )
+        ) {
+          const code =
+            card.behaviour === "sca"
+              ? "authentication_required"
+              : card.behaviour === "expired"
+                ? "expired_card"
+                : "card_declined";
+          const decline_code =
+            card.behaviour === "sca"
+              ? "authentication_required"
+              : card.behaviour === "insufficient"
+                ? "insufficient_funds"
+                : card.behaviour === "declined"
+                  ? "generic_decline"
+                  : undefined;
+          // Stripe leaves a failed off-session charge in requires_payment_method.
+          Object.assign(pi, {
+            status: "requires_payment_method",
+            amount_received: 0,
+            last_payment_error: { code, decline_code },
+          });
+          return error(402, "card_error", code, {
+            decline_code,
+            payment_intent: view(pi),
+          });
+        }
+        return { status: 200, body: view(pi) };
+      }
       if (
         p.get("capture_method") !== "manual" ||
         p.get("confirm") !== "true" ||
@@ -531,6 +643,10 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
     const url = new URL(request.url);
     const method = request.method;
     const text = method === "POST" ? await request.text() : "";
+    if (method !== "GET" && method !== "POST" && method !== "DELETE")
+      return Response.json(error(405, "invalid_request_error").body, {
+        status: 405,
+      });
     const params =
       method === "POST" ? new URLSearchParams(text) : url.searchParams;
     const key = request.headers.get("idempotency-key");
@@ -618,11 +734,19 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
       {
         fingerprint = "fpSampleCard0001",
         amount,
-      }: { fingerprint?: string; amount?: number } = {},
+        later = "visa",
+      }: {
+        fingerprint?: string;
+        amount?: number;
+        /** How a card saved here answers the later off-session charge. */
+        later?: string;
+      } = {},
     ): Json {
       let pi: Intent;
+      let saveCard = false;
       if (cardStepId.startsWith("cs_")) {
         const session = state.guestCheckouts.get(cardStepId)!;
+        saveCard = session.save_card === true;
         if (session.payment_intent)
           pi = state.intents.get(session.payment_intent)!;
         else {
@@ -645,9 +769,31 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
           session.payment_intent = pi.id;
         }
         session.status = "complete";
-      } else pi = state.intents.get(cardStepId)!;
-      const pm = `pm_card_visa${seq++}`;
-      state.cards.set(pm, { customer: null, behaviour: "visa" });
+        if (saveCard && !pi.customer) {
+          // Checkout makes the Customer when the page is confirmed, and keeps the
+          // email typed on it there.
+          const c = {
+            id: id("cus"),
+            object: "customer",
+            email: session.customer_email ?? "typed-on-checkout@example.com",
+          };
+          state.customers.set(c.id, c);
+          session.customer = c.id;
+          Object.assign(pi, {
+            customer: c.id,
+            setup_future_usage: "off_session",
+          });
+        }
+      } else {
+        pi = state.intents.get(cardStepId)!;
+        saveCard = pi.setup_future_usage === "off_session";
+      }
+      const pm = `pm_card_guest${seq++}`;
+      // Saved on the Customer only when the card step asked for it.
+      state.cards.set(pm, {
+        customer: saveCard ? pi.customer : null,
+        behaviour: saveCard ? later : "visa",
+      });
       Object.assign(pi, {
         status: "requires_capture",
         amount_capturable: pi.amount,
@@ -700,6 +846,13 @@ export function createMockStripe({ now = () => Date.now() } = {}) {
       Object.assign(pi, { status: "canceled", amount_capturable: 0 });
     },
     intent: (pid: string) => state.intents.get(pid),
+    /** The PaymentIntents made as second charges (`kind: rest`), oldest first. */
+    restIntents: () =>
+      [...state.intents.values()].filter((pi) => pi.metadata.kind === "rest"),
+    /** How a saved card answers from now on (see `guestPays`' `later`). */
+    setCard(pm: string, behaviour: string) {
+      state.cards.get(pm)!.behaviour = behaviour;
+    },
     callsTo: (path: RegExp, method = "POST") =>
       state.calls.filter((c) => c.method === method && path.test(c.path)),
   };

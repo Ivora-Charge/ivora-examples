@@ -26,7 +26,69 @@ export const REVIEW_TEXT: Record<string, string> = {
     "The payment sweep took a hold its start left behind: nothing was charged",
   sweep_hold_unknown:
     "The payment sweep ended a payment whose hold was never recorded; the webhook cancels any hold",
+  rest_not_charged:
+    "The second charge was not paid: you bear the amount above the hold",
+  rest_late_success:
+    "Stripe reported the second charge as paid after it had been ended as not paid: the money was received. Nothing was charged twice; refund it if it is not owed",
 };
+
+/** Why a second charge was not paid, from its stored code. */
+const REST_FAILURE: Record<string, string> = {
+  authentication_required: "the bank wanted the customer",
+  rest_too_late: "not made by its deadline",
+  dispute: "skipped: the payment was disputed",
+  amount_too_small: "under Stripe's minimum",
+  canceled: "cancelled before it was paid",
+};
+
+/** The second charge in a line: its amount and what became of it. */
+function restLine(p: PaymentSummary): string | null {
+  const r = p.rest;
+  if (!r) return null;
+  const amount = formatMinorAmount(r.amount, p.currency);
+  if (r.status === "succeeded")
+    return `${amount}, paid${r.disputed ? " (disputed)" : ""}`;
+  if (r.status === "pending")
+    return `${amount}, waiting for Stripe's answer${r.failureCode ? ` (${r.failureCode})` : ""}`;
+  const why =
+    REST_FAILURE[r.failureCode ?? ""] ??
+    `declined by the bank (${r.failureCode ?? "no code"})`;
+  const cancel = !r.hasIntent
+    ? ""
+    : r.canceledAt
+      ? "; its PaymentIntent is cancelled"
+      : "; the cancel of its PaymentIntent is not confirmed yet";
+  return `${amount}, not paid: ${why}${cancel}`;
+}
+
+/** The saved card of Charge the rest: kept until when, or deleted when. */
+function cardLine(p: PaymentSummary): string | null {
+  if (!p.card) return null;
+  if (p.card.deletedAt)
+    return `Deleted on Stripe, with its Customer, ${utc(p.card.deletedAt)}`;
+  return p.card.deadline
+    ? `Saved on Stripe until this charge is settled, at most until ${utc(p.card.deadline)}`
+    : "Saved on Stripe; it is deleted by the payment sweep";
+}
+
+/**
+ * What can be refunded now, per charge, and why a charge is left out (Amendment 1,
+ * section 6): a charge under an open dispute cannot be refunded from here.
+ */
+export function refundableText(p: PaymentSummary): string | null {
+  const left = p.refundable;
+  if (!left) return null;
+  const money = (n: number) => formatMinorAmount(n, p.currency);
+  const disputed = left.disputed
+    .map((c) => (c === "rest" ? "second charge" : "captured hold"))
+    .join(" and the ");
+  const why = disputed
+    ? ` The ${disputed} is under an open dispute: its money is with the bank, so it cannot be refunded from here.`
+    : "";
+  if (!p.rest || p.rest.status !== "succeeded")
+    return `${money(left.total)} can be refunded.${why}`;
+  return `${money(left.total)} can be refunded: ${money(left.rest)} from the second charge, which is refunded first, then ${money(left.hold)} from the captured hold.${why}`;
+}
 
 /** Why the payment sweep took a hold (the payment's release reason). */
 export const RELEASE_TEXT: Record<string, string> = {
@@ -35,6 +97,27 @@ export const RELEASE_TEXT: Record<string, string> = {
   hold_not_recorded:
     "The start ended before its hold was recorded: the sweep ends the payment and cancels any hold it knows of",
 };
+
+/** The parts of a shortfall, where it has two: on their own lines. */
+function splitShortfall(p: PaymentSummary): [string, string | null][] {
+  if (
+    !p.rest ||
+    p.rest.status === "succeeded" ||
+    p.cdrAmount === null ||
+    !p.limitAmount ||
+    !p.shortfallAmount
+  )
+    return [];
+  const over = Math.max(0, p.cdrAmount - p.limitAmount);
+  if (!over) return [];
+  return [
+    ["Above the session limit", formatMinorAmount(over, p.currency)],
+    [
+      "Second charge not paid",
+      formatMinorAmount(p.shortfallAmount - over, p.currency),
+    ],
+  ];
+}
 
 export function PaymentFacts({ p }: { p: PaymentSummary }) {
   const rows: [string, string | number | null][] = [
@@ -46,6 +129,23 @@ export function PaymentFacts({ p }: { p: PaymentSummary }) {
     ["Authorised", formatMinorAmount(p.authorizedAmount, p.currency)],
     ["Captured", formatMinorAmount(p.capturedAmount, p.currency)],
     ["Refunded", formatMinorAmount(p.refundedAmount, p.currency)],
+    ["Second charge", restLine(p)],
+    [
+      "Second charge refunded",
+      p.rest?.refundedAmount
+        ? formatMinorAmount(p.rest.refundedAmount, p.currency)
+        : null,
+    ],
+    [
+      "Charged in all",
+      p.rest?.status === "succeeded"
+        ? formatMinorAmount(p.capturedAmount + p.rest.amount, p.currency)
+        : null,
+    ],
+    [
+      "Dispute",
+      p.holdDisputed ? "The captured hold is under an open dispute" : null,
+    ],
     [
       "CDR total",
       p.cdrAmount === null
@@ -67,6 +167,10 @@ export function PaymentFacts({ p }: { p: PaymentSummary }) {
       "Borne by you",
       p.shortfallReason ? SHORTFALL_TEXT[p.shortfallReason] : null,
     ],
+    // The two parts of a shortfall that is both (Amendment 1, "When two apply"): what
+    // is above the session limit, and what the card did not pay.
+    ...splitShortfall(p),
+    ["Saved card", cardLine(p)],
     ["Mode", p.settlementMode ? MODE_NAMES[p.settlementMode] : null],
     [
       "Session limit",
@@ -111,9 +215,11 @@ export function PaymentFacts({ p }: { p: PaymentSummary }) {
           <CommandFacts c={p.command} />
         </>
       )}
+      {refundableText(p) && <p className="small">{refundableText(p)}</p>}
       {p.refunds?.map((r) => (
         <p key={r.id} className="small muted">
-          Refund {formatMinorAmount(r.amount, p.currency)}: {r.status}
+          Refund {formatMinorAmount(r.amount, p.currency)}
+          {r.charge === "rest" ? " from the second charge" : ""}: {r.status}
           {r.reason ? ` (${r.reason})` : ""}, by {r.actor} at {utc(r.createdAt)}
         </p>
       ))}

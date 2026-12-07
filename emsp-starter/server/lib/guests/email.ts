@@ -132,6 +132,11 @@ export async function sendReceiptCopy(
   const charge = await deps.guests.getChargeById(commandId);
   const p = await deps.payments.getByCommand(commandId);
   if (!charge || !holdPlaced(p)) return "no_hold";
+  // Both charges, where the payment has a second one (Charge the rest).
+  const rest =
+    p.settlementMode === "charge_rest"
+      ? await deps.payments.getRest(p.id)
+      : null;
   return claimAndSend(
     charge,
     p,
@@ -141,6 +146,7 @@ export async function sendReceiptCopy(
       const email = guestReceiptEmail(to, p, cdr, {
         link: linkState(charge, p, nowOf(deps)).url,
         demo: isDemo(),
+        rest,
       });
       // A copy on request: its own key, so the provider does not drop it as a repeat.
       return {

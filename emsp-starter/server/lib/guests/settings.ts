@@ -14,15 +14,16 @@ import {
  * The guest charging setting (Amendment 1, sections 9 to 11): the settlement mode and
  * the session limit's multiple, in the database (emsp_guest_settings), so it holds
  * across server instances. A save is a compare-and-set on its revision and is audited
- * with the old and new values in the same write. The admin screen comes later.
+ * with the old and new values in the same write. An admin saves it under Settings.
  */
 
 /**
- * Whether the second charge of Charge the rest is built. It is not: until that build
- * (SQD-182) changes this, `charge_rest` cannot be saved, and a guest start must refuse
- * it if a row has it anyway (Amendment 1, section 12).
+ * Whether the second charge of Charge the rest is built (lib/payments/rest.ts). It is.
+ * While this was `false`, `charge_rest` could not be saved and a guest start refused it
+ * if a row had it anyway (Amendment 1, section 12). The checks that read it stay, so a
+ * fork that takes the second charge out again locks the mode by setting this back.
  */
-export const REST_CHARGE_BUILT = false;
+export const REST_CHARGE_BUILT: boolean = true;
 
 export type SaveOutcome =
   | { ok: true; settings: GuestSettings }

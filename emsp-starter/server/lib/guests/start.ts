@@ -43,7 +43,19 @@ import { guestRef, isUuid } from "./ref";
 import { keyedHash } from "./secret";
 import { guestChargingOn, REST_CHARGE_BUILT } from "./settings";
 import type { GuestCharge, GuestSettings } from "./store";
-import { ceilingWording, stopWording } from "./wording";
+import {
+  CARD_NOT_SAVED,
+  ceilingWording,
+  restWording,
+  stopWording,
+} from "./wording";
+import {
+  AGREEMENT_DAYS,
+  AGREEMENT_VERSION,
+  agreementText,
+  restDeadline,
+} from "./agreement";
+import { brand } from "@/brand";
 import { formatMinorAmount } from "@/lib/locations/pricing";
 import {
   createGuestCharge,
@@ -61,8 +73,10 @@ import { checkGuestLimits } from "./limit-stop";
  * **Two steps, one start.**
  *
  * 1. `startGuestCharge`: every check of an account's start, guest charging on with a
- *    saved mode (not Charge the rest while its second charge is not built), the mode
- *    and limit the guest was shown, payments set up and the sweep fresh, blocks and the
+ *    saved mode, the mode and limit the guest was shown, in Charge the rest the
+ *    agreement the guest ticked (its current version; recorded with the charge, with
+ *    the time and the maximum later charge) and the network's terms address set,
+ *    payments set up and the sweep fresh, blocks and the
  *    limits (counted in the database), no open charge on this device, a published price
  *    pulled just before, and a Tokens Receiver where the token must be pushed. Then the
  *    command is claimed (`claimed`, deadline the 10-minute card page and a minute's
@@ -74,7 +88,9 @@ import { checkGuestLimits } from "./limit-stop";
  *    `requires_capture`, manual-capture PaymentIntent for exactly the payment's amount
  *    and currency with its two IDs, a card that is not blocked, the command still
  *    `claimed` and inside its deadline, the sweep fresh, the location published and its
- *    CPO trusted. Then payment `pending` → `held`; with the hold recorded, the token's
+ *    CPO trusted; in Charge the rest also a Customer with the card saved on it for a
+ *    later charge. Then payment `pending` → `held` (in Charge the rest with the
+ *    Customer and the deadline of the saved card); with the hold recorded, the token's
  *    push before the start where the charge needs one (the start waits for it); the
  *    checks again; and `claimed` → `sending`, whose one winner sends START_SESSION once.
  *    A retry that finds `held` and `claimed` carries on from there.
@@ -231,6 +247,11 @@ export type StartInput = {
   email?: unknown;
   /** The mode and the session limit's multiple the guest was shown. */
   shown: { mode: unknown; limitMultiple: unknown };
+  /**
+   * Charge the rest: the agreement the guest ticked, `{ version, agreed: true }`, with
+   * the version the quote gave. Ignored in the other modes.
+   */
+  agreement?: unknown;
   /** Checkout on the web, the PaymentSheet on phones. */
   kind: CardStepKind;
   /** The keyed hash of the client's trusted address; null without one. */
@@ -341,6 +362,26 @@ export async function startGuestCharge(
       "settings_changed",
       "The network's terms for this charge changed. Check them again.",
     );
+  // Charge the rest: no start without the guest's agreement to the later charge and
+  // the saved card, in the wording this server has now (Amendment 1, section 4).
+  if (mode === "charge_rest") {
+    const termsMissing = restNotSetUp();
+    if (termsMissing) return termsMissing;
+    const a = input.agreement as
+      { version?: unknown; agreed?: unknown } | null | undefined;
+    if (!a || typeof a !== "object" || a.agreed !== true)
+      return refuse(
+        400,
+        "agreement_required",
+        "Tick the box to agree to the later charge before you continue.",
+      );
+    if (a.version !== AGREEMENT_VERSION)
+      return refuse(
+        409,
+        "settings_changed",
+        "The network's terms for this charge changed. Check them again.",
+      );
+  }
 
   const cmdDeps = guestCommandDeps(deps);
   let target;
@@ -508,6 +549,15 @@ export async function startGuestCharge(
           priceShown: priceShown(price),
           consentAt: now.toISOString(),
           clientHash: input.clientHash,
+          // The agreement record (evidence): its version, when the box was ticked,
+          // and the "at most" amount, L − H. The 7 days of the deadline run from here.
+          ...(mode === "charge_rest"
+            ? {
+                agreementVersion: AGREEMENT_VERSION,
+                agreedAt: now.toISOString(),
+                agreedMaxRest: price.limitAmount - price.holdAmount,
+              }
+            : {}),
         },
         { tokens: deps.tokens, guests: deps.guests, now: deps.now },
       )
@@ -587,6 +637,29 @@ export async function startGuestCharge(
     cardStep: opened,
   };
 }
+
+/**
+ * Charge the rest needs the network's terms address, which Stripe's card page links to
+ * (Amendment 1, section 4): without it the mode is refused, and nothing is created.
+ * Demo mode opens no Stripe page.
+ */
+function restNotSetUp(): StartRefusal | null {
+  if (isDemo() || config.guestTermsUrl) return null;
+  console.error(
+    "Guest starts refused: the settlement mode is Charge the rest and GUEST_TERMS_URL is not set",
+  );
+  return refuse(
+    503,
+    "not_set_up",
+    "Charging without an account is not set up on this network yet.",
+  );
+}
+
+/** The Customer a PaymentIntent has, when it has one. */
+const customerOf = (pi: PaymentIntent): string | null =>
+  typeof pi.customer === "string" && /^cus_[A-Za-z0-9_]+$/.test(pi.customer)
+    ? pi.customer
+    : null;
 
 /** Why a held start may not go on now; null when it may. */
 async function notStartable(
@@ -668,6 +741,20 @@ export function intentProblem(pi: PaymentIntent, p: Payment): string | null {
     pi.metadata?.command_id !== p.commandId
   )
     return "The PaymentIntent is not this payment's";
+  if (p.settlementMode === "charge_rest") {
+    // The later charge needs the card saved on a Customer (Amendment 1, section 5).
+    const customer = customerOf(pi);
+    if (!customer) return "No Customer holds the card for the later charge";
+    if (p.stripeCustomerId && p.stripeCustomerId !== customer)
+      return "The Customer is not this payment's";
+    if (
+      typeof pi.payment_method !== "string" ||
+      !/^pm_[A-Za-z0-9_]+$/.test(pi.payment_method)
+    )
+      return "No card is saved for the later charge";
+    if (pi.setup_future_usage !== "off_session")
+      return "The card is not saved for a later charge";
+  }
   return null;
 }
 
@@ -743,12 +830,21 @@ export async function confirmCardStep(
         : "done";
     }
     // A hold is on the card: check it is ours and right, then that the start may go on.
+    // Kept on a start that ends here: the PaymentIntent, so its hold is cancelled, and
+    // in Charge the rest the Customer, so the saved card is deleted.
     const keepIntent = async () => {
-      if (!p!.paymentIntentId)
+      const customer =
+        p!.settlementMode === "charge_rest" && !p!.stripeCustomerId
+          ? customerOf(pi)
+          : null;
+      if (!p!.paymentIntentId || customer)
         await deps.payments.transition(
           p!.id,
           ["pending"],
-          { paymentIntentId: pi.id },
+          {
+            ...(p!.paymentIntentId ? {} : { paymentIntentId: pi.id }),
+            ...(customer ? { stripeCustomerId: customer } : {}),
+          },
           nowOf(deps).toISOString(),
         );
     };
@@ -796,6 +892,7 @@ export async function confirmCardStep(
         ? "ended"
         : "done";
     }
+    const expiresAt = holdExpiry(pi, now);
     const held = await deps.payments.transition(
       p.id,
       ["pending"],
@@ -803,9 +900,21 @@ export async function confirmCardStep(
         status: "held",
         paymentIntentId: pi.id,
         authorizedAmount: pi.amount_capturable,
-        holdExpiresAt: holdExpiry(pi, now),
+        holdExpiresAt: expiresAt,
         paymentMethodId:
           typeof pi.payment_method === "string" ? pi.payment_method : null,
+        // Charge the rest: the Customer the card is saved on, and the deadline of the
+        // saved card and the second charge (the earlier of the hold's capture_before
+        // and 7 days from the agreement).
+        ...(p.settlementMode === "charge_rest"
+          ? {
+              stripeCustomerId: customerOf(pi),
+              restDeadline: restDeadline(
+                charge.agreedAt ?? charge.createdAt,
+                expiresAt,
+              ),
+            }
+          : {}),
       },
       now.toISOString(),
     );
@@ -1051,16 +1160,26 @@ export async function demoCardStep(
         deps,
       );
     else if (action === "approve") {
+      const expiresAt = new Date(
+        now.getTime() + DEFAULT_HOLD_DAYS * 86_400_000,
+      ).toISOString();
       const held = await deps.payments.transition(
         p.id,
         ["pending"],
         {
           status: "held",
           authorizedAmount: p.holdAmount,
-          holdExpiresAt: new Date(
-            now.getTime() + DEFAULT_HOLD_DAYS * 86_400_000,
-          ).toISOString(),
+          holdExpiresAt: expiresAt,
           error: "Demo mode: no card was charged.",
+          // No card is saved in demo mode; the deadline is shown as it would be.
+          ...(p.settlementMode === "charge_rest"
+            ? {
+                restDeadline: restDeadline(
+                  charge.agreedAt ?? charge.createdAt,
+                  expiresAt,
+                ),
+              }
+            : {}),
         },
         now.toISOString(),
       );
@@ -1221,7 +1340,31 @@ export type GuestQuote = {
   mode: NonNullable<GuestSettings["settlementMode"]>;
   limitMultiple: number;
   limitAmount: number;
-  wording: { hold: string; ceiling: string; stop: string };
+  /**
+   * The rows before "Continue to card". `ceiling` and `card` in every mode; in Charge
+   * the rest, `bill` and `later` take the ceiling's place (and `ceiling` repeats the
+   * bill, for an app that knows no other row).
+   */
+  wording: {
+    hold: string;
+    ceiling: string;
+    stop: string;
+    card: string;
+    bill: string | null;
+    later: string | null;
+  };
+  /**
+   * Charge the rest only: the agreement the guest must tick before the card step, its
+   * version (sent back in the start), the most the later charge can be, and the
+   * network's terms address. Null in the other modes.
+   */
+  agreement: {
+    version: string;
+    text: string;
+    maxRest: number;
+    days: number;
+    termsUrl: string | null;
+  } | null;
   /** Minutes the card page stays open. */
   cardPageMinutes: number;
 };
@@ -1242,6 +1385,10 @@ export async function quoteGuestCharge(
       "mode_not_available",
       "Charging without an account is not available right now.",
     );
+  if (mode === "charge_rest") {
+    const termsMissing = restNotSetUp();
+    if (termsMissing) return termsMissing;
+  }
   const key = parseLocationAppId(String(input.locationId ?? "").trim());
   const evseUid = String(input.evseUid ?? "").trim();
   const connectorId = String(input.connectorId ?? "").trim();
@@ -1286,6 +1433,10 @@ export async function quoteGuestCharge(
       price.message,
     );
   const held = formatMinorAmount(price.holdAmount, price.currency);
+  const rest =
+    mode === "charge_rest"
+      ? restWording(price.holdAmount, price.limitAmount, price.currency)
+      : null;
   let currencyName = price.currency;
   try {
     currencyName =
@@ -1319,14 +1470,33 @@ export async function quoteGuestCharge(
       limitAmount: price.limitAmount,
       wording: {
         hold: `${held} held on your card now, in ${currencyName} (${price.currency})`,
-        ceiling: ceilingWording(price.holdAmount, price.currency),
+        ceiling: rest
+          ? rest.bill
+          : ceilingWording(price.holdAmount, price.currency),
         stop: stopWording(
           mode,
           price.holdAmount,
           price.limitAmount,
           price.currency,
         ),
+        card: rest ? rest.card : CARD_NOT_SAVED,
+        bill: rest?.bill ?? null,
+        later: rest?.later ?? null,
       },
+      agreement: rest
+        ? {
+            version: AGREEMENT_VERSION,
+            text: agreementText(AGREEMENT_VERSION, {
+              network: brand.name,
+              holdAmount: price.holdAmount,
+              maxRest: price.limitAmount - price.holdAmount,
+              currency: price.currency,
+            })!,
+            maxRest: price.limitAmount - price.holdAmount,
+            days: AGREEMENT_DAYS,
+            termsUrl: config.guestTermsUrl ?? null,
+          }
+        : null,
       cardPageMinutes: CARD_PAGE_MS / 60_000,
     },
   };

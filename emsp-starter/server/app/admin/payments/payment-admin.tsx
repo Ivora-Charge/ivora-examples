@@ -122,9 +122,11 @@ export function PaymentPanel({ payment }: { payment: PaymentSummary }) {
           }}
         >
           <p className="small muted">
-            Part or all of a captured payment, never more than was captured.
-            Sending the same form again never refunds twice. The reason and who
-            refunded go to the audit log.
+            Part or all of a captured payment, never more than was charged. A
+            payment with a second charge is refunded from that charge first,
+            then from the captured hold. A charge under an open dispute cannot
+            be refunded from here. Sending the same form again never refunds
+            twice. The reason and who refunded go to the audit log.
           </p>
           <input type="hidden" name="paymentId" value={p.id} />
           <input type="hidden" name="requestId" value={requestId} />
