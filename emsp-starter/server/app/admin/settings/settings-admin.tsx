@@ -58,8 +58,9 @@ export function LimitStakes({
 }
 
 /**
- * The form: the mode, the limit and the save. Nothing is selected while none is saved:
- * the operator chooses.
+ * The form: the mode, the limit and the save. While none is saved, Charge the rest is
+ * preselected where it can be chosen (Amendment 1, A3); nothing takes effect until the
+ * operator saves.
  */
 export function SettingsForm({
   summary,
@@ -74,7 +75,12 @@ export function SettingsForm({
 }) {
   const id = useId();
   const saved = summary.settings.settlementMode;
-  const [mode, setMode] = useState<string>(saved ?? "");
+  const [mode, setMode] = useState<string>(
+    saved ??
+      (summary.options.find((o) => o.mode === "charge_rest")?.available
+        ? "charge_rest"
+        : ""),
+  );
   const [multiple, setMultiple] = useState(
     String(summary.settings.limitMultiple),
   );
@@ -232,6 +238,17 @@ export function SettingsFigures({
             {month.aboveHold}
             {month.charges > 0 &&
               ` (${Math.round((month.aboveHold / month.charges) * 100)}%)`}
+          </dd>
+          <dt>Charged as a second charge</dt>
+          <dd>
+            {month.rest.length
+              ? month.rest
+                  .map(
+                    (r) =>
+                      `${formatMinorAmount(r.amount, r.currency)} (${r.payments})`,
+                  )
+                  .join(", ")
+              : "nothing"}
           </dd>
           <dt>Borne by you</dt>
           <dd>

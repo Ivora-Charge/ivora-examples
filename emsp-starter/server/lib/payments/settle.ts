@@ -14,6 +14,15 @@ import { emitPaymentEvent } from "./events";
 import { cdrAmount } from "./money";
 import type { PaymentDeps } from "./registry";
 import {
+  agreedMaxRest,
+  finishRestSafely,
+  planRest,
+  refundableOf,
+  skipShortfall,
+  sweepRests,
+  type RestPlan,
+} from "./rest";
+import {
   PAYMENT_STATUSES,
   isHoldUnknown,
   refundStatusOf,
@@ -23,6 +32,7 @@ import {
   type PaymentStatus,
   type Refund,
   type ReleaseReason,
+  type RestCharge,
   type ReviewReason,
   type ShortfallReason,
   type TransitionOptions,
@@ -40,6 +50,9 @@ import { StripeError, StripeUnknownError, type PaymentIntent } from "./stripe";
  * - The amount is the CDR's total_cost incl. VAT, rounded once to minor units, and
  *   never more than the hold. A CDR above the hold captures the hold and goes to
  *   admin review with the difference: nothing more is ever charged automatically.
+ *   The one exception is a guest payment in Charge the rest: the amount above the hold,
+ *   up to the session limit, is charged once to the card saved for it
+ *   (lib/payments/rest.ts).
  * - A CDR in another currency than the hold charges nothing and goes to review.
  * - A CDR that comes after the hold expired charges nothing and goes to review.
  * - A zero-cost CDR releases the hold.
@@ -165,6 +178,17 @@ async function move(
     !reviewShownToDriver(p.review)
   )
     await emitPaymentEvent({ type: "payment.review", ...event });
+  // A payment that ended with no charge can take no second charge either: its saved
+  // card (Charge the rest) is deleted now rather than at the next sweep.
+  if (
+    done.stripeCustomerId &&
+    !done.cardDeletedAt &&
+    patch.status &&
+    patch.status !== "captured" &&
+    patch.status !== "held" &&
+    patch.status !== "pending"
+  )
+    return { moved: true, payment: await finishRestSafely(done, deps) };
   return { moved: true, payment: done };
 }
 
@@ -225,7 +249,7 @@ const expiredShortfall = (p: Payment): PaymentPatch =>
  * `costFirstSeenAt`): the difference, under Stop at the hold, between a bill above the
  * hold that blocks the card and one that never does (A7).
  */
-async function sessionReportedCost(
+export async function sessionReportedCost(
   p: Payment,
   deps: PaymentDeps,
 ): Promise<boolean> {
@@ -242,7 +266,7 @@ async function sessionReportedCost(
  */
 export async function blockGuestCard(
   p: Payment,
-  reason: "above_hold" | "dispute",
+  reason: "above_hold" | "dispute" | "rest_refused",
   deps: PaymentDeps,
 ): Promise<boolean> {
   if (!p.settlementMode || !isGuestRef(p.driverRef) || !deps.guests)
@@ -496,6 +520,10 @@ async function receiptFor(
     return guestReceiptEmail(charge.email, p, cdr.cdr, {
       link: linkState(charge, p, nowOf(deps)).url,
       demo: isDemo(),
+      rest:
+        p.settlementMode === "charge_rest"
+          ? await deps.payments.getRest(p.id)
+          : null,
     });
   }
   const driver = await deps.accounts.getDriver(p.driverRef);
@@ -746,15 +774,51 @@ async function settleCdrOnce(
   // Cover the rest is the operator's choice (no review, no block); Stop at the hold is
   // reviewed, and blocks the card only when the session reported its cost (A7).
   let shortfallReason: ShortfallReason | null = null;
+  let shortfallAmount: number | null = above
+    ? minor - p.authorizedAmount
+    : null;
   let blockCard = false;
   let aboveReview: ReviewReason | null = above ? "cdr_above_hold" : null;
+  // Charge the rest: what becomes of the part above the hold (lib/payments/rest.ts).
+  // Decided here with the capture, so the one write says it; a second charge itself is
+  // reserved and sent after the capture is recorded.
+  let plan: RestPlan = { kind: "none" };
+  if (above && p.settlementMode === "charge_rest") {
+    // What the payment is under review for once captured: a reason this capture
+    // gives it, else the one it has.
+    const other: ReviewReason | null =
+      taken !== capture
+        ? "refund_outside"
+        : vatKnown
+          ? p.review
+          : "vat_unknown";
+    plan = planRest(
+      { ...p, ...fromCdr, status: "captured", capturedAmount: taken },
+      { now, review: other, agreedMaxRest: await agreedMaxRest(p, deps) },
+    );
+  }
   if (above && p.settlementMode === "cover_rest") {
     shortfallReason = "covered";
     aboveReview = null;
+  } else if (plan.kind === "charge") {
+    // The guest pays up to the limit; the operator bears what is above it. What a
+    // second charge that is not paid leaves is added when it ends.
+    const over = Math.max(0, minor - (p.limitAmount ?? minor));
+    shortfallAmount = over || null;
+    shortfallReason = over ? "above_limit" : null;
+    aboveReview = null;
+  } else if (plan.kind === "skip" && plan.why !== "review") {
+    const s = skipShortfall(p, minor, plan.why);
+    shortfallAmount = s.shortfallAmount;
+    shortfallReason = s.shortfallReason;
+    aboveReview = s.review;
   } else if (above && p.settlementMode) {
     const reported = await sessionReportedCost(p, deps);
     shortfallReason = reported ? "above_hold" : "above_hold_unreported";
     blockCard = reported && p.settlementMode === "stop_at_hold";
+    // Charge the rest, under review for another reason: no second charge, and that
+    // reason stays the one a person looks at.
+    if (p.settlementMode === "charge_rest") aboveReview = null;
   }
   // A new reason replaces an older one (a declined raise is then also a CDR above
   // the hold); without one, the older reason stays. Stripe holding another amount
@@ -772,7 +836,7 @@ async function settleCdrOnce(
       capturedAmount: taken,
       releaseAfter: null,
       ...(review ? { review, reviewedAt: null } : {}),
-      shortfallAmount: above ? minor - p.authorizedAmount : null,
+      shortfallAmount,
       ...(p.settlementMode ? { shortfallReason } : {}),
     },
     deps,
@@ -786,8 +850,14 @@ async function settleCdrOnce(
   );
   if (r.moved) {
     if (blockCard) await blockGuestCard(r.payment, "above_hold", deps);
-    await sendReceipt(r.payment, stored, deps);
+    // With a second charge to come, the receipt waits for its end and names both.
+    if (plan.kind !== "charge") await sendReceipt(r.payment, stored, deps);
   }
+  // Charge the rest: the second charge where one is due, then the saved card is
+  // deleted. Whoever recorded the capture, so a caller that lost that write to a rival
+  // still sees the second charge through; it is reserved once, by its unique row.
+  if (r.payment.settlementMode === "charge_rest")
+    return finishRestSafely(r.payment, deps);
   return r.payment;
 }
 
@@ -1033,14 +1103,18 @@ async function flagIfCapturedOutside(
  * - a payment still pending long after its start ended (endPendingLeftBehind);
  * - a payment flagged `hold_unknown` or `sweep_hold_unknown` with a PaymentIntent:
  *   looked up on Stripe, at most OUTSIDE_LOOKUPS_PER_PASS a pass and each at most once
- *   per OUTSIDE_LOOKUP_EVERY_MS (lookUpHoldUnknown). Not in demo mode.
+ *   per OUTSIDE_LOOKUP_EVERY_MS (lookUpHoldUnknown). Not in demo mode;
+ * - Charge the rest (sweepRests, lib/payments/rest.ts): a second charge with no answer
+ *   is sent again with the same key, or ended at its deadline; the cancel of a failed
+ *   one is retried; a saved card is deleted once its payment can take no second charge,
+ *   and at the deadline in any case.
  *
  * A payment with a linked session or a CDR is never released here. Every release uses
  * the idempotency key `emsp:<command>:cancel`, so a pass that runs twice, or again
  * after Stripe did not answer, cancels once.
  *
  * A pass takes up payments for SWEEP_BUDGET_MS (`budgetMs`) in all, one budget shared by
- * its three steps: past that, the payments it has not started, in whichever step, wait
+ * its steps: past that, the payments it has not started, in whichever step, wait
  * for the next pass.
  *
  * A pass that gets through records when it ran (`markSwept`), cut short or not: live
@@ -1157,6 +1231,12 @@ export async function sweepPayments(
     } catch (e) {
       console.error(`Payment sweep of ${p.id} failed: ${logText(e)}`);
     }
+  }
+  // Second charges and saved cards of Charge the rest (lib/payments/rest.ts).
+  try {
+    await sweepRests(deps, { limit, outOfTime });
+  } catch (e) {
+    console.error(`Second-charge sweep failed: ${logText(e)}`);
   }
   if (left)
     console.error(
@@ -1347,6 +1427,10 @@ const REQUEST_ID = /^[A-Za-z0-9._:-]{8,64}$/;
 /**
  * Refunds part or all of a captured payment. `requestId` is the admin's: the same one
  * again never refunds twice, and retries a refund whose outcome was unknown.
+ *
+ * A payment with a second charge (Charge the rest) is refunded across its two charges
+ * from the one amount the admin gives (`refundCharges`); this returns the refund of the
+ * hold's charge where the request made one, else the second charge's.
  */
 export async function refundPayment(
   input: {
@@ -1357,6 +1441,40 @@ export async function refundPayment(
   },
   deps: PaymentDeps,
 ): Promise<Refund> {
+  const { refunds } = await refundCharges(input, deps);
+  return refunds.find((r) => r.charge === "hold") ?? refunds[0];
+}
+
+/** The Stripe idempotency key of a refund: per request, and per charge. */
+export const refundKey = (commandId: string, refund: Refund) =>
+  holdKey(
+    commandId,
+    `refund:${refund.requestId}${refund.charge === "rest" ? ":rest" : ""}`,
+  );
+
+/**
+ * Refunds one amount across a payment's charges (Amendment 1, section 6, decision A6):
+ * from the second charge first, then from the captured hold. Stripe refunds a charge
+ * only up to its own amount, so this makes up to two refunds, each with its own row,
+ * idempotency key and status. Refunds are reserved and summed per charge
+ * (emsp_payment_reserve_refund), so `refunded <= charged` holds for each on its own.
+ *
+ * **A charge under an open dispute is skipped**: its money is with the bank, so only
+ * what the other charge still holds can be refunded.
+ *
+ * The same request ID again never refunds twice: it finds its rows, and sends again
+ * only a part that Stripe has not answered. Each part is sent whatever became of the
+ * other; if one could not be made, this throws after both were tried.
+ */
+export async function refundCharges(
+  input: {
+    paymentId: string;
+    amount: number;
+    requestId: string;
+    reason?: string;
+  },
+  deps: PaymentDeps,
+): Promise<{ refunds: Refund[] }> {
   if (!Number.isSafeInteger(input.amount) || input.amount <= 0)
     throw new PaymentError("Enter an amount in minor units (cents), above 0.");
   if (!REQUEST_ID.test(input.requestId))
@@ -1367,20 +1485,100 @@ export async function refundPayment(
   if (!p) throw new PaymentError("No such payment.", 404);
   if (p.status !== "captured")
     throw new PaymentError("Only a captured payment can be refunded.");
-  const reserved = await deps.payments.reserveRefund({
-    paymentId: p.id,
-    requestId: input.requestId,
-    amount: input.amount,
-    reason,
-    actor: deps.actor ?? "admin",
-  });
-  if (reserved.outcome === "not_found")
-    throw new PaymentError("No such payment.", 404);
-  if (!reserved.refund)
-    throw new PaymentError("That is more than what is left to refund.");
-  let refund: Refund = reserved.refund;
-  if (reserved.outcome === "replayed" && refund.amount !== input.amount)
-    throw new PaymentError("This request ID was used for another refund.", 409);
+  const rest: RestCharge | null =
+    p.settlementMode === "charge_rest"
+      ? await deps.payments.getRest(p.id)
+      : null;
+  const all = await deps.payments.listRefunds(p.id);
+  const mine = all.filter((r) => r.requestId === input.requestId);
+  const reserve = async (charge: "hold" | "rest", amount: number) => {
+    const reserved = await deps.payments.reserveRefund({
+      paymentId: p.id,
+      requestId: input.requestId,
+      amount,
+      reason,
+      actor: deps.actor ?? "admin",
+      charge,
+    });
+    if (reserved.outcome === "not_found")
+      throw new PaymentError("No such payment.", 404);
+    if (!reserved.refund)
+      throw new PaymentError("That is more than what is left to refund.");
+    if (reserved.outcome === "replayed" && reserved.refund.amount !== amount)
+      throw new PaymentError(
+        "This request ID was used for another refund.",
+        409,
+      );
+    return reserved.refund;
+  };
+
+  let parts: Refund[];
+  if (mine.length) {
+    // A replay: its rows say how it was split. One that reserved the second charge's
+    // part and stopped before the hold's (the rest is always reserved first) reserves
+    // the remainder now.
+    const sum = mine.reduce((n, r) => n + r.amount, 0);
+    // Only then is a part missing: the one row is the second charge's and took all
+    // that charge had left. Anything else is another amount under the same ID.
+    const onlyRest =
+      mine.length === 1 &&
+      mine[0].charge === "rest" &&
+      refundableOf(p, rest, all).rest === 0;
+    if (sum > input.amount || (sum < input.amount && !onlyRest))
+      throw new PaymentError(
+        "This request ID was used for another refund.",
+        409,
+      );
+    parts = [...mine];
+    if (sum < input.amount) {
+      if (p.holdDisputedAt)
+        throw new PaymentError(
+          "That is more than what is left to refund: the first charge is disputed, and its money is with the bank.",
+        );
+      parts.push(await reserve("hold", input.amount - sum));
+    }
+  } else {
+    const left = refundableOf(p, rest, all);
+    if (input.amount > left.total)
+      throw new PaymentError(
+        left.disputed.length
+          ? `That is more than what is left to refund. The ${left.disputed[0] === "hold" ? "first" : "second"} charge is disputed: its money is with the bank, so it cannot be refunded from here.`
+          : "That is more than what is left to refund.",
+      );
+    const fromRest = Math.min(input.amount, left.rest);
+    const fromHold = input.amount - fromRest;
+    parts = [];
+    if (fromRest > 0) parts.push(await reserve("rest", fromRest));
+    if (fromHold > 0) parts.push(await reserve("hold", fromHold));
+  }
+
+  const done: Refund[] = [];
+  let failure: PaymentError | null = null;
+  for (const part of parts) {
+    try {
+      done.push(await sendRefund(p, rest, part, reason, deps));
+    } catch (e) {
+      if (!(e instanceof PaymentError)) throw e;
+      failure ??= e;
+      const now = (await deps.payments.listRefunds(p.id)).find(
+        (r) => r.id === part.id,
+      );
+      done.push(now ?? part);
+    }
+  }
+  if (failure) throw failure;
+  return { refunds: done };
+}
+
+/** Sends one reserved refund to Stripe, against its own charge's PaymentIntent. */
+async function sendRefund(
+  p: Payment,
+  rest: RestCharge | null,
+  reserved: Refund,
+  reason: string,
+  deps: PaymentDeps,
+): Promise<Refund> {
+  let refund = reserved;
   // Settled, or at Stripe already (pending there, or waiting on the bank): its webhook
   // settles it. Sending it again could refund twice once Stripe forgets the key.
   if (refund.status !== "pending" || refund.stripeRefundId) return refund;
@@ -1392,21 +1590,24 @@ export async function refundPayment(
     await audit(deps, "payment.refund_succeeded", await reread(p.id, deps), {
       refund_id: refund.id,
       amount: refund.amount,
+      charge: refund.charge,
       reason,
       demo: true,
     });
     return refund;
   }
-  if (!deps.stripe || !p.paymentIntentId)
+  const intent =
+    refund.charge === "rest" ? rest?.paymentIntentId : p.paymentIntentId;
+  if (!deps.stripe || !intent)
     throw new PaymentError("Payments are not set up on this network.", 503);
   try {
     const r = await deps.stripe.refund(
       {
-        paymentIntent: p.paymentIntentId,
+        paymentIntent: intent,
         amount: refund.amount,
         metadata: { payment_id: p.id, refund_id: refund.id },
       },
-      holdKey(p.commandId, `refund:${refund.requestId}`),
+      refundKey(p.commandId, refund),
     );
     refund =
       (await deps.payments.settleRefund(
@@ -1427,6 +1628,7 @@ export async function refundPayment(
       code: e.code ?? e.type,
       refund_id: refund.id,
       amount: refund.amount,
+      charge: refund.charge,
       reason,
     });
     throw new PaymentError(`Stripe refused the refund (${e.code ?? e.type}).`);
@@ -1438,6 +1640,7 @@ export async function refundPayment(
     {
       refund_id: refund.id,
       amount: refund.amount,
+      charge: refund.charge,
       reason,
     },
   );

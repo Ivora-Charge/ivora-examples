@@ -1,0 +1,2283 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// Server actions read the request's cookies (the admin sessions); tests set them here.
+vi.mock(
+  "next/headers",
+  async () => (await import("./support/request")).nextHeaders,
+);
+
+import {
+  lookupPaymentAction,
+  refundAction,
+} from "@/app/admin/payments/actions";
+import { PaymentFacts } from "@/app/admin/payments/payment-facts";
+import { ADMIN_COOKIE } from "@/lib/accounts/admin-session";
+import { clearUserCacheForTests } from "@/lib/accounts/api";
+import type { AuthProvider } from "@/lib/accounts/auth";
+import {
+  setAccountStoreForTests,
+  setAuthProviderForTests,
+} from "@/lib/accounts/registry";
+import { MemoryAccountStore } from "@/lib/accounts/store";
+import { reconcileWithPayments } from "@/lib/admin/reconciliation";
+import {
+  CARD_OVERDUE_MS,
+  guestChargeDetail,
+  guestHealth,
+  guestSummary,
+} from "@/lib/guests/support";
+import { resetAdminLimitForTests } from "@/lib/server/admin";
+import { guestCheck, type SetupStatus } from "@/lib/setup/checks";
+import { requestCookies, resetRequest } from "./support/request";
+import { setPreAuthForTests } from "@/lib/commands/pre-auth";
+import { setCommandStoreForTests } from "@/lib/commands/registry";
+import { MemoryCommandStore } from "@/lib/commands/store";
+import { guestReceipt, guestSessionAnswer } from "@/lib/guests/after";
+import { AGREEMENT_MS } from "@/lib/guests/agreement";
+import { resetGuestLimitsForTests } from "@/lib/guests/api";
+import { setGuestStoreForTests } from "@/lib/guests/registry";
+import { resetGuestQuoteLimitsForTests } from "@/lib/guests/routes";
+import { hashGuestSecret, newGuestSecret } from "@/lib/guests/secret";
+import {
+  resetGuestChargingCache,
+  saveGuestSettings,
+} from "@/lib/guests/settings";
+import {
+  cancelCardStep,
+  confirmCardStep,
+  demoCardStep,
+  fingerprintHash,
+  guestDeps,
+  intentProblem,
+  quoteGuestCharge,
+  startGuestCharge,
+  sweepGuestCharges,
+  type GuestStartDeps,
+  type StartInput,
+} from "@/lib/guests/start";
+import { MemoryGuestStore } from "@/lib/guests/store";
+import { setLocationStoreForTests } from "@/lib/locations/registry";
+import { locationAppId } from "@/lib/locations/search";
+import { MemoryLocationStore } from "@/lib/locations/store";
+import { createMockCpo, type MockCpo } from "@/lib/mock-cpo";
+import type { ClientOptions } from "@/lib/ocpi/client";
+import { connectToCpo } from "@/lib/ocpi/handshake";
+import { setPeerStoreForTests } from "@/lib/ocpi/registry";
+import { MemoryPeerStore, type Peer } from "@/lib/ocpi/store";
+import { installPaymentListeners } from "@/lib/payments/listen";
+import {
+  paymentDeps,
+  setPaymentStoreForTests,
+  setStripeForTests,
+} from "@/lib/payments/registry";
+import {
+  finishRest,
+  planRest,
+  refundableOf,
+  REST_KEY_SAFE_MS,
+  restMinimum,
+} from "@/lib/payments/rest";
+import {
+  PaymentError,
+  refundCharges,
+  refundPayment,
+  settleCdr,
+  sweepPayments,
+} from "@/lib/payments/settle";
+import { MemoryPaymentStore, type Payment } from "@/lib/payments/store";
+import { stripeClient, type PaymentIntent } from "@/lib/payments/stripe";
+import { handleEvent } from "@/lib/payments/webhook";
+import { DemoOutbox, setMailerForTests } from "@/lib/receipts/mailer";
+import { setSessionStoreForTests } from "@/lib/sessions/registry";
+import { MemorySessionStore } from "@/lib/sessions/store";
+import { setTokenStoreForTests } from "@/lib/tokens/registry";
+import { MemoryTokenStore } from "@/lib/tokens/store";
+import { createMockStripe, type MockStripe } from "./support/mock-stripe";
+import {
+  emspHandler,
+  inProcessNetwork,
+  installNetwork,
+  LIVE_ENV,
+  uninstallNetwork,
+} from "./support/network";
+
+/**
+ * Guest charging, the second charge of Charge the rest (design/guest-charging/
+ * AMENDMENT-1.md, sections 2, 5, 6 and 12 "The second-charge build", with N1, N2, N3 and
+ * N5 of "To be settled in build"). Stripe and the CPO are in-process mocks: nothing
+ * leaves the process, and no card is charged.
+ *
+ * Amounts: the hold is €25.00 and the limit 3 times that, €75.00, so a guest agrees to
+ * a later charge of at most €50.00.
+ */
+const KEY = "sk_test_mock0123456789";
+const APP = "https://drive.example.test";
+const TERMS = "https://network.example.test/terms";
+const client: ClientOptions = { retries: 0, timeoutMs: 500 };
+const saved = { ...process.env };
+const DAY = 86_400_000;
+
+let peers: MemoryPeerStore;
+let tokens: MemoryTokenStore;
+let locations: MemoryLocationStore;
+let commands: MemoryCommandStore;
+let sessions: MemorySessionStore;
+let payments: MemoryPaymentStore;
+let guests: MemoryGuestStore;
+let accounts: MemoryAccountStore;
+let outbox: DemoOutbox;
+let stripe: MockStripe;
+let cpo: MockCpo;
+let one: Peer;
+let net: ReturnType<typeof inProcessNetwork>;
+let unlisten: () => void;
+
+beforeEach(async () => {
+  Object.assign(process.env, LIVE_ENV, {
+    STRIPE_SECRET_KEY: KEY,
+    STRIPE_PUBLISHABLE_KEY: "pk_test_mock0123",
+    GUEST_CHARGING: "on",
+    DRIVER_APP_URL: APP,
+    GUEST_TERMS_URL: TERMS,
+  });
+  for (const k of [
+    "DEMO_MODE",
+    "HOLD_AMOUNTS",
+    "STRIPE_INCREMENTAL_AUTH",
+    "APP_ORIGINS",
+    "TRUSTED_PROXY_HEADER",
+  ])
+    delete process.env[k];
+  peers = new MemoryPeerStore();
+  tokens = new MemoryTokenStore(peers);
+  locations = new MemoryLocationStore();
+  commands = new MemoryCommandStore();
+  sessions = new MemorySessionStore();
+  payments = new MemoryPaymentStore(() => sessions.cdrs.values());
+  guests = new MemoryGuestStore();
+  outbox = new DemoOutbox();
+  guests.links = {
+    command: (id) => commands.commands.get(id),
+    paymentStatus: (id) =>
+      [...payments.payments.values()].find((p) => p.commandId === id)?.status,
+    tokenActive: (id) => tokens.tokens.get(id)?.status === "active",
+  };
+  setPeerStoreForTests(peers);
+  setTokenStoreForTests(tokens);
+  setLocationStoreForTests(locations);
+  setCommandStoreForTests(commands);
+  setSessionStoreForTests(sessions);
+  accounts = new MemoryAccountStore();
+  setAccountStoreForTests(accounts);
+  setPaymentStoreForTests(payments);
+  setGuestStoreForTests(guests);
+  setMailerForTests(outbox);
+  setPreAuthForTests(undefined);
+  resetGuestChargingCache();
+  resetGuestLimitsForTests();
+  resetGuestQuoteLimitsForTests();
+  stripe = createMockStripe();
+  net = inProcessNetwork({
+    "emsp.example.test": emspHandler,
+    "mock-cpo.example.test": (r) => cpo.handle(r),
+    "api.stripe.com": (r) => stripe.handle(r),
+  });
+  cpo = createMockCpo({ transport: net.transport });
+  installNetwork(net.transport);
+  setStripeForTests(stripeClient(KEY, { retryDelayMs: 0 }));
+  unlisten = installPaymentListeners();
+  vi.spyOn(console, "error").mockImplementation(() => {});
+
+  one = await connectToCpo(
+    {
+      label: "Mock CPO",
+      versionsUrl: cpo.urls.versions,
+      tokenA: cpo.issueTokenA(),
+    },
+    { store: peers, client },
+  );
+  const now = new Date().toISOString();
+  await locations.saveTariffs(one.id, cpo.state.tariffs, now);
+  await locations.saveLocations(one.id, cpo.state.locations, now);
+  await payments.markSwept(now);
+  expect(
+    await saveGuestSettings(
+      { rev: 0, mode: "charge_rest", limitMultiple: 3, actor: "admin:test" },
+      guests,
+    ),
+  ).toMatchObject({ ok: true });
+});
+
+afterEach(() => {
+  unlisten();
+  uninstallNetwork();
+  setPeerStoreForTests(undefined);
+  setTokenStoreForTests(undefined);
+  setLocationStoreForTests(undefined);
+  setCommandStoreForTests(undefined);
+  setSessionStoreForTests(undefined);
+  setAccountStoreForTests(undefined);
+  setAuthProviderForTests(undefined);
+  setPaymentStoreForTests(undefined);
+  setGuestStoreForTests(undefined);
+  setMailerForTests(undefined);
+  setStripeForTests(undefined);
+  resetRequest();
+  process.env = { ...saved };
+  vi.restoreAllMocks();
+});
+
+const LOC1 = () =>
+  locationAppId({
+    peerId: one.id,
+    countryCode: "ZZ",
+    partyId: "MCK",
+    id: "LOC1",
+  });
+
+const gdeps = (at?: Date): GuestStartDeps => ({
+  ...guestDeps(paymentDeps("test")),
+  guests,
+  ...(at ? { now: () => at } : {}),
+});
+
+/** The payment deps at `at`, as the cron job or the webhook would have them. */
+const pdeps = (at?: Date, actor = "cron") => ({
+  ...paymentDeps(actor),
+  ...(at ? { now: () => at } : {}),
+});
+
+async function newGuest() {
+  return guests.createGuest({
+    secretHash: hashGuestSecret(newGuestSecret()),
+    clientHash: null,
+    now: new Date().toISOString(),
+  });
+}
+
+let seq = 0;
+const startInput = (
+  guestId: string,
+  over: Partial<StartInput> = {},
+): StartInput => ({
+  guestId,
+  requestId: `rreq-${String(++seq).padStart(6, "0")}`,
+  locationId: LOC1(),
+  evseUid: "LOC1-1",
+  connectorId: "1",
+  email: "guest@example.com",
+  shown: { mode: "charge_rest", limitMultiple: 3 },
+  agreement: { version: "rest-1", agreed: true },
+  kind: "checkout",
+  clientHash: null,
+  ...over,
+});
+
+async function tap(over: Partial<StartInput> = {}) {
+  const guest = await newGuest();
+  const r = await startGuestCharge(startInput(guest.id, over), gdeps());
+  if (!r.ok) throw new Error(`refused: ${r.code} ${r.message}`);
+  return { guestId: guest.id, ...r, commandId: r.charge.id };
+}
+
+let evt = 0;
+const webhook = (type: string, object: unknown, at?: Date) =>
+  handleEvent(
+    {
+      id: `evt_${++evt}rest`,
+      type,
+      data: { object: object as Record<string, unknown> },
+    },
+    pdeps(at, "webhook"),
+  );
+
+const cardStepIdOf = async (commandId: string) =>
+  (await guests.getChargeById(commandId))!.cardStepId!;
+const paymentOf = async (commandId: string) =>
+  (await payments.getByCommand(commandId))!;
+const restOf = async (commandId: string) =>
+  payments.getRest((await paymentOf(commandId)).id);
+const customerOf = async (commandId: string) =>
+  (await paymentOf(commandId)).stripeCustomerId!;
+
+/** Stripe calls of a kind, in order, as `METHOD path`. */
+const calls = (path: RegExp, method = "POST") => stripe.callsTo(path, method);
+const restCalls = () =>
+  calls(/^\/v1\/payment_intents$/).filter(
+    (c) => c.params.get("metadata[kind]") === "rest",
+  );
+
+/**
+ * A guest in Charge the rest, charging: the agreement ticked, the card step paid (the
+ * card saved; `later` is how it answers the second charge), START_SESSION accepted and
+ * a session running.
+ */
+async function charging({
+  later = "visa",
+  over = {},
+}: { later?: string; over?: Partial<StartInput> } = {}) {
+  const r = await tap(over);
+  const pi = stripe.guestPays(await cardStepIdOf(r.commandId), { later });
+  await webhook("payment_intent.amount_capturable_updated", pi);
+  await cpo.sendCommandResult("ACCEPTED");
+  const session = cpo.sessionForCommand({ id: `RS-${seq}`, at: new Date() });
+  await cpo.putSession(session, { push: true });
+  return { ...r, session, hold: pi as unknown as PaymentIntent };
+}
+
+type Charging = Awaited<ReturnType<typeof charging>>;
+
+const cdrOf = (g: Charging, incl: number) =>
+  cpo.cdrFor(g.session.id, {
+    totalCost: { excl_vat: incl / 1.21, incl_vat: incl },
+  });
+
+/** The operator's bill arrives (pushed: the listener settles it). */
+async function billed(g: Charging, incl: number) {
+  await cpo.postCdr(cdrOf(g, incl), { push: true });
+  return paymentOf(g.commandId);
+}
+
+/**
+ * The bill is received and stored, and not settled yet: Stripe does not answer the
+ * capture the listener tries (the payment stays held, for the sweep). The test then
+ * settles it itself, at its own time or several times at once.
+ */
+async function received(g: Charging, incl: number) {
+  stripe.state.failures.push({
+    path: /^\/v1\/payment_intents\/[^/]+\/capture$/,
+    kind: "network",
+    times: 2,
+  });
+  await cpo.postCdr(cdrOf(g, incl), { push: true });
+  const [stored] = await sessions.findCdrsByCommand(g.commandId);
+  expect(stored).toBeDefined();
+  expect(await paymentOf(g.commandId)).toMatchObject({ status: "held" });
+  expect(stripe.state.failures.every((f) => f.times === 0)).toBe(true);
+  return stored;
+}
+
+const blockedCard = () =>
+  guests.blocked([
+    { kind: "card", subject: fingerprintHash("fpSampleCard0001") },
+  ]);
+
+/** Stripe does not answer the next `times` requests to `path`. */
+const noAnswer = (path: RegExp, times = 2, after = false) =>
+  stripe.state.failures.push({ path, kind: "network", times, after });
+
+const CHARGE = /^\/v1\/payment_intents$/;
+const CANCEL = /^\/v1\/payment_intents\/[^/]+\/cancel$/;
+
+describe("the card step saves the card, with the guest's agreement", () => {
+  it("the quote carries the agreement, its version and the most the later charge can be", async () => {
+    const r = await quoteGuestCharge(
+      { locationId: LOC1(), evseUid: "LOC1-1", connectorId: "1" },
+      gdeps(),
+    );
+    if (!r.ok) throw new Error(r.message);
+    expect(r.quote).toMatchObject({
+      mode: "charge_rest",
+      holdAmount: 2500,
+      limitAmount: 7500,
+      agreement: { version: "rest-1", maxRest: 5000, days: 7, termsUrl: TERMS },
+    });
+    expect(r.quote.agreement!.text).toContain(
+      "for the part of this session's bill above €25.00: at most €50.00, within 7 days from now.",
+    );
+    expect(r.quote.wording.later).toContain("never more than €75.00");
+    expect(r.quote.wording.card).toContain("Stripe saves your card");
+  });
+
+  it("the web: Checkout makes the Customer and saves the card; the agreement, the Customer and the deadline are stored", async () => {
+    const before = Date.now();
+    const r = await tap();
+    const [made] = calls(/^\/v1\/checkout\/sessions$/);
+    expect(made.params.get("customer_creation")).toBe("always");
+    expect(made.params.get("payment_intent_data[setup_future_usage]")).toBe(
+      "off_session",
+    );
+    expect(made.params.get("payment_intent_data[capture_method]")).toBe(
+      "manual",
+    );
+    expect(made.params.get("custom_text[submit][message]")).toBe(
+      `This places a €25.00 hold. If your session costs more, the amount above €25.00, at most €50.00, is charged to this card when the bill arrives. [Terms](${TERMS})`,
+    );
+    // An open page has made no Customer.
+    expect(stripe.state.customers.size).toBe(0);
+    const charge = (await guests.getChargeById(r.commandId))!;
+    expect(charge).toMatchObject({
+      agreementVersion: "rest-1",
+      agreedMaxRest: 5000,
+    });
+    expect(Date.parse(charge.agreedAt!)).toBeGreaterThanOrEqual(before);
+
+    const pi = stripe.guestPays(await cardStepIdOf(r.commandId));
+    await webhook("payment_intent.amount_capturable_updated", pi);
+    const p = await paymentOf(r.commandId);
+    expect(p).toMatchObject({
+      status: "held",
+      settlementMode: "charge_rest",
+      stripeCustomerId: (pi as { customer: string }).customer,
+      paymentMethodId: (pi as { payment_method: string }).payment_method,
+      cardDeletedAt: null,
+    });
+    // The deadline: the earlier of 7 days from the agreement and the hold's own end
+    // (Stripe's capture_before, in whole seconds).
+    const sevenDays = Date.parse(charge.agreedAt!) + AGREEMENT_MS;
+    expect(Date.parse(p.restDeadline!)).toBe(
+      Math.min(sevenDays, Date.parse(p.holdExpiresAt!)),
+    );
+    expect(Date.parse(p.restDeadline!)).toBeLessThanOrEqual(sevenDays);
+  });
+
+  it("the deadline is 7 days from the agreement when the hold lasts longer", async () => {
+    stripe.state.holdDays = 30;
+    const g = await charging();
+    const p = await paymentOf(g.commandId);
+    const charge = (await guests.getChargeById(g.commandId))!;
+    expect(p.restDeadline).toBe(
+      new Date(Date.parse(charge.agreedAt!) + AGREEMENT_MS).toISOString(),
+    );
+    expect(Date.parse(p.restDeadline!)).toBeLessThan(
+      Date.parse(p.holdExpiresAt!),
+    );
+  });
+
+  it("the deadline is the hold's capture_before when that is earlier than 7 days", async () => {
+    stripe.state.holdDays = 5;
+    const g = await charging();
+    const p = await paymentOf(g.commandId);
+    expect(p.restDeadline).toBe(p.holdExpiresAt);
+  });
+
+  it("phones: the server makes a Customer with nothing of the guest on it, and the sheet's PaymentIntent saves the card", async () => {
+    const r = await tap({ kind: "sheet" });
+    const [customer] = calls(/^\/v1\/customers$/);
+    expect(customer.key).toBe(`emsp:${r.commandId}:customer`);
+    expect([...customer.params.keys()].sort()).toEqual([
+      "metadata[command_id]",
+      "metadata[payment_id]",
+    ]);
+    const [intent] = calls(CHARGE);
+    expect(intent.params.get("setup_future_usage")).toBe("off_session");
+    expect(intent.params.get("customer")).toBe(await customerOf(r.commandId));
+    expect(intent.params.has("confirm")).toBe(false);
+  });
+
+  it("phones: a card step that ends with no hold deletes the Customer made for it", async () => {
+    const r = await tap({ kind: "sheet" });
+    const customer = await customerOf(r.commandId);
+    expect(stripe.state.customers.has(customer)).toBe(true);
+    await cancelCardStep(r.guestId, r.commandId, gdeps());
+    const p = await paymentOf(r.commandId);
+    expect(p.status).toBe("failed");
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(customer)).toBe(false);
+  });
+
+  it("the web: a page completed for a start that cannot go on leaves no Customer and no saved card", async () => {
+    const r = await tap();
+    const pi = stripe.guestPays(await cardStepIdOf(r.commandId)) as {
+      customer: string;
+      payment_method: string;
+    };
+    // The card is blocked from guest charging: the start ends, the hold is released.
+    await guests.block({
+      kind: "card",
+      subject: fingerprintHash("fpSampleCard0001"),
+      reason: "admin",
+      paymentId: null,
+      actor: "admin:test",
+    });
+    expect(await confirmCardStep(r.commandId, gdeps(), "return")).toBe("ended");
+    const p = await paymentOf(r.commandId);
+    expect(p.status).toBe("failed");
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(pi.customer)).toBe(false);
+    expect(stripe.state.cards.get(pi.payment_method)!.customer).toBeNull();
+    expect(stripe.intent(p.paymentIntentId!)!.status).toBe("canceled");
+  });
+
+  it("a hold whose card is not saved on a Customer is not this mode's hold", async () => {
+    const g = await charging();
+    const p: Payment = {
+      ...(await paymentOf(g.commandId)),
+      status: "pending",
+    };
+    const pi = stripe.intent(p.paymentIntentId!) as unknown as PaymentIntent;
+    const good = { ...pi, status: "requires_capture" as const };
+    expect(intentProblem(good, p)).toBeNull();
+    expect(intentProblem({ ...good, customer: null }, p)).toMatch(/Customer/);
+    expect(intentProblem({ ...good, customer: "cus_other" }, p)).toMatch(
+      /not this payment's/,
+    );
+    expect(intentProblem({ ...good, payment_method: null }, p)).toMatch(
+      /No card is saved/,
+    );
+    expect(intentProblem({ ...good, setup_future_usage: null }, p)).toMatch(
+      /not saved for a later charge/,
+    );
+  });
+
+  it("the other two modes make no Customer and save no card", async () => {
+    await saveGuestSettings(
+      { rev: 1, mode: "cover_rest", limitMultiple: 3, actor: "admin:test" },
+      guests,
+    );
+    const r = await tap({
+      shown: { mode: "cover_rest", limitMultiple: 3 },
+      agreement: undefined,
+    });
+    const [made] = calls(/^\/v1\/checkout\/sessions$/);
+    expect(made.params.get("customer_creation")).toBe("if_required");
+    expect(made.params.has("payment_intent_data[setup_future_usage]")).toBe(
+      false,
+    );
+    expect(made.params.get("custom_text[submit][message]")).toContain(
+      "Your card is not saved.",
+    );
+    const pi = stripe.guestPays(await cardStepIdOf(r.commandId));
+    await webhook("payment_intent.amount_capturable_updated", pi);
+    expect(await paymentOf(r.commandId)).toMatchObject({
+      status: "held",
+      stripeCustomerId: null,
+      restDeadline: null,
+    });
+    expect(
+      (await guests.getChargeById(r.commandId))!.agreementVersion,
+    ).toBeNull();
+    expect(stripe.state.customers.size).toBe(0);
+  });
+});
+
+describe("the second charge", () => {
+  it("a bill at or under the hold: captured, no second charge, and the card is deleted at once", async () => {
+    const g = await charging();
+    const customer = await customerOf(g.commandId);
+    const p = await billed(g, 12.34);
+    expect(p).toMatchObject({
+      status: "captured",
+      capturedAmount: 1234,
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: null,
+    });
+    expect(await restOf(g.commandId)).toBeNull();
+    expect(restCalls()).toEqual([]);
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(customer)).toBe(false);
+    expect(stripe.state.cards.get(p.paymentMethodId!)!.customer).toBeNull();
+  });
+
+  it("a bill above the hold: the hold is captured, then min(bill, limit) − hold is charged once to the saved card, and the card is deleted", async () => {
+    const g = await charging();
+    const customer = await customerOf(g.commandId);
+    const p = await billed(g, 40);
+    expect(p).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      cdrAmount: 4000,
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: null,
+    });
+    const rest = (await restOf(g.commandId))!;
+    expect(rest).toMatchObject({
+      amount: 1500,
+      currency: "EUR",
+      status: "succeeded",
+      failureCode: null,
+      refundedAmount: 0,
+    });
+    // One PaymentIntent, as section 5 has it.
+    const [sent, ...more] = restCalls();
+    expect(more).toEqual([]);
+    expect(sent.key).toBe(`emsp:${g.commandId}:rest`);
+    expect(Object.fromEntries(sent.params)).toMatchObject({
+      amount: "1500",
+      currency: "eur",
+      customer,
+      payment_method: p.paymentMethodId,
+      off_session: "true",
+      confirm: "true",
+      "metadata[kind]": "rest",
+      "metadata[payment_id]": p.id,
+      "metadata[command_id]": g.commandId,
+    });
+    expect(sent.params.has("capture_method")).toBe(false);
+    expect(sent.params.get("description")).toMatch(/^Charging at .+ on \d{4}-/);
+    const [intent] = stripe.restIntents();
+    expect(intent).toMatchObject({
+      id: rest.paymentIntentId,
+      status: "succeeded",
+      amount_received: 1500,
+    });
+    // The hold's own PaymentIntent took the hold and nothing else.
+    expect(stripe.intent(p.paymentIntentId!)).toMatchObject({
+      status: "succeeded",
+      amount_received: 2500,
+    });
+    expect(await blockedCard()).toBe(false);
+    // Afterwards the card is detached and the Customer deleted.
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(customer)).toBe(false);
+    expect(stripe.state.cards.get(p.paymentMethodId!)!.customer).toBeNull();
+    // Its order: the charge, then the card.
+    const order = stripe.state.calls
+      .map((c) => `${c.method} ${c.path}`)
+      .filter((c) => /customers\/|detach|payment_intents$/.test(c));
+    expect(order.indexOf("POST /v1/payment_intents")).toBeLessThan(
+      order.indexOf(`DELETE /v1/customers/${customer}`),
+    );
+  });
+
+  it("the guest sees both charges and their total, and the receipt email names both", async () => {
+    const g = await charging();
+    await billed(g, 40);
+    const charge = (await guests.getChargeById(g.commandId))!;
+    const answer = await guestSessionAnswer(charge, "device", gdeps());
+    expect(answer.payment).toMatchObject({
+      capturedAmount: 2500,
+      totalCharged: 4000,
+      charges: {
+        hold: { held: 2500, charged: 2500, refunded: 0 },
+        rest: { amount: 1500, status: "succeeded", charged: 1500, refunded: 0 },
+      },
+      shortfall: null,
+      underReview: false,
+    });
+    const receipt = (await guestReceipt(charge, gdeps()))!;
+    expect(receipt.view).toMatchObject({
+      totalCharged: 4000,
+      charges: { rest: { charged: 1500 } },
+      shortfallText: null,
+    });
+    // One receipt email, sent after the second charge ended.
+    const mails = outbox.sent.filter((m) => /receipt/i.test(m.subject));
+    expect(mails).toHaveLength(1);
+    expect(mails[0].text).toContain("Charged from the hold: €25.00");
+    expect(mails[0].text).toContain("Charged above the hold: €15.00");
+    expect(mails[0].text).toContain("Charged to your card in total: €40.00");
+    expect(mails[0].text).toContain(
+      "Your statement shows two charges for this session.",
+    );
+  });
+
+  it("a roaming hub that reports no running cost: no cost until COMPLETED, then a CDR above the hold gives exactly one second charge", async () => {
+    const g = await charging();
+    // Updates with energy and no cost, then the completed session, still without one.
+    await cpo.putSession({ ...g.session, kwh: 12 }, { push: true });
+    await cpo.putSession({ ...g.session, kwh: 41 }, { push: true });
+    await cpo.putSession(
+      {
+        ...g.session,
+        kwh: 44,
+        status: "COMPLETED",
+        end_date_time: new Date().toISOString(),
+      },
+      { push: true },
+    );
+    // No stop near the hold in this mode: only the session limit stops a charge.
+    expect(cpo.state.commands.filter((c) => c.type === "STOP_SESSION")).toEqual(
+      [],
+    );
+    expect(await restOf(g.commandId)).toBeNull();
+    const p = await billed(g, 38.72);
+    expect(p).toMatchObject({ capturedAmount: 2500, cdrAmount: 3872 });
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(stripe.restIntents()[0]).toMatchObject({
+      status: "succeeded",
+      amount: 1372,
+    });
+    expect(await restOf(g.commandId)).toMatchObject({
+      amount: 1372,
+      status: "succeeded",
+    });
+    // The same CDR again, the sweep and the hold's own webhook change nothing.
+    await cpo.postCdr(cdrOf(g, 38.72), { push: true });
+    await sweepPayments(pdeps());
+    await webhook(
+      "payment_intent.succeeded",
+      stripe.intent(p.paymentIntentId!),
+    );
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(payments.rests.size).toBe(1);
+  });
+
+  it("one second charge at most under a race between the listener, the sweep and the webhook", async () => {
+    const g = await charging();
+    const stored = await received(g, 40);
+    const p0 = await paymentOf(g.commandId);
+    await Promise.all([
+      settleCdr(stored, pdeps(undefined, "payments")),
+      settleCdr(stored, pdeps(undefined, "payments")),
+      sweepPayments(pdeps()),
+      sweepPayments(pdeps()),
+      finishRest(p0, pdeps()),
+    ]);
+    await webhook(
+      "payment_intent.succeeded",
+      stripe.intent(p0.paymentIntentId!),
+    );
+    await sweepPayments(pdeps());
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(payments.rests.size).toBe(1);
+    expect(await restOf(g.commandId)).toMatchObject({
+      amount: 1500,
+      status: "succeeded",
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      review: null,
+    });
+    // Each Stripe write happened once: one capture, one second charge.
+    expect(stripe.intent(p0.paymentIntentId!)!.amount_received).toBe(2500);
+    expect(stripe.restIntents()[0].amount_received).toBe(1500);
+  });
+
+  it("a second CDR or a credit CDR after the second charge moves no money and goes to review", async () => {
+    const g = await charging();
+    await billed(g, 40);
+    const writes = () =>
+      stripe.state.calls.filter((c) => c.method !== "GET").length;
+    const before = writes();
+    // A correction with another total.
+    await cpo.postCdr(
+      { ...cdrOf(g, 55), id: "CDR-CORRECTION" },
+      { push: true },
+    );
+    let p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({
+      review: "second_cdr",
+      capturedAmount: 2500,
+      cdrAmount: 4000,
+    });
+    await cpo.postCdr(
+      {
+        ...cdrOf(g, -40),
+        id: "CDR-CREDIT",
+        credit: true,
+        credit_reference_id: cdrOf(g, 40).id,
+      },
+      { push: true },
+    );
+    p = await paymentOf(g.commandId);
+    expect(p.review).toBe("credit_cdr");
+    expect(await restOf(g.commandId)).toMatchObject({
+      amount: 1500,
+      status: "succeeded",
+      refundedAmount: 0,
+    });
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(stripe.state.refunds.size).toBe(0);
+    expect(writes()).toBe(before);
+  });
+
+  it("above the limit: the guest pays the limit, and the operator bears the part above it, with no review", async () => {
+    const g = await charging();
+    const p = await billed(g, 90);
+    expect(p).toMatchObject({
+      capturedAmount: 2500,
+      cdrAmount: 9000,
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: null,
+    });
+    // Never more than L − H, the amount the guest agreed to.
+    expect(await restOf(g.commandId)).toMatchObject({
+      amount: 5000,
+      status: "succeeded",
+    });
+    expect(await blockedCard()).toBe(false);
+  });
+
+  it("the bank declines: it ends there, shortfall rest_refused, review rest_not_charged, the card blocked", async () => {
+    const g = await charging({ later: "declined" });
+    const customer = await customerOf(g.commandId);
+    const p = await billed(g, 40);
+    expect(p).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+      reviewedAt: null,
+    });
+    const rest = (await restOf(g.commandId))!;
+    expect(rest).toMatchObject({
+      amount: 1500,
+      status: "failed",
+      failureCode: "generic_decline",
+    });
+    expect(rest.canceledAt).not.toBeNull();
+    // Tried once.
+    expect(restCalls()).toHaveLength(1);
+    expect(await blockedCard()).toBe(true);
+    expect(guests.blocks).toEqual([
+      expect.objectContaining({ reason: "rest_refused", paymentId: p.id }),
+    ]);
+    // The failed PaymentIntent is cancelled, with its own key, before the card goes.
+    const [cancel] = calls(CANCEL).filter((c) =>
+      c.path.includes(rest.paymentIntentId!),
+    );
+    expect(cancel.key).toBe(`emsp:${g.commandId}:rest-cancel`);
+    expect(stripe.intent(rest.paymentIntentId!)!.status).toBe("canceled");
+    const order = stripe.state.calls.map((c) => `${c.method} ${c.path}`);
+    expect(
+      order.indexOf(`POST /v1/payment_intents/${rest.paymentIntentId}/cancel`),
+    ).toBeLessThan(order.indexOf(`DELETE /v1/customers/${customer}`));
+    expect(stripe.state.customers.has(customer)).toBe(false);
+    expect(p.cardDeletedAt).not.toBeNull();
+    // The guest is told the rest was not charged; nothing is asked of them.
+    const charge = (await guests.getChargeById(g.commandId))!;
+    const receipt = (await guestReceipt(charge, gdeps()))!;
+    expect(receipt.view.shortfallText).toContain("The rest was not charged.");
+    expect(receipt.view.underReview).toBe(false);
+    expect(receipt.view.charges.rest).toMatchObject({
+      status: "failed",
+      charged: 0,
+    });
+    const [mail] = outbox.sent.filter((m) => /receipt/i.test(m.subject));
+    expect(mail.text).toContain("Charged to your card: €25.00");
+    expect(mail.text).toContain("The rest was not charged.");
+  });
+
+  it("the bank wants the customer (authentication_required): rest_needs_customer, reviewed, the card is not blocked (A10)", async () => {
+    const g = await charging({ later: "sca" });
+    const customer = await customerOf(g.commandId);
+    const p = await billed(g, 40);
+    expect(p).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_needs_customer",
+      review: "rest_not_charged",
+    });
+    const rest = (await restOf(g.commandId))!;
+    expect(rest).toMatchObject({
+      status: "failed",
+      failureCode: "authentication_required",
+    });
+    expect(rest.canceledAt).not.toBeNull();
+    expect(await blockedCard()).toBe(false);
+    expect(guests.blocks).toEqual([]);
+    // Nobody is asked: no retry, and the card is deleted.
+    expect(restCalls()).toHaveLength(1);
+    expect(stripe.state.customers.has(customer)).toBe(false);
+  });
+
+  it("a bill above the limit whose second charge is refused shows both parts", async () => {
+    const g = await charging({ later: "insufficient" });
+    const p = await billed(g, 90);
+    // The whole uncollected part, under the reason that is reviewed.
+    expect(p).toMatchObject({
+      capturedAmount: 2500,
+      shortfallAmount: 6500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+    });
+    const rest = (await restOf(g.commandId))!;
+    expect(rest).toMatchObject({
+      status: "failed",
+      amount: 5000,
+      failureCode: "insufficient_funds",
+    });
+    // The two parts, from what is stored: above the limit, and what the card did not pay.
+    expect(p.cdrAmount! - p.limitAmount!).toBe(1500);
+    expect(p.cdrAmount! - p.limitAmount! + rest.amount).toBe(p.shortfallAmount);
+  });
+
+  it("below Stripe's minimum: not sent, shortfall rest_below_minimum, no review, no block", async () => {
+    expect(restMinimum("EUR")).toBe(50);
+    const g = await charging();
+    const p = await billed(g, 25.3);
+    expect(p).toMatchObject({
+      capturedAmount: 2500,
+      shortfallAmount: 30,
+      shortfallReason: "rest_below_minimum",
+      review: null,
+    });
+    expect(await restOf(g.commandId)).toBeNull();
+    expect(restCalls()).toEqual([]);
+    expect(guests.blocks).toEqual([]);
+    expect(p.cardDeletedAt).not.toBeNull();
+  });
+
+  it("Stripe's own amount_too_small is our error, never a refusal by the card: rest_below_minimum, no review, no block", async () => {
+    // Our table says 0.50; this account's minimum is higher.
+    stripe.state.minimumCharge = 2000;
+    const g = await charging();
+    const p = await billed(g, 40);
+    expect(p).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_below_minimum",
+      review: null,
+    });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "amount_too_small",
+    });
+    expect(guests.blocks).toEqual([]);
+    expect(p.cardDeletedAt).not.toBeNull();
+  });
+
+  it("no answer from Stripe: the row stays pending and the card stays; the sweep sends the same request with the same key", async () => {
+    const g = await charging();
+    const customer = await customerOf(g.commandId);
+    noAnswer(CHARGE);
+    let p = await billed(g, 40);
+    expect(p).toMatchObject({
+      status: "captured",
+      shortfallAmount: null,
+      review: null,
+      cardDeletedAt: null,
+    });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "pending",
+      paymentIntentId: null,
+    });
+    expect(stripe.restIntents()).toEqual([]);
+    expect(stripe.state.customers.has(customer)).toBe(true);
+    // No receipt yet: it waits for the second charge's end.
+    expect(outbox.sent.filter((m) => /receipt/i.test(m.subject))).toEqual([]);
+
+    await sweepPayments(pdeps());
+    p = await paymentOf(g.commandId);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "succeeded" });
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(new Set(restCalls().map((c) => c.key))).toEqual(
+      new Set([`emsp:${g.commandId}:rest`]),
+    );
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(customer)).toBe(false);
+    expect(outbox.sent.filter((m) => /receipt/i.test(m.subject))).toHaveLength(
+      1,
+    );
+  });
+
+  it("Stripe made the charge but its answer was lost: the retry replays it, never a second charge", async () => {
+    const g = await charging();
+    noAnswer(CHARGE, 2, true);
+    await billed(g, 40);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "pending" });
+    expect(stripe.restIntents()).toHaveLength(1);
+    await sweepPayments(pdeps());
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      paymentIntentId: stripe.restIntents()[0].id,
+    });
+    expect(stripe.restIntents()).toHaveLength(1);
+  });
+
+  it("once the key may have expired, the Customer's PaymentIntents are looked up by kind: rest and payment_id, and no second one is sent", async () => {
+    const g = await charging();
+    noAnswer(CHARGE, 2, true);
+    const p = await billed(g, 40);
+    const sentBefore = restCalls().length;
+    // The Customer has two PaymentIntents: the hold's and the second charge.
+    const later = new Date(Date.now() + REST_KEY_SAFE_MS + 60_000);
+    await sweepPayments(pdeps(later));
+    const [lookup] = calls(CHARGE, "GET");
+    expect(lookup.params.get("customer")).toBe(p.stripeCustomerId);
+    expect(restCalls()).toHaveLength(sentBefore);
+    const rest = (await restOf(g.commandId))!;
+    expect(rest).toMatchObject({ status: "succeeded", amount: 1500 });
+    // The hold's PaymentIntent, also the Customer's, was not taken for it.
+    expect(rest.paymentIntentId).toBe(stripe.restIntents()[0].id);
+    expect(rest.paymentIntentId).not.toBe(p.paymentIntentId);
+    expect(stripe.restIntents()).toHaveLength(1);
+  });
+
+  it("the lookup ignores a PaymentIntent of the Customer that is not this payment's second charge, and then sends the one request", async () => {
+    const g = await charging();
+    noAnswer(CHARGE);
+    const p = await billed(g, 40);
+    // Another PaymentIntent on the same Customer, marked for another payment.
+    const other = stripe.intent(p.paymentIntentId!)!;
+    stripe.state.intents.set("pi_otherxxxx", {
+      ...other,
+      id: "pi_otherxxxx",
+      status: "succeeded",
+      amount: 1500,
+      amount_received: 1500,
+      metadata: {
+        kind: "rest",
+        payment_id: "00000000-0000-4000-8000-000000000000",
+        command_id: g.commandId,
+      },
+    });
+    const later = new Date(Date.now() + REST_KEY_SAFE_MS + 60_000);
+    await sweepPayments(pdeps(later));
+    const rest = (await restOf(g.commandId))!;
+    expect(rest.status).toBe("succeeded");
+    expect(rest.paymentIntentId).not.toBe("pi_otherxxxx");
+    expect(rest.paymentIntentId).not.toBe(p.paymentIntentId);
+  });
+
+  it("a Stripe error that is not the bank's answer leaves the row pending for the same request", async () => {
+    const g = await charging();
+    stripe.state.failures.push({ path: CHARGE, kind: "refused", times: 1 });
+    const p = await billed(g, 40);
+    expect(p).toMatchObject({ shortfallAmount: null, review: null });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "pending",
+      failureCode: "Stripe parameter_invalid",
+    });
+    expect(guests.blocks).toEqual([]);
+    expect(p.cardDeletedAt).toBeNull();
+  });
+});
+
+describe("the cancel of a failed second charge", () => {
+  it("a cancel with no answer is retried, and the card stays until it is known", async () => {
+    const g = await charging({ later: "declined" });
+    const customer = await customerOf(g.commandId);
+    noAnswer(CANCEL);
+    let p = await billed(g, 40);
+    let rest = (await restOf(g.commandId))!;
+    expect(rest).toMatchObject({ status: "failed", canceledAt: null });
+    expect(rest.paymentIntentId).toMatch(/^pi_/);
+    expect(p).toMatchObject({
+      shortfallReason: "rest_refused",
+      cardDeletedAt: null,
+    });
+    expect(stripe.state.customers.has(customer)).toBe(true);
+    expect(stripe.intent(rest.paymentIntentId!)!.status).toBe(
+      "requires_payment_method",
+    );
+
+    await sweepPayments(pdeps());
+    rest = (await restOf(g.commandId))!;
+    p = await paymentOf(g.commandId);
+    expect(rest.canceledAt).not.toBeNull();
+    expect(stripe.intent(rest.paymentIntentId!)!.status).toBe("canceled");
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(customer)).toBe(false);
+    // The same key every time.
+    expect(
+      new Set(
+        calls(CANCEL)
+          .filter((c) => c.path.includes(rest.paymentIntentId!))
+          .map((c) => c.key),
+      ),
+    ).toEqual(new Set([`emsp:${g.commandId}:rest-cancel`]));
+  });
+
+  it("a payment_intent.canceled for the second charge confirms that cancel and never releases or changes the hold's payment", async () => {
+    const g = await charging({ later: "declined" });
+    noAnswer(CANCEL);
+    const before = await billed(g, 40);
+    const rest = (await restOf(g.commandId))!;
+    expect(rest.canceledAt).toBeNull();
+    // Cancelled on Stripe (our retry would do it); its event comes first.
+    const pi = stripe.intent(rest.paymentIntentId!)!;
+    Object.assign(pi, { status: "canceled" });
+    await webhook("payment_intent.canceled", { ...pi, latest_charge: null });
+    expect((await restOf(g.commandId))!.canceledAt).not.toBeNull();
+    const after = await paymentOf(g.commandId);
+    expect(after).toMatchObject({
+      status: "captured",
+      capturedAmount: before.capturedAmount,
+      authorizedAmount: before.authorizedAmount,
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+      releaseAfter: null,
+    });
+    expect(stripe.intent(after.paymentIntentId!)!.status).toBe("succeeded");
+  });
+
+  it("an event marked kind: rest is never read as the hold's, also for a payment still held", async () => {
+    const g = await charging();
+    const p = await paymentOf(g.commandId);
+    await webhook("payment_intent.canceled", {
+      id: "pi_forgedrestxxxx",
+      object: "payment_intent",
+      status: "canceled",
+      amount: 1500,
+      amount_capturable: 0,
+      amount_received: 0,
+      currency: "eur",
+      customer: p.stripeCustomerId,
+      payment_method: p.paymentMethodId,
+      metadata: { kind: "rest", payment_id: p.id, command_id: g.commandId },
+      latest_charge: null,
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      status: "held",
+      authorizedAmount: 2500,
+      paymentIntentId: p.paymentIntentId,
+    });
+    expect(await restOf(g.commandId)).toBeNull();
+  });
+
+  it("a cancel Stripe refuses because the charge was paid after all is recorded as money received", async () => {
+    const g = await charging({ later: "declined" });
+    noAnswer(CANCEL);
+    await billed(g, 40);
+    const rest = (await restOf(g.commandId))!;
+    // The bank paid it in the meantime.
+    Object.assign(stripe.intent(rest.paymentIntentId!)!, {
+      status: "succeeded",
+      amount_received: 1500,
+    });
+    await sweepPayments(pdeps());
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      failureCode: null,
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: "rest_late_success",
+    });
+    expect(stripe.state.refunds.size).toBe(0);
+    expect(stripe.restIntents()).toHaveLength(1);
+  });
+});
+
+describe("the deadline (rule 7, N2)", () => {
+  /** A second charge left pending by a Stripe that did not answer. */
+  async function pendingRest(after = false) {
+    const g = await charging();
+    noAnswer(CHARGE, 2, after);
+    const p = await billed(g, 40);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "pending" });
+    return { g, p, past: new Date(Date.parse(p.restDeadline!) + 1000) };
+  }
+
+  it("a row still pending is looked up once, set failed (rest_too_late, review rest_not_charged), and the card is deleted only after that", async () => {
+    const { g, p, past } = await pendingRest();
+    await sweepPayments(pdeps(past));
+    const lookups = calls(CHARGE, "GET");
+    expect(lookups).toHaveLength(1);
+    expect(lookups[0].params.get("customer")).toBe(p.stripeCustomerId);
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "rest_too_late",
+      paymentIntentId: null,
+    });
+    const after = await paymentOf(g.commandId);
+    expect(after).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      shortfallAmount: 1500,
+      shortfallReason: "rest_too_late",
+      review: "rest_not_charged",
+    });
+    expect(after.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(p.stripeCustomerId!)).toBe(false);
+    const order = stripe.state.calls.map((c) => `${c.method} ${c.path}`);
+    expect(order.lastIndexOf("GET /v1/payment_intents")).toBeLessThan(
+      order.indexOf(`DELETE /v1/customers/${p.stripeCustomerId}`),
+    );
+    // Nothing was sent after the deadline, and it does not block the card.
+    expect(stripe.restIntents()).toEqual([]);
+    expect(guests.blocks).toEqual([]);
+    // Later passes do nothing more.
+    const n = stripe.state.calls.length;
+    await sweepPayments(pdeps(new Date(past.getTime() + 60_000)));
+    expect(stripe.state.calls.length).toBe(n);
+  });
+
+  it("a PaymentIntent found succeeded at the deadline is recorded as succeeded: a normal end", async () => {
+    const { g, past } = await pendingRest(true);
+    await sweepPayments(pdeps(past));
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      paymentIntentId: stripe.restIntents()[0].id,
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: null,
+      review: null,
+    });
+    expect((await paymentOf(g.commandId)).cardDeletedAt).not.toBeNull();
+    expect(stripe.restIntents()).toHaveLength(1);
+  });
+
+  it("a PaymentIntent found not paid is cancelled before the card is deleted", async () => {
+    const g = await charging({ later: "processing" });
+    await billed(g, 40);
+    const rest = (await restOf(g.commandId))!;
+    expect(rest).toMatchObject({ status: "pending" });
+    expect(rest.paymentIntentId).toMatch(/^pi_/);
+    const p = await paymentOf(g.commandId);
+    const past = new Date(Date.parse(p.restDeadline!) + 1000);
+    await sweepPayments(pdeps(past));
+    const done = (await restOf(g.commandId))!;
+    expect(done).toMatchObject({
+      status: "failed",
+      failureCode: "rest_too_late",
+    });
+    expect(done.canceledAt).not.toBeNull();
+    expect(stripe.intent(rest.paymentIntentId!)!.status).toBe("canceled");
+    expect((await paymentOf(g.commandId)).cardDeletedAt).not.toBeNull();
+  });
+
+  it("N2: if the one lookup gets no answer, the row is still set failed, rest_too_late, and the card is deleted", async () => {
+    const { g, p, past } = await pendingRest();
+    noAnswer(CHARGE);
+    await sweepPayments(pdeps(past));
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "rest_too_late",
+    });
+    const after = await paymentOf(g.commandId);
+    expect(after).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_too_late",
+      review: "rest_not_charged",
+    });
+    expect(after.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(p.stripeCustomerId!)).toBe(false);
+    // Looked up once: later passes ask nothing.
+    const lookups = calls(CHARGE, "GET").length;
+    await sweepPayments(pdeps(new Date(past.getTime() + 60_000)));
+    expect(calls(CHARGE, "GET")).toHaveLength(lookups);
+  });
+
+  it("N2: at the deadline the card is always deleted; a cancel that got no answer is retried afterwards", async () => {
+    const g = await charging({ later: "declined" });
+    const customer = await customerOf(g.commandId);
+    // The cancel never gets an answer before the deadline.
+    noAnswer(CANCEL, 100);
+    const p = await billed(g, 40);
+    await sweepPayments(pdeps());
+    let rest = (await restOf(g.commandId))!;
+    expect(rest).toMatchObject({ status: "failed", canceledAt: null });
+    expect((await paymentOf(g.commandId)).cardDeletedAt).toBeNull();
+    expect(stripe.state.customers.has(customer)).toBe(true);
+
+    const past = new Date(Date.parse(p.restDeadline!) + 1000);
+    await sweepPayments(pdeps(past));
+    rest = (await restOf(g.commandId))!;
+    expect(rest.canceledAt).toBeNull();
+    expect((await paymentOf(g.commandId)).cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(customer)).toBe(false);
+
+    // Stripe answers again: the cancel lands, after the card is gone.
+    stripe.state.failures.length = 0;
+    await sweepPayments(pdeps(new Date(past.getTime() + 60_000)));
+    rest = (await restOf(g.commandId))!;
+    expect(rest.canceledAt).not.toBeNull();
+    expect(stripe.intent(rest.paymentIntentId!)!.status).toBe("canceled");
+  });
+
+  it("nothing is sent after the deadline, also when the bill arrives late: the hold is captured and the rest is rest_too_late", async () => {
+    // A hold that outlasts the 7 days of the agreement.
+    stripe.state.holdDays = 9;
+    const g = await charging();
+    const p0 = await paymentOf(g.commandId);
+    const customer = p0.stripeCustomerId!;
+    // Past the deadline, with the hold itself still there.
+    const past = new Date(Date.parse(p0.restDeadline!) + 1000);
+    expect(past.getTime()).toBeLessThan(Date.parse(p0.holdExpiresAt!));
+    // The sweep deletes the card of a payment still held at its deadline.
+    await sweepPayments(pdeps(past));
+    expect(await paymentOf(g.commandId)).toMatchObject({ status: "held" });
+    expect((await paymentOf(g.commandId)).cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(customer)).toBe(false);
+
+    const stored = await received(g, 40);
+    const p = (await settleCdr(stored, pdeps(past, "payments")))!;
+    expect(p).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      shortfallAmount: 1500,
+      shortfallReason: "rest_too_late",
+      review: "rest_not_charged",
+    });
+    expect(await restOf(g.commandId)).toBeNull();
+    expect(restCalls()).toEqual([]);
+  });
+
+  it("no CDR at all, and no session after the start: the card is deleted when the hold is gone", async () => {
+    // The hold expires with no CDR.
+    const g = await charging();
+    const p0 = await paymentOf(g.commandId);
+    const gone = new Date(Date.parse(p0.holdExpiresAt!) + 1000);
+    await sweepPayments(pdeps(gone));
+    expect(await paymentOf(g.commandId)).toMatchObject({ status: "expired" });
+    expect((await paymentOf(g.commandId)).cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(p0.stripeCustomerId!)).toBe(false);
+
+    // A start the charger refused: the hold is released, and the card deleted with it.
+    const r = await tap();
+    const pi = stripe.guestPays(await cardStepIdOf(r.commandId)) as {
+      customer: string;
+    };
+    await webhook("payment_intent.amount_capturable_updated", pi);
+    await cpo.sendCommandResult("REJECTED");
+    const p = await paymentOf(r.commandId);
+    expect(p.status).toBe("released");
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(pi.customer)).toBe(false);
+  });
+});
+
+describe("N3: a payment_intent.succeeded for the second charge and the deadline, in both orders", () => {
+  /** Stripe made the charge, its answer was lost: pending here, paid there. */
+  async function paidUnknown() {
+    const g = await charging();
+    noAnswer(CHARGE, 2, true);
+    const p = await billed(g, 90);
+    const [pi] = stripe.restIntents();
+    expect(pi).toMatchObject({ status: "succeeded", amount_received: 5000 });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "pending",
+      paymentIntentId: null,
+    });
+    return { g, p, pi, past: new Date(Date.parse(p.restDeadline!) + 1000) };
+  }
+
+  it("the deadline first, then the webhook: the money is recorded as received, for a person; never charged twice, never refunded", async () => {
+    const { g, p, pi, past } = await paidUnknown();
+    // At the deadline the one lookup gets no answer: the row is ended as not paid.
+    noAnswer(CHARGE);
+    await sweepPayments(pdeps(past));
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "rest_too_late",
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 6500,
+      shortfallReason: "rest_too_late",
+      review: "rest_not_charged",
+    });
+    const writes = () =>
+      stripe.state.calls.filter((c) => c.method !== "GET").length;
+    const before = writes();
+
+    // Stripe's event arrives after all.
+    const late = new Date(past.getTime() + 3_600_000);
+    await webhook("payment_intent.succeeded", { ...pi }, late);
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      amount: 5000,
+      paymentIntentId: pi.id,
+      failureCode: null,
+    });
+    const after = await paymentOf(g.commandId);
+    // The shortfall the failure left is taken back; what is above the limit stays.
+    expect(after).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: "rest_late_success",
+      reviewedAt: null,
+    });
+    // Never charged twice, never refunded automatically: no Stripe write at all.
+    expect(writes()).toBe(before);
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(stripe.state.refunds.size).toBe(0);
+    expect(p.id).toBe(after.id);
+
+    // Delivered again, and a later sweep: nothing more.
+    await webhook("payment_intent.succeeded", { ...pi }, late);
+    await sweepPayments(pdeps(new Date(late.getTime() + 60_000)));
+    expect(await restOf(g.commandId)).toMatchObject({ status: "succeeded" });
+    expect((await paymentOf(g.commandId)).review).toBe("rest_late_success");
+    expect(writes()).toBe(before);
+    // The guest is not told a payment is being checked.
+    const charge = (await guests.getChargeById(g.commandId))!;
+    expect((await guestReceipt(charge, gdeps()))!.view).toMatchObject({
+      underReview: false,
+      totalCharged: 7500,
+    });
+  });
+
+  it("the webhook first, then the deadline: recorded as paid once, a normal end with no review", async () => {
+    const { g, pi, past } = await paidUnknown();
+    await webhook("payment_intent.succeeded", { ...pi });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      paymentIntentId: pi.id,
+    });
+    let p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: null,
+    });
+    expect(p.cardDeletedAt).not.toBeNull();
+    const n = stripe.state.calls.length;
+    await sweepPayments(pdeps(past));
+    p = await paymentOf(g.commandId);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "succeeded" });
+    expect(p).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: null,
+    });
+    // Settled: the deadline's pass asks Stripe nothing and charges nothing.
+    expect(stripe.state.calls.length).toBe(n);
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(stripe.state.refunds.size).toBe(0);
+  });
+
+  it("a payment_intent.payment_failed backs up a call whose answer was lost", async () => {
+    const g = await charging({ later: "declined" });
+    noAnswer(CHARGE, 2, true);
+    await billed(g, 40);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "pending" });
+    const [pi] = stripe.restIntents();
+    await webhook("payment_intent.payment_failed", { ...pi });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "generic_decline",
+      paymentIntentId: pi.id,
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+    });
+    expect(await blockedCard()).toBe(true);
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+  });
+
+  it("an event that says nothing of the end (created, processing, requires_action) is never read as a refusal", async () => {
+    const g = await charging();
+    noAnswer(CHARGE, 2, true);
+    await billed(g, 40);
+    const [pi] = stripe.restIntents();
+    expect(pi.status).toBe("succeeded");
+    // As Stripe may show it before the confirm had its answer.
+    for (const [type, status] of [
+      ["payment_intent.created", "requires_payment_method"],
+      ["payment_intent.created", "requires_confirmation"],
+      ["payment_intent.processing", "processing"],
+      ["payment_intent.requires_action", "requires_action"],
+      // A snapshot that contradicts its own event is not acted on either.
+      ["payment_intent.succeeded", "requires_payment_method"],
+      ["payment_intent.payment_failed", "succeeded"],
+    ])
+      await webhook(type, { ...pi, status, amount_received: 0 });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "pending",
+      failureCode: null,
+    });
+    const p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({
+      status: "captured",
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: null,
+      cardDeletedAt: null,
+    });
+    expect(await blockedCard()).toBe(false);
+    // Nothing was cancelled, and the hold's payment was not touched.
+    expect(stripe.intent(pi.id)!.status).toBe("succeeded");
+    expect(stripe.restIntents()).toHaveLength(1);
+    // The event that does say it ends it, once.
+    await webhook("payment_intent.succeeded", { ...pi });
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      paymentIntentId: pi.id,
+    });
+    expect((await paymentOf(g.commandId)).cardDeletedAt).not.toBeNull();
+  });
+});
+
+describe("disputes of either charge (section 6, N5)", () => {
+  const dispute = (
+    type: string,
+    pi: string | null,
+    status = "needs_response",
+  ) => webhook(type, { object: "dispute", payment_intent: pi, status });
+
+  it("N5: a dispute on the hold before the second charge skips it, shortfall rest_skipped_dispute, and the card is deleted at once", async () => {
+    const g = await charging();
+    const p0 = await paymentOf(g.commandId);
+    await dispute("charge.dispute.created", p0.paymentIntentId);
+    let p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({ status: "held", review: "dispute" });
+    expect(p.holdDisputedAt).not.toBeNull();
+    expect(await blockedCard()).toBe(true);
+
+    p = await billed(g, 40);
+    expect(p).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      shortfallAmount: 1500,
+      shortfallReason: "rest_skipped_dispute",
+      review: "dispute",
+    });
+    expect(await restOf(g.commandId)).toBeNull();
+    expect(restCalls()).toEqual([]);
+    // At once: in the same step as the capture, with no sweep in between.
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(p0.stripeCustomerId!)).toBe(false);
+  });
+
+  it("N5: a dispute while the second charge waits for an answer ends it unsent, and deletes the card", async () => {
+    const g = await charging();
+    noAnswer(CHARGE);
+    const p0 = await billed(g, 40);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "pending" });
+    await dispute("charge.dispute.created", p0.paymentIntentId);
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "dispute",
+    });
+    const p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_skipped_dispute",
+      review: "dispute",
+    });
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.restIntents()).toEqual([]);
+    await sweepPayments(pdeps());
+    expect(stripe.restIntents()).toEqual([]);
+  });
+
+  it("a dispute of the second charge: stored on that charge, the payment reviewed, the card blocked; cleared when it closes", async () => {
+    const g = await charging();
+    await billed(g, 40);
+    const rest = (await restOf(g.commandId))!;
+    await dispute("charge.dispute.created", rest.paymentIntentId);
+    expect((await restOf(g.commandId))!.disputedAt).not.toBeNull();
+    let p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({ review: "dispute", holdDisputedAt: null });
+    expect(guests.blocks).toEqual([
+      expect.objectContaining({ reason: "dispute", paymentId: p.id }),
+    ]);
+    await dispute("charge.dispute.closed", rest.paymentIntentId, "lost");
+    expect((await restOf(g.commandId))!.disputedAt).toBeNull();
+    p = await paymentOf(g.commandId);
+    // The review stays for a person.
+    expect(p.review).toBe("dispute");
+  });
+
+  it("a dispute of the hold's charge after both were made: stored on the payment, cleared when it closes", async () => {
+    const g = await charging();
+    const p0 = await billed(g, 40);
+    await dispute("charge.dispute.created", p0.paymentIntentId);
+    let p = await paymentOf(g.commandId);
+    expect(p.holdDisputedAt).not.toBeNull();
+    expect(p.review).toBe("dispute");
+    expect((await restOf(g.commandId))!.disputedAt).toBeNull();
+    // The second charge that was made stays as it is.
+    expect(await restOf(g.commandId)).toMatchObject({ status: "succeeded" });
+    await dispute("charge.dispute.updated", p0.paymentIntentId, "won");
+    p = await paymentOf(g.commandId);
+    expect(p.holdDisputedAt).toBeNull();
+  });
+});
+
+describe("N1: refunds across two charges", () => {
+  let rid = 0;
+  const refund = (p: Payment, amount: number, requestId?: string) =>
+    refundCharges(
+      {
+        paymentId: p.id,
+        amount,
+        requestId: requestId ?? `refund-${String(++rid).padStart(4, "0")}`,
+        reason: "The operator corrected the bill",
+      },
+      pdeps(undefined, "admin:test"),
+    );
+  const refundCalls = () => calls(/^\/v1\/refunds$/);
+
+  /** Captured €25.00 from the hold and €15.00 as a second charge. */
+  async function twoCharges() {
+    const g = await charging();
+    const p = await billed(g, 40);
+    const rest = (await restOf(g.commandId))!;
+    return { g, p, rest };
+  }
+
+  /** The table checks: refunded <= charged, per charge. */
+  async function checksHold(commandId: string) {
+    const p = await paymentOf(commandId);
+    const rest = (await restOf(commandId))!;
+    expect(p.refundedAmount).toBeLessThanOrEqual(p.capturedAmount);
+    expect(rest.refundedAmount).toBeLessThanOrEqual(rest.amount);
+    // And Stripe never refunded more than each charge took.
+    for (const pi of stripe.state.intents.values())
+      expect(pi.refunded).toBeLessThanOrEqual(pi.amount_received);
+    return { p, rest };
+  }
+
+  it("a refund within the second charge is taken from the second charge alone", async () => {
+    const { g, p, rest } = await twoCharges();
+    const { refunds } = await refund(p, 600);
+    expect(refunds).toEqual([
+      expect.objectContaining({
+        charge: "rest",
+        amount: 600,
+        status: "succeeded",
+      }),
+    ]);
+    const [call] = refundCalls();
+    expect(call.params.get("payment_intent")).toBe(rest.paymentIntentId);
+    const now = await checksHold(g.commandId);
+    expect(now.p.refundedAmount).toBe(0);
+    expect(now.rest.refundedAmount).toBe(600);
+    // Its request ID with a larger amount is another refund: refused, nothing reserved.
+    const rows = (await payments.listRefunds(p.id)).length;
+    await expect(refund(p, 900, refunds[0].requestId)).rejects.toThrow(
+      /used for another refund/,
+    );
+    expect(await payments.listRefunds(p.id)).toHaveLength(rows);
+    expect(refundCalls()).toHaveLength(1);
+  });
+
+  it("a request that reserved the second charge's part and stopped there reserves the hold's part when sent again", async () => {
+    const { g, p } = await twoCharges();
+    // As a server that stopped between the two reservations left it.
+    const reserved = await payments.reserveRefund({
+      paymentId: p.id,
+      requestId: "refund-crash-0001",
+      amount: 1500,
+      reason: "The operator corrected the bill",
+      actor: "admin:test",
+      charge: "rest",
+    });
+    expect(reserved.outcome).toBe("created");
+    const { refunds } = await refund(p, 2000, "refund-crash-0001");
+    expect(refunds.map((r) => [r.charge, r.amount, r.status])).toEqual([
+      ["rest", 1500, "succeeded"],
+      ["hold", 500, "succeeded"],
+    ]);
+    const now = await checksHold(g.commandId);
+    expect([now.rest.refundedAmount, now.p.refundedAmount]).toEqual([
+      1500, 500,
+    ]);
+    expect(refundCalls()).toHaveLength(2);
+  });
+
+  it("a refund larger than the second charge: the second charge first and in full, then the captured hold", async () => {
+    const { g, p, rest } = await twoCharges();
+    const { refunds } = await refund(p, 2000, "refund-span-0001");
+    expect(refunds).toEqual([
+      expect.objectContaining({
+        charge: "rest",
+        amount: 1500,
+        status: "succeeded",
+      }),
+      expect.objectContaining({
+        charge: "hold",
+        amount: 500,
+        status: "succeeded",
+      }),
+    ]);
+    // Two Stripe refunds, each against its own charge, each with its own key.
+    const sent = refundCalls();
+    expect(
+      sent.map((c) => [
+        c.params.get("payment_intent"),
+        c.params.get("amount"),
+        c.key,
+      ]),
+    ).toEqual([
+      [
+        rest.paymentIntentId,
+        "1500",
+        `emsp:${g.commandId}:refund:refund-span-0001:rest`,
+      ],
+      [p.paymentIntentId, "500", `emsp:${g.commandId}:refund:refund-span-0001`],
+    ]);
+    const now = await checksHold(g.commandId);
+    expect(now.p.refundedAmount).toBe(500);
+    expect(now.rest.refundedAmount).toBe(1500);
+    // refundPayment gives the hold's part of the same request, and refunds nothing more.
+    const again = await refundPayment(
+      {
+        paymentId: p.id,
+        amount: 2000,
+        requestId: "refund-span-0001",
+        reason: "The operator corrected the bill",
+      },
+      pdeps(undefined, "admin:test"),
+    );
+    expect(again).toMatchObject({ charge: "hold", amount: 500 });
+    expect(refundCalls()).toHaveLength(2);
+  });
+
+  it("a refund that spans both charges, then everything that is left; one cent more is refused and the checks hold", async () => {
+    const { g, p } = await twoCharges();
+    await refund(p, 1700);
+    let now = await checksHold(g.commandId);
+    expect([now.rest.refundedAmount, now.p.refundedAmount]).toEqual([
+      1500, 200,
+    ]);
+    // €23.00 is left, all of it on the hold's charge.
+    await expect(refund(p, 2301)).rejects.toThrow(
+      "That is more than what is left to refund.",
+    );
+    expect(refundCalls()).toHaveLength(2);
+    await refund(p, 2300);
+    now = await checksHold(g.commandId);
+    expect([now.rest.refundedAmount, now.p.refundedAmount]).toEqual([
+      1500, 2500,
+    ]);
+    await expect(refund(p, 1)).rejects.toThrow(PaymentError);
+    await checksHold(g.commandId);
+    // What both charges took, and not a cent more, went back.
+    expect(
+      [...stripe.state.refunds.values()].reduce(
+        (n, r) => n + (r.amount as number),
+        0,
+      ),
+    ).toBe(4000);
+  });
+
+  it("while the second charge is disputed, a refund takes only from the hold's charge, and the offer is only what that still holds", async () => {
+    const { g, p, rest } = await twoCharges();
+    await webhook("charge.dispute.created", {
+      object: "dispute",
+      payment_intent: rest.paymentIntentId,
+      status: "needs_response",
+    });
+    const fresh = await paymentOf(g.commandId);
+    expect(refundableOf(fresh, (await restOf(g.commandId))!, [])).toEqual({
+      hold: 2500,
+      rest: 0,
+      total: 2500,
+      disputed: ["rest"],
+    });
+    await expect(refund(p, 2600)).rejects.toThrow(
+      /The second charge is disputed: its money is with the bank/,
+    );
+    expect(refundCalls()).toEqual([]);
+    const { refunds } = await refund(p, 1000);
+    expect(refunds).toEqual([
+      expect.objectContaining({ charge: "hold", amount: 1000 }),
+    ]);
+    expect(refundCalls()[0].params.get("payment_intent")).toBe(
+      p.paymentIntentId,
+    );
+    const now = await checksHold(g.commandId);
+    expect([now.rest.refundedAmount, now.p.refundedAmount]).toEqual([0, 1000]);
+  });
+
+  it("while the hold's charge is disputed, a refund takes only from the second charge", async () => {
+    const { g, p, rest } = await twoCharges();
+    await webhook("charge.dispute.created", {
+      object: "dispute",
+      payment_intent: p.paymentIntentId,
+      status: "needs_response",
+    });
+    await expect(refund(p, 1501)).rejects.toThrow(
+      /The first charge is disputed/,
+    );
+    const { refunds } = await refund(p, 1500);
+    expect(refunds).toEqual([
+      expect.objectContaining({ charge: "rest", amount: 1500 }),
+    ]);
+    expect(refundCalls()).toHaveLength(1);
+    expect(refundCalls()[0].params.get("payment_intent")).toBe(
+      rest.paymentIntentId,
+    );
+    const now = await checksHold(g.commandId);
+    expect([now.rest.refundedAmount, now.p.refundedAmount]).toEqual([1500, 0]);
+    // The dispute closes: the hold's charge can be refunded from here again.
+    await webhook("charge.dispute.closed", {
+      object: "dispute",
+      payment_intent: p.paymentIntentId,
+      status: "won",
+    });
+    await refund(p, 2500);
+    const end = await checksHold(g.commandId);
+    expect(end.p.refundedAmount).toBe(2500);
+  });
+
+  it("a request sent again resends only what is unsettled", async () => {
+    const { g, p, rest } = await twoCharges();
+    // The hold's refund gets no answer; the second charge's goes through.
+    stripe.state.failures.push({
+      path: /^\/v1\/refunds$/,
+      kind: "network",
+      times: 0,
+    });
+    let n = 0;
+    const original = stripe.handle;
+    const flaky = vi
+      .spyOn(stripe, "handle")
+      .mockImplementation(async (request: Request) => {
+        if (
+          new URL(request.url).pathname === "/v1/refunds" &&
+          ++n >= 2 &&
+          n <= 3
+        )
+          throw new TypeError("fetch failed");
+        return original(request);
+      });
+    await expect(refund(p, 2000, "refund-retry-0001")).rejects.toThrow(
+      /Stripe did not answer/,
+    );
+    let rows = await payments.listRefunds(p.id);
+    expect(rows.map((r) => [r.charge, r.amount, r.status])).toEqual([
+      ["rest", 1500, "succeeded"],
+      ["hold", 500, "pending"],
+    ]);
+    flaky.mockRestore();
+    const { refunds } = await refund(p, 2000, "refund-retry-0001");
+    expect(refunds.map((r) => [r.charge, r.amount, r.status])).toEqual([
+      ["rest", 1500, "succeeded"],
+      ["hold", 500, "succeeded"],
+    ]);
+    rows = await payments.listRefunds(p.id);
+    expect(rows).toHaveLength(2);
+    // The second charge was refunded once.
+    expect(stripe.intent(rest.paymentIntentId!)!.refunded).toBe(1500);
+    expect(stripe.intent(p.paymentIntentId!)!.refunded).toBe(500);
+    await checksHold(g.commandId);
+    // The same request ID for another amount is refused.
+    await expect(refund(p, 2100, "refund-retry-0001")).rejects.toThrow(
+      /used for another refund/,
+    );
+  });
+
+  it("a refund made outside this server on the second charge is flagged, by that charge's own refunds", async () => {
+    const { g, p, rest } = await twoCharges();
+    await refund(p, 500);
+    // Ours: 500 on the second charge. Stripe reports that much: nothing to flag.
+    await webhook("charge.refunded", {
+      object: "charge",
+      payment_intent: rest.paymentIntentId,
+      amount_refunded: 500,
+    });
+    expect((await paymentOf(g.commandId)).review).toBeNull();
+    // The hold's charge reports a refund we never made.
+    await webhook("charge.refunded", {
+      object: "charge",
+      payment_intent: p.paymentIntentId,
+      amount_refunded: 100,
+    });
+    expect((await paymentOf(g.commandId)).review).toBe("refund_outside");
+  });
+
+  it("a second charge that was not paid cannot be refunded: only the hold's capture is offered", async () => {
+    const g = await charging({ later: "declined" });
+    const p = await billed(g, 40);
+    const rest = (await restOf(g.commandId))!;
+    expect(refundableOf(p, rest, [])).toEqual({
+      hold: 2500,
+      rest: 0,
+      total: 2500,
+      disputed: [],
+    });
+    await expect(refund(p, 2501)).rejects.toThrow(PaymentError);
+    const { refunds } = await refund(p, 2500);
+    expect(refunds).toEqual([
+      expect.objectContaining({ charge: "hold", amount: 2500 }),
+    ]);
+  });
+});
+
+describe("what decides a second charge", () => {
+  it("only a captured Charge the rest payment above its hold, before its deadline, undisputed, not under another review, within the agreement", async () => {
+    const g = await charging();
+    const held = await paymentOf(g.commandId);
+    const now = new Date();
+    const captured: Payment = {
+      ...held,
+      status: "captured",
+      capturedAmount: 2500,
+      cdrAmount: 4000,
+      cdrCurrency: "EUR",
+    };
+    const ctx = { now, review: null, agreedMaxRest: 5000 };
+    expect(planRest(captured, ctx)).toEqual({ kind: "charge", amount: 1500 });
+    expect(planRest({ ...captured, cdrAmount: 2500 }, ctx)).toEqual({
+      kind: "none",
+    });
+    expect(planRest({ ...captured, cdrAmount: 9000 }, ctx)).toEqual({
+      kind: "charge",
+      amount: 5000,
+    });
+    // Never more than the guest agreed to.
+    expect(planRest(captured, { ...ctx, agreedMaxRest: 1000 })).toEqual({
+      kind: "charge",
+      amount: 1000,
+    });
+    expect(planRest(captured, { ...ctx, agreedMaxRest: null })).toEqual({
+      kind: "skip",
+      why: "no_agreement",
+    });
+    // Another currency than the hold's charges nothing more.
+    expect(planRest({ ...captured, cdrCurrency: "USD" }, ctx)).toEqual({
+      kind: "none",
+    });
+    expect(
+      planRest({ ...captured, settlementMode: "cover_rest" }, ctx),
+    ).toEqual({ kind: "none" });
+    expect(
+      planRest({ ...captured, holdDisputedAt: now.toISOString() }, ctx),
+    ).toEqual({ kind: "skip", why: "dispute" });
+    expect(planRest(captured, { ...ctx, review: "dispute" })).toEqual({
+      kind: "skip",
+      why: "dispute",
+    });
+    for (const review of [
+      "vat_unknown",
+      "refund_outside",
+      "credit_cdr",
+    ] as const)
+      expect(planRest(captured, { ...ctx, review })).toEqual({
+        kind: "skip",
+        why: "review",
+      });
+    expect(
+      planRest(captured, {
+        ...ctx,
+        now: new Date(Date.parse(captured.restDeadline!)),
+      }),
+    ).toEqual({ kind: "skip", why: "deadline" });
+    expect(planRest({ ...captured, restDeadline: null }, ctx)).toEqual({
+      kind: "skip",
+      why: "deadline",
+    });
+    expect(
+      planRest({ ...captured, cardDeletedAt: now.toISOString() }, ctx),
+    ).toEqual({ kind: "skip", why: "no_card" });
+    expect(planRest({ ...captured, cdrAmount: 2549 }, ctx)).toEqual({
+      kind: "skip",
+      why: "minimum",
+    });
+    expect(planRest({ ...captured, cdrAmount: 2550 }, ctx)).toEqual({
+      kind: "charge",
+      amount: 50,
+    });
+  });
+
+  it("a bill the operator sent without VAT is under review for that: no second charge, and the card is deleted", async () => {
+    const g = await charging();
+    await cpo.postCdr(
+      cpo.cdrFor(g.session.id, { totalCost: { excl_vat: 40 } }),
+      { push: true },
+    );
+    const p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      review: "vat_unknown",
+      shortfallAmount: 1500,
+      shortfallReason: "above_hold_unreported",
+    });
+    expect(await restOf(g.commandId)).toBeNull();
+    expect(restCalls()).toEqual([]);
+    expect(guests.blocks).toEqual([]);
+    expect(p.cardDeletedAt).not.toBeNull();
+  });
+});
+
+describe("demo mode", () => {
+  it("Charge the rest in demo mode: the second charge is shown as made, and nothing reaches Stripe", async () => {
+    process.env.DEMO_MODE = "on";
+    // Demo mode opens no Stripe page, so it needs no terms address.
+    delete process.env.GUEST_TERMS_URL;
+    setStripeForTests(undefined);
+    // Demo mode's own stores and its mock CPO.
+    setPeerStoreForTests(undefined);
+    setLocationStoreForTests(undefined);
+    setCommandStoreForTests(undefined);
+    setTokenStoreForTests(undefined);
+    setPaymentStoreForTests(undefined);
+    setSessionStoreForTests(undefined);
+    const { DEMO_PEER_ID } = await import("@/lib/locations/registry");
+    const demo = { ...guestDeps(paymentDeps("test")), guests };
+    const guest = await newGuest();
+    const r = await startGuestCharge(
+      {
+        ...startInput(guest.id),
+        locationId: locationAppId({
+          peerId: DEMO_PEER_ID,
+          countryCode: "ZZ",
+          partyId: "MCK",
+          id: "LOC1",
+        }),
+      },
+      demo,
+    );
+    if (!r.ok) throw new Error(`refused: ${r.code} ${r.message}`);
+    expect(r.cardStep).toEqual({ kind: "demo" });
+    expect(await guests.getChargeById(r.charge.id)).toMatchObject({
+      agreementVersion: "rest-1",
+    });
+    const done = await demoCardStep(guest.id, r.charge.id, "approve", demo);
+    expect(done.ok).toBe(true);
+    const held = (await demo.payments.getByCommand(r.charge.id))!;
+    expect(held).toMatchObject({
+      status: "held",
+      settlementMode: "charge_rest",
+      stripeCustomerId: null,
+    });
+    expect(held.restDeadline).not.toBeNull();
+    // The bill, as the demo's settlement records it: €40.00 on a €25.00 hold.
+    await demo.payments.transition(
+      held.id,
+      ["held"],
+      {
+        status: "captured",
+        capturedAmount: 2500,
+        cdrId: "demo-cdr",
+        cdrCurrency: held.currency,
+        cdrAmount: 4000,
+      },
+      new Date().toISOString(),
+    );
+    await finishRest((await demo.payments.get(held.id))!, demo);
+    expect(await demo.payments.getRest(held.id)).toMatchObject({
+      amount: 1500,
+      status: "succeeded",
+      paymentIntentId: null,
+    });
+    expect(await demo.payments.get(held.id)).toMatchObject({
+      shortfallAmount: null,
+      review: null,
+    });
+    expect(stripe.state.calls).toEqual([]);
+    expect(await sweepGuestCharges(demo)).toBeTruthy();
+  });
+});
+
+describe("the admin", () => {
+  const ADMIN_ID = "9c1c4c1e-8c47-4f5e-9d55-0f1f0f8d2b99";
+  function signIn(role: "admin" | "viewer") {
+    resetRequest();
+    clearUserCacheForTests();
+    resetAdminLimitForTests();
+    setAuthProviderForTests({
+      getUser: async () => ({ id: ADMIN_ID, email: "admin@example.com" }),
+    } as unknown as AuthProvider);
+    accounts.admins.set(ADMIN_ID, role);
+    requestCookies.set(ADMIN_COOKIE, `token-${role}`);
+  }
+  const form = (fields: Record<string, string>) => {
+    const f = new FormData();
+    for (const [k, v] of Object.entries(fields)) f.set(k, v);
+    return f;
+  };
+
+  it("a payment shows both charges, their total, the saved card and what can be refunded from each", async () => {
+    const g = await charging();
+    const p = await billed(g, 40);
+    signIn("admin");
+    const found = await lookupPaymentAction({}, form({ paymentId: p.id }));
+    const [summary] = found.payments!;
+    expect(summary).toMatchObject({
+      capturedAmount: 2500,
+      rest: { amount: 1500, status: "succeeded", disputed: false },
+      refundable: { hold: 2500, rest: 1500, total: 4000, disputed: [] },
+    });
+    expect(summary.card!.deletedAt).not.toBeNull();
+    const html = renderToStaticMarkup(
+      createElement(PaymentFacts, { p: summary }),
+    );
+    expect(html).toContain("<dt>Second charge</dt><dd>€15.00, paid</dd>");
+    expect(html).toContain("<dt>Charged in all</dt><dd>€40.00</dd>");
+    expect(html).toContain("Deleted on Stripe, with its Customer");
+    expect(html).toContain(
+      "€40.00 can be refunded: €15.00 from the second charge, which is refunded first, then €25.00 from the captured hold.",
+    );
+    // Never Stripe's IDs of the Customer or the card.
+    expect(html).not.toContain(p.stripeCustomerId!);
+    expect(html).not.toContain(p.paymentMethodId!);
+  });
+
+  it('the refund form refunds one amount across both charges, and "everything left" takes both; a read-only viewer refunds nothing', async () => {
+    const g = await charging();
+    const p = await billed(g, 40);
+    const send = (fields: Record<string, string>) =>
+      refundAction(
+        {},
+        form({ paymentId: p.id, reason: "Corrected bill", ...fields }),
+      );
+    signIn("viewer");
+    expect(
+      (await send({ amount: "2000", requestId: "refund-form-0001" })).ok,
+    ).toBe(false);
+    expect(stripe.state.refunds.size).toBe(0);
+
+    signIn("admin");
+    const first = await send({ amount: "2000", requestId: "refund-form-0001" });
+    expect(first).toMatchObject({
+      ok: true,
+      message:
+        "Refunded €20.00 (2000 minor units). €15.00 from the second charge, €5.00 from the captured hold.",
+    });
+    expect(first.payments![0]).toMatchObject({
+      refundedAmount: 500,
+      rest: { refundedAmount: 1500 },
+      refundable: { hold: 2000, rest: 0, total: 2000 },
+    });
+    expect(
+      first.payments![0].refunds!.map((r) => [r.charge, r.amount]),
+    ).toEqual([
+      ["rest", 1500],
+      ["hold", 500],
+    ]);
+    // The same form again refunds nothing more.
+    await send({ amount: "2000", requestId: "refund-form-0001" });
+    expect(stripe.state.refunds.size).toBe(2);
+    const all = await send({ full: "on", requestId: "refund-form-0002" });
+    expect(all).toMatchObject({
+      ok: true,
+      message: "Refunded €20.00 (2000 minor units).",
+    });
+    expect(all.payments![0]).toMatchObject({
+      refundedAmount: 2500,
+      refundable: { total: 0 },
+    });
+    expect(
+      await send({ full: "on", requestId: "refund-form-0003" }),
+    ).toMatchObject({ ok: false, code: "above_captured" });
+  });
+
+  it('with a charge under dispute, the screen says why only the other can be refunded, and "everything left" takes only that', async () => {
+    const g = await charging();
+    const p = await billed(g, 40);
+    const rest = (await restOf(g.commandId))!;
+    await webhook("charge.dispute.created", {
+      object: "dispute",
+      payment_intent: rest.paymentIntentId,
+      status: "needs_response",
+    });
+    signIn("admin");
+    const [summary] = (await lookupPaymentAction({}, form({ paymentId: p.id })))
+      .payments!;
+    const html = renderToStaticMarkup(
+      createElement(PaymentFacts, { p: summary }),
+    );
+    expect(html).toContain("€15.00, paid (disputed)");
+    expect(html).toContain(
+      "€25.00 can be refunded: €0.00 from the second charge, which is refunded first, then €25.00 from the captured hold. The second charge is under an open dispute: its money is with the bank, so it cannot be refunded from here.",
+    );
+    const all = await refundAction(
+      {},
+      form({
+        paymentId: p.id,
+        reason: "Goodwill",
+        full: "on",
+        requestId: "refund-form-0011",
+      }),
+    );
+    expect(all).toMatchObject({
+      ok: true,
+      message: "Refunded €25.00 (2500 minor units).",
+    });
+    expect(stripe.intent(rest.paymentIntentId!)!.refunded).toBe(0);
+    expect(stripe.intent(p.paymentIntentId!)!.refunded).toBe(2500);
+  });
+
+  it("a bill above the limit whose second charge was refused shows the two parts on their own lines", async () => {
+    const g = await charging({ later: "declined" });
+    const p = await billed(g, 90);
+    signIn("admin");
+    const [summary] = (await lookupPaymentAction({}, form({ paymentId: p.id })))
+      .payments!;
+    const html = renderToStaticMarkup(
+      createElement(PaymentFacts, { p: summary }),
+    );
+    expect(html).toContain("<dt>Not charged</dt><dd>€65.00</dd>");
+    expect(html).toContain("<dt>Above the session limit</dt><dd>€15.00</dd>");
+    expect(html).toContain("<dt>Second charge not paid</dt><dd>€50.00</dd>");
+    expect(html).toContain(
+      "€50.00, not paid: declined by the bank (generic_decline); its PaymentIntent is cancelled",
+    );
+    expect(html).toContain("The second charge was not paid");
+    expect(html).toContain("€25.00 can be refunded.");
+  });
+
+  it("guest support shows the agreement the guest ticked, with the text of its version", async () => {
+    const g = await charging();
+    await billed(g, 40);
+    const d = (await guestChargeDetail(g.commandId, gdeps()))!;
+    expect(d.agreement).toMatchObject({ version: "rest-1", maxRest: 5000 });
+    expect(d.agreement!.text).toContain(
+      "for the part of this session's bill above €25.00: at most €50.00, within 7 days from now.",
+    );
+    expect(d.payment).toMatchObject({
+      rest: { amount: 1500, status: "succeeded", refunded: 0 },
+    });
+    expect(d.payment!.card!.deletedAt).not.toBeNull();
+  });
+
+  it("Settings counts the second charges of the last 30 days, and reconciliation has them in columns of their own", async () => {
+    const g = await charging();
+    await billed(g, 40);
+    const other = await charging({ later: "declined" });
+    await billed(other, 40);
+    const summary = await guestSummary(gdeps());
+    expect(summary.secondChargeBuilt).toBe(true);
+    expect(summary.month).toMatchObject({
+      charges: 2,
+      aboveHold: 2,
+      rest: [{ currency: "EUR", amount: 1500, payments: 1 }],
+      borne: [
+        expect.objectContaining({
+          reason: "rest_refused",
+          amount: 1500,
+          payments: 1,
+        }),
+      ],
+    });
+    const day = new Date().toISOString().slice(0, 10);
+    const report = await reconcileWithPayments(
+      { from: day, to: day },
+      { sessions, payments },
+    );
+    const total = report.totals.find((t) => t.currency === "EUR")!;
+    expect(total).toMatchObject({
+      cdrsPaid: 2,
+      capturedAmount: 5000,
+      restAmount: 1500,
+      borneAmount: 1500,
+      // The payment whose two charges make up its bill is no mismatch.
+      amountMismatches: 1,
+    });
+  });
+
+  it("Health shows a saved card that outlived its deadline, and nothing while the sweep keeps up", async () => {
+    stripe.state.holdDays = 9;
+    const g = await charging();
+    const p = await paymentOf(g.commandId);
+    const cards = async (at: Date) =>
+      (await guestHealth(gdeps(at))).filter(
+        (e) => e.kind === "card_past_deadline",
+      );
+    expect(await cards(new Date())).toEqual([]);
+    const deadline = Date.parse(p.restDeadline!);
+    expect(await cards(new Date(deadline + 60_000))).toEqual([]);
+    // The sweep did not run, or Stripe did not answer it.
+    const late = new Date(deadline + CARD_OVERDUE_MS + 1000);
+    expect(await cards(late)).toEqual([
+      expect.objectContaining({ commandId: g.commandId }),
+    ]);
+    // Stripe does not answer the delete: the card stays, and Health keeps saying so.
+    noAnswer(/^\/v1\/(customers|payment_methods)\//, 100);
+    await sweepPayments(pdeps(late));
+    expect((await paymentOf(g.commandId)).cardDeletedAt).toBeNull();
+    expect(await cards(late)).toHaveLength(1);
+    stripe.state.failures.length = 0;
+    await sweepPayments(pdeps(late));
+    expect((await paymentOf(g.commandId)).cardDeletedAt).not.toBeNull();
+    expect(await cards(late)).toEqual([]);
+  });
+
+  it("Setup says when Charge the rest is saved and the terms address is not set", () => {
+    const status = {
+      demo: false,
+      environment: {
+        stripeKey: true,
+        webhookSecret: true,
+        cronSecret: true,
+      },
+      webhook: { lastSigned: { result: "handled" }, lastRefused: null },
+      job: { runs: [], sweptAt: new Date().toISOString() },
+      guest: { enabled: true, appAddress: true, modeSaved: true },
+    } as unknown as SetupStatus;
+    const problems = (guest: SetupStatus["guest"]) =>
+      guestCheck({ ...status, guest }, Date.now()).problems;
+    expect(problems(status.guest).join(" ")).not.toContain("GUEST_TERMS_URL");
+    expect(
+      problems({ ...status.guest, termsMissing: true }).join(" "),
+    ).toContain("GUEST_TERMS_URL");
+  });
+});

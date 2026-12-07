@@ -28,4 +28,5 @@ export const SHORTFALL_TEXT: Record<ShortfallReason, string> = {
   rest_below_minimum: "Too small to charge",
   above_limit: "Above the session limit",
   hold_expired: "The bill came after the hold had gone",
+  rest_skipped_dispute: "Second charge skipped: the payment was disputed",
 };

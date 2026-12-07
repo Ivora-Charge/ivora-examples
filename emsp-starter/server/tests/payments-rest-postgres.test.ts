@@ -1,0 +1,812 @@
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+} from "vitest";
+import type { PGlite } from "@electric-sql/pglite";
+import {
+  cdrForSession,
+  sampleCdrToken,
+  sampleLocations,
+  sampleSessions,
+} from "@/lib/mock-cpo/sample-data";
+import type { PaymentDeps } from "@/lib/payments/registry";
+import { PaymentError, refundCharges } from "@/lib/payments/settle";
+import {
+  MemoryPaymentStore,
+  type Payment,
+  type PaymentStore,
+} from "@/lib/payments/store";
+import { SupabasePaymentStore } from "@/lib/payments/store-supabase";
+import { MemorySessionStore, type SessionStore } from "@/lib/sessions/store";
+import { SupabaseSessionStore } from "@/lib/sessions/store-supabase";
+import { MIGRATIONS } from "@/lib/setup/migrations";
+import { applyMigrations, asRole, migratedDatabase } from "./support/pglite";
+import { pgliteRest } from "./support/pglite-rest";
+
+/**
+ * The second charge of Charge the rest in Postgres (PGlite), through the store the
+ * server uses: the reserved row (one per payment), the refund functions that reserve
+ * and sum per charge (Amendment 1, N1), the words migration 202612070001 adds, and
+ * reconciliation with a second charge. Nothing leaves the process.
+ */
+const PEER = "8b0f0b5e-3c47-4c1e-9d55-4f1f0f8d2b11";
+const NOW = "2026-12-07T10:00:00.000Z";
+const URL_ = "https://db.example.test";
+const KEY = "test-service-role-key";
+const MIGRATION = "202612070001_guest_second_charge.sql";
+const saved = { ...process.env };
+
+let db: PGlite;
+let payments: SupabasePaymentStore;
+let sessions: SupabaseSessionStore;
+
+beforeAll(async () => {
+  db = await migratedDatabase();
+  payments = new SupabasePaymentStore(URL_, KEY, pgliteRest(db));
+  sessions = new SupabaseSessionStore(URL_, KEY, pgliteRest(db));
+  await db.query(
+    "insert into public.emsp_ocpi_peers (id, label, direction) values ($1, 'CPO', 'outbound')",
+    [PEER],
+  );
+}, 60_000);
+afterAll(async () => {
+  await db?.close();
+});
+beforeEach(() => {
+  // Demo mode: a refund settles with no Stripe call (lib/payments/settle.ts).
+  process.env.DEMO_MODE = "on";
+});
+afterEach(() => {
+  process.env = { ...saved };
+});
+
+/** A guest's START_SESSION command row. */
+async function command(): Promise<{ id: string; driverRef: string }> {
+  const driverRef = `guest:${crypto.randomUUID()}`;
+  const {
+    rows: [row],
+  } = await db.query<{ id: string }>(
+    `insert into public.emsp_commands (type, driver_ref, request_id, peer_id, to_country_code,
+       to_party_id, location_id, authorization_reference, deadline_at)
+     values ('START_SESSION', $1, $2, $3, 'ZZ', 'MCK', 'LOC1', $4, now()) returning id`,
+    [driverRef, `req-${crypto.randomUUID()}`, PEER, crypto.randomUUID()],
+  );
+  return { id: row.id, driverRef };
+}
+
+let n = 0;
+/** A Charge the rest payment, captured at its €25.00 hold from a €40.00 bill. */
+async function captured(store: PaymentStore = payments): Promise<Payment> {
+  const c =
+    store === payments
+      ? await command()
+      : { id: crypto.randomUUID(), driverRef: `guest:${crypto.randomUUID()}` };
+  const p = (await store.insert(
+    {
+      commandId: c.id,
+      driverRef: c.driverRef,
+      currency: "EUR",
+      holdAmount: 2500,
+      paymentMethodId: null,
+      settlementMode: "charge_rest",
+      limitAmount: 7500,
+    },
+    NOW,
+  ))!;
+  return (await store.transition(
+    p.id,
+    ["pending"],
+    {
+      status: "captured",
+      authorizedAmount: 2500,
+      capturedAmount: 2500,
+      paymentIntentId: `pi_Hold${++n}`,
+      paymentMethodId: `pm_Card${n}`,
+      stripeCustomerId: `cus_Guest${n}`,
+      restDeadline: "2026-12-14T10:00:00.000Z",
+      cdrCurrency: "EUR",
+      cdrAmount: 4000,
+    },
+    NOW,
+  ))!;
+}
+
+/** The payment with its second charge of €15.00 paid. */
+async function twoCharges(store: PaymentStore = payments) {
+  const p = await captured(store);
+  const { rest } = await store.reserveRest(
+    { paymentId: p.id, amount: 1500, currency: "EUR" },
+    NOW,
+  );
+  const paid = (await store.updateRest(
+    rest.id,
+    ["pending"],
+    { status: "succeeded", paymentIntentId: `pi_Rest${n}` },
+    NOW,
+  ))!;
+  return { p, rest: paid };
+}
+
+const deps = (store: PaymentStore = payments): PaymentDeps =>
+  ({
+    payments: store,
+    peers: { audit: async () => undefined },
+    stripe: null,
+    mailer: null,
+    actor: "admin:test",
+  }) as unknown as PaymentDeps;
+
+let rid = 0;
+const refund = (p: Payment, amount: number, store: PaymentStore = payments) =>
+  refundCharges(
+    {
+      paymentId: p.id,
+      amount,
+      requestId: `refund-pg-${String(++rid).padStart(4, "0")}`,
+      reason: "The operator corrected the bill",
+    },
+    deps(store),
+  );
+
+/** What the database holds as refunded, per charge, with what each charge took. */
+async function refunded(p: Payment) {
+  const {
+    rows: [row],
+  } = await db.query<{
+    hold: string;
+    captured: string;
+    rest: string;
+    amount: string;
+  }>(
+    `select p.refunded_amount as hold, p.captured_amount as captured,
+       r.refunded_amount as rest, r.amount
+     from public.emsp_payments p
+     join public.emsp_payment_rest_charges r on r.payment_id = p.id where p.id = $1`,
+    [p.id],
+  );
+  const out = {
+    hold: Number(row.hold),
+    rest: Number(row.rest),
+  };
+  // The check constraints' own rule, read back: refunded <= charged, per charge.
+  expect(out.hold).toBeLessThanOrEqual(Number(row.captured));
+  expect(out.rest).toBeLessThanOrEqual(Number(row.amount));
+  return out;
+}
+
+describe("the reserved row: one second charge per payment", () => {
+  it("is made once however many ask at once, and everyone gets that row", async () => {
+    const p = await captured();
+    const all = await Promise.all(
+      [1500, 1500, 900, 1500].map((amount) =>
+        payments.reserveRest({ paymentId: p.id, amount, currency: "EUR" }, NOW),
+      ),
+    );
+    expect(all.filter((r) => r.created)).toHaveLength(1);
+    expect(new Set(all.map((r) => r.rest.id)).size).toBe(1);
+    const { rows } = await db.query(
+      "select amount, status from public.emsp_payment_rest_charges where payment_id = $1",
+      [p.id],
+    );
+    expect(rows).toHaveLength(1);
+    expect(await payments.getRest(p.id)).toMatchObject({
+      paymentId: p.id,
+      amount: all.find((r) => r.created)!.rest.amount,
+      currency: "EUR",
+      status: "pending",
+      paymentIntentId: null,
+      failureCode: null,
+      canceledAt: null,
+      refundedAmount: 0,
+      disputedAt: null,
+    });
+    // The table refuses a second row for the payment, whoever writes it.
+    await expect(
+      db.query(
+        "insert into public.emsp_payment_rest_charges (payment_id, amount, currency) values ($1, 100, 'EUR')",
+        [p.id],
+      ),
+    ).rejects.toThrow(/unique|duplicate/i);
+  });
+
+  it("changes by compare-and-swap on its status, and its PaymentIntent is found again", async () => {
+    const p = await captured();
+    const { rest } = await payments.reserveRest(
+      { paymentId: p.id, amount: 1500, currency: "EUR" },
+      NOW,
+    );
+    const [a, b] = await Promise.all([
+      payments.updateRest(
+        rest.id,
+        ["pending"],
+        {
+          status: "failed",
+          failureCode: "card_declined",
+          paymentIntentId: "pi_RestCas1",
+        },
+        NOW,
+      ),
+      payments.updateRest(rest.id, ["pending"], { status: "succeeded" }, NOW),
+    ]);
+    expect([a, b].filter(Boolean)).toHaveLength(1);
+    const now = (await payments.getRest(p.id))!;
+    if (now.status === "failed") {
+      expect(await payments.getRestByIntent("pi_RestCas1")).toMatchObject({
+        id: rest.id,
+      });
+      // The cancel is confirmed once.
+      const cancels = await Promise.all([
+        payments.updateRest(rest.id, ["failed"], { canceledAt: NOW }, NOW, {
+          ifUncanceled: true,
+        }),
+        payments.updateRest(rest.id, ["failed"], { canceledAt: NOW }, NOW, {
+          ifUncanceled: true,
+        }),
+      ]);
+      expect(cancels.filter(Boolean)).toHaveLength(1);
+    }
+    expect(await payments.getRestByIntent("pi_Nobody")).toBeNull();
+    expect(await payments.listRests([p.id, crypto.randomUUID()])).toHaveLength(
+      1,
+    );
+  });
+
+  it("lists what the sweep still has to do: pending rows, failed ones with an unconfirmed cancel, and saved cards not deleted", async () => {
+    await db.exec(
+      "delete from public.emsp_payment_refunds; delete from public.emsp_payment_rest_charges; delete from public.emsp_payments;",
+    );
+    const make = async (
+      patch: Parameters<PaymentStore["updateRest"]>[2] | null,
+      at: string,
+    ) => {
+      const p = await captured();
+      const { rest } = await payments.reserveRest(
+        { paymentId: p.id, amount: 1500, currency: "EUR" },
+        at,
+      );
+      if (patch) await payments.updateRest(rest.id, ["pending"], patch, at);
+      return { p, rest };
+    };
+    const pending = await make(null, "2026-12-07T10:00:03.000Z");
+    const uncancelled = await make(
+      {
+        status: "failed",
+        failureCode: "card_declined",
+        paymentIntentId: "pi_RestOpen1",
+      },
+      "2026-12-07T10:00:01.000Z",
+    );
+    await make({ status: "succeeded", paymentIntentId: "pi_RestOpen2" }, NOW);
+    await make({ status: "failed", failureCode: "rest_too_late" }, NOW);
+    const cancelled = await make(
+      {
+        status: "failed",
+        failureCode: "card_declined",
+        paymentIntentId: "pi_RestOpen3",
+      },
+      NOW,
+    );
+    await payments.updateRest(
+      cancelled.rest.id,
+      ["failed"],
+      { canceledAt: NOW },
+      NOW,
+    );
+    // The one changed longest ago first.
+    expect((await payments.listRestOpen(10)).map((r) => r.id)).toEqual([
+      uncancelled.rest.id,
+      pending.rest.id,
+    ]);
+    expect((await payments.listRestOpen(1)).map((r) => r.id)).toEqual([
+      uncancelled.rest.id,
+    ]);
+
+    // Saved cards: every payment above has one; a deleted one drops out, once.
+    expect(await payments.listSavedCards(10)).toHaveLength(5);
+    const [first, second] = await Promise.all([
+      payments.transition(
+        pending.p.id,
+        ["captured"],
+        { cardDeletedAt: NOW },
+        NOW,
+        {
+          ifCardKept: true,
+        },
+      ),
+      payments.transition(
+        pending.p.id,
+        ["captured"],
+        { cardDeletedAt: NOW },
+        NOW,
+        {
+          ifCardKept: true,
+        },
+      ),
+    ]);
+    expect([first, second].filter(Boolean)).toHaveLength(1);
+    const left = await payments.listSavedCards(10);
+    expect(left).toHaveLength(4);
+    expect(left.map((p) => p.id)).not.toContain(pending.p.id);
+    expect((await payments.get(pending.p.id))!).toMatchObject({
+      stripeCustomerId: pending.p.stripeCustomerId,
+      restDeadline: "2026-12-14T10:00:00.000Z",
+      cardDeletedAt: NOW,
+      holdDisputedAt: null,
+    });
+  });
+
+  it("a payment's shortfall is written once: the compare-and-swap on its reason", async () => {
+    const p = await captured();
+    const write = () =>
+      payments.transition(
+        p.id,
+        ["captured"],
+        {
+          shortfallAmount: 1500,
+          shortfallReason: "rest_too_late",
+          review: "rest_not_charged",
+        },
+        NOW,
+        { ifShortfallReason: null },
+      );
+    const both = await Promise.all([write(), write()]);
+    expect(both.filter(Boolean)).toHaveLength(1);
+    expect(
+      await payments.transition(
+        p.id,
+        ["captured"],
+        { shortfallAmount: null, shortfallReason: null },
+        NOW,
+        {
+          ifShortfallReason: "rest_too_late",
+        },
+      ),
+    ).toMatchObject({ shortfallReason: null });
+  });
+
+  it("is for the service role only, and is never deleted", async () => {
+    for (const role of ["anon", "authenticated"] as const)
+      await expect(
+        asRole(db, role, () =>
+          db.query("select * from public.emsp_payment_rest_charges"),
+        ),
+      ).rejects.toThrow(/permission denied/);
+    await expect(
+      asRole(db, "service_role", () =>
+        db.query("delete from public.emsp_payment_rest_charges"),
+      ),
+    ).rejects.toThrow(/permission denied/);
+  });
+});
+
+describe("N1: the refund functions reserve and sum per charge", () => {
+  const reserve = (
+    p: Payment,
+    requestId: string,
+    amount: number,
+    charge?: "hold" | "rest",
+  ) =>
+    payments.reserveRefund({
+      paymentId: p.id,
+      requestId,
+      amount,
+      reason: "Test refund",
+      actor: "admin:test",
+      charge,
+    });
+
+  it("a refund larger than the second charge is refused against that charge alone, and never counts against the hold", async () => {
+    const { p } = await twoCharges();
+    expect((await reserve(p, "refund-0001", 1501, "rest")).outcome).toBe(
+      "exceeds",
+    );
+    const rest = await reserve(p, "refund-0002", 1500, "rest");
+    expect(rest).toMatchObject({
+      outcome: "created",
+      refund: { charge: "rest", amount: 1500, status: "pending" },
+    });
+    // The second charge is used up; the hold's €25.00 is untouched by it.
+    expect((await reserve(p, "refund-0003", 1, "rest")).outcome).toBe(
+      "exceeds",
+    );
+    expect((await reserve(p, "refund-0004", 2501)).outcome).toBe("exceeds");
+    const hold = await reserve(p, "refund-0005", 2500);
+    expect(hold).toMatchObject({
+      outcome: "created",
+      refund: { charge: "hold", amount: 2500 },
+    });
+    expect((await reserve(p, "refund-0006", 1)).outcome).toBe("exceeds");
+
+    await payments.settleRefund(rest.refund!.id, "succeeded", "re_Rest1");
+    expect(await refunded(p)).toEqual({ hold: 0, rest: 1500 });
+    await payments.settleRefund(hold.refund!.id, "succeeded", "re_Hold1");
+    expect(await refunded(p)).toEqual({ hold: 2500, rest: 1500 });
+    // Stripe fails the second charge's refund later: only that charge gets it back.
+    await payments.settleRefund(rest.refund!.id, "failed", null);
+    expect(await refunded(p)).toEqual({ hold: 2500, rest: 0 });
+    expect((await reserve(p, "refund-0007", 1500, "rest")).outcome).toBe(
+      "created",
+    );
+    expect((await reserve(p, "refund-0008", 1)).outcome).toBe("exceeds");
+  });
+
+  it("two refunds of the second charge at once never reserve more than it took", async () => {
+    const { p } = await twoCharges();
+    const both = await Promise.all([
+      reserve(p, "refund-0011", 1000, "rest"),
+      reserve(p, "refund-0012", 1000, "rest"),
+      reserve(p, "refund-0013", 1000, "rest"),
+    ]);
+    expect(both.filter((r) => r.outcome === "created")).toHaveLength(1);
+    expect(both.filter((r) => r.outcome === "exceeds")).toHaveLength(2);
+  });
+
+  it("one request ID makes one row per charge, and each replays its own", async () => {
+    const { p } = await twoCharges();
+    const a = await reserve(p, "refund-0021", 700, "rest");
+    const b = await reserve(p, "refund-0021", 300, "hold");
+    expect([a.outcome, b.outcome]).toEqual(["created", "created"]);
+    expect(await reserve(p, "refund-0021", 1, "rest")).toMatchObject({
+      outcome: "replayed",
+      refund: { id: a.refund!.id, charge: "rest", amount: 700 },
+    });
+    // With no charge named, it is the hold's, as before this build.
+    expect(await reserve(p, "refund-0021", 1)).toMatchObject({
+      outcome: "replayed",
+      refund: { id: b.refund!.id, charge: "hold", amount: 300 },
+    });
+    await expect(
+      db.query(
+        "select * from public.emsp_payment_reserve_refund($1, 'refund-0022', 1, '', 'a', 'both')",
+        [p.id],
+      ),
+    ).rejects.toThrow(/charge must be hold or rest/);
+  });
+
+  it("a second charge that is not paid has nothing to refund", async () => {
+    const p = await captured();
+    expect((await reserve(p, "refund-0031", 1, "rest")).outcome).toBe(
+      "exceeds",
+    );
+    const { rest } = await payments.reserveRest(
+      { paymentId: p.id, amount: 1500, currency: "EUR" },
+      NOW,
+    );
+    expect((await reserve(p, "refund-0032", 1, "rest")).outcome).toBe(
+      "exceeds",
+    );
+    await payments.updateRest(
+      rest.id,
+      ["pending"],
+      { status: "failed", failureCode: "card_declined" },
+      NOW,
+    );
+    expect((await reserve(p, "refund-0033", 1, "rest")).outcome).toBe(
+      "exceeds",
+    );
+    // The hold's capture is refundable as ever.
+    expect((await reserve(p, "refund-0034", 2500)).outcome).toBe("created");
+  });
+
+  it("a refund that spans both charges: the second charge in full, then the hold, each summed on its own", async () => {
+    const { p } = await twoCharges();
+    const { refunds } = await refund(p, 2000);
+    expect(refunds.map((r) => [r.charge, r.amount, r.status])).toEqual([
+      ["rest", 1500, "succeeded"],
+      ["hold", 500, "succeeded"],
+    ]);
+    expect(await refunded(p)).toEqual({ hold: 500, rest: 1500 });
+    // €20.00 is left, on the hold's charge: one cent more is refused, the rest goes.
+    await expect(refund(p, 2001)).rejects.toThrow(PaymentError);
+    await refund(p, 2000);
+    expect(await refunded(p)).toEqual({ hold: 2500, rest: 1500 });
+    await expect(refund(p, 1)).rejects.toThrow(
+      "That is more than what is left to refund.",
+    );
+  });
+
+  it("a refund while one charge is disputed takes only from the other", async () => {
+    const { p, rest } = await twoCharges();
+    // The hold's charge is disputed: only the second charge's €15.00 is offered.
+    await payments.transition(p.id, ["captured"], { holdDisputedAt: NOW }, NOW);
+    await expect(refund(p, 1501)).rejects.toThrow(
+      /The first charge is disputed/,
+    );
+    expect(await refunded(p)).toEqual({ hold: 0, rest: 0 });
+    const a = await refund(p, 1000);
+    expect(a.refunds.map((r) => [r.charge, r.amount])).toEqual([
+      ["rest", 1000],
+    ]);
+    expect(await refunded(p)).toEqual({ hold: 0, rest: 1000 });
+
+    // The other way round, on another payment.
+    const other = await twoCharges();
+    await payments.updateRest(
+      other.rest.id,
+      ["succeeded"],
+      { disputedAt: NOW },
+      NOW,
+    );
+    await expect(refund(other.p, 2501)).rejects.toThrow(
+      /The second charge is disputed/,
+    );
+    const b = await refund(other.p, 2500);
+    expect(b.refunds.map((r) => [r.charge, r.amount])).toEqual([
+      ["hold", 2500],
+    ]);
+    expect(await refunded(other.p)).toEqual({ hold: 2500, rest: 0 });
+    expect(rest.id).not.toBe(other.rest.id);
+  });
+
+  it("the check constraints refuse a refunded amount above what a charge took, whoever writes it", async () => {
+    const { p } = await twoCharges();
+    await expect(
+      db.query(
+        "update public.emsp_payments set refunded_amount = captured_amount + 1 where id = $1",
+        [p.id],
+      ),
+    ).rejects.toThrow(/check constraint/);
+    await expect(
+      db.query(
+        "update public.emsp_payment_rest_charges set refunded_amount = amount + 1 where payment_id = $1",
+        [p.id],
+      ),
+    ).rejects.toThrow(/check constraint/);
+    // Many refunds, some failing: the sums never pass either charge.
+    for (const amount of [900, 900, 900, 900, 400]) {
+      const done = await refund(p, amount).catch((e) => e);
+      if (done instanceof Error) expect(done).toBeInstanceOf(PaymentError);
+      await refunded(p);
+    }
+    expect(await refunded(p)).toEqual({ hold: 2500, rest: 1500 });
+  });
+
+  it("the memory store reserves and sums the same way", async () => {
+    const mem = new MemoryPaymentStore();
+    const { p } = await twoCharges(mem);
+    const a = await refund(p, 2000, mem);
+    expect(a.refunds.map((r) => [r.charge, r.amount, r.status])).toEqual([
+      ["rest", 1500, "succeeded"],
+      ["hold", 500, "succeeded"],
+    ]);
+    expect((await mem.get(p.id))!.refundedAmount).toBe(500);
+    expect((await mem.getRest(p.id))!.refundedAmount).toBe(1500);
+    await expect(refund(p, 2001, mem)).rejects.toThrow(PaymentError);
+    await refund(p, 2000, mem);
+    expect((await mem.get(p.id))!.refundedAmount).toBe(2500);
+  });
+});
+
+describe("migration 202612070001", () => {
+  it("is listed for Setup with a probe that turns true with it", () => {
+    expect(MIGRATIONS.at(-1)).toMatchObject({
+      file: MIGRATION,
+      probe: { rpc: "emsp_payment_rest_reconciliation" },
+    });
+  });
+
+  it(
+    "adds the review rest_late_success and the shortfall reason rest_skipped_dispute, and nothing else",
+    { timeout: 60_000 },
+    async () => {
+      const old = await migratedDatabase({ before: MIGRATION });
+      try {
+        const store = new SupabasePaymentStore(URL_, KEY, pgliteRest(old));
+        await old.query(
+          "insert into public.emsp_ocpi_peers (id, label, direction) values ($1, 'CPO', 'outbound')",
+          [PEER],
+        );
+        const {
+          rows: [c],
+        } = await old.query<{ id: string }>(
+          `insert into public.emsp_commands (type, driver_ref, request_id, peer_id, to_country_code,
+             to_party_id, location_id, authorization_reference, deadline_at)
+           values ('START_SESSION', 'guest:6b1c4c1e-8c47-4f5e-9d55-0f1f0f8d2b11', 'req-migration-1', $1,
+             'ZZ', 'MCK', 'LOC1', $2, now()) returning id`,
+          [PEER, crypto.randomUUID()],
+        );
+        const p = (await store.insert(
+          {
+            commandId: c.id,
+            driverRef: "guest:6b1c4c1e-8c47-4f5e-9d55-0f1f0f8d2b11",
+            currency: "EUR",
+            holdAmount: 2500,
+            paymentMethodId: null,
+            settlementMode: "charge_rest",
+            limitAmount: 7500,
+          },
+          NOW,
+        ))!;
+        const set = (patch: Parameters<PaymentStore["transition"]>[2]) =>
+          store.transition(p.id, ["pending"], patch, NOW);
+        // Before: the database refuses both words (and the write with them).
+        await expect(set({ review: "rest_late_success" })).rejects.toThrow();
+        await expect(
+          set({
+            shortfallAmount: 1500,
+            shortfallReason: "rest_skipped_dispute",
+          }),
+        ).rejects.toThrow();
+        // What the earlier builds wrote still goes in.
+        expect(await set({ review: "rest_not_charged" })).toMatchObject({
+          review: "rest_not_charged",
+        });
+        // Second charges are stored already, and reconciled without them.
+        expect(await store.reconcileCdrs({ from: NOW, to: NOW })).toEqual([]);
+
+        await applyMigrations(old);
+        expect(await set({ review: "rest_late_success" })).toMatchObject({
+          review: "rest_late_success",
+        });
+        expect(
+          await set({
+            shortfallAmount: 1500,
+            shortfallReason: "rest_skipped_dispute",
+          }),
+        ).toMatchObject({ shortfallReason: "rest_skipped_dispute" });
+        await expect(
+          old.query(
+            "update public.emsp_payments set review = 'rest_anything' where id = $1",
+            [p.id],
+          ),
+        ).rejects.toThrow(/check constraint/);
+        await expect(
+          old.query(
+            "update public.emsp_payments set shortfall_reason = 'rest_anything' where id = $1",
+            [p.id],
+          ),
+        ).rejects.toThrow(/check constraint/);
+      } finally {
+        await old.close();
+      }
+    },
+  );
+
+  it("its new function is for the service role only", async () => {
+    for (const role of ["anon", "authenticated"] as const)
+      await expect(
+        asRole(db, role, () =>
+          db.query(
+            "select * from public.emsp_payment_rest_reconciliation(now() - interval '1 day', now(), null)",
+          ),
+        ),
+      ).rejects.toThrow(/permission denied/);
+  });
+});
+
+describe("reconciliation with a second charge", () => {
+  const q = { from: "2026-09-29T00:00:00Z", to: "2026-10-03T00:00:00Z" };
+  const CPO = { countryCode: "ZZ", partyId: "MCK" };
+  const EMSP = { countryCode: "NL", partyId: "DMO" };
+
+  /**
+   * Three CDRs of €40.00 on €25.00 holds: one whose second charge of €15.00 was paid
+   * (and €4.00 of it refunded), one whose second charge failed, one with none yet.
+   */
+  async function fill(s: SessionStore, store: PaymentStore, ids: string[]) {
+    const [location] = sampleLocations(CPO, 3);
+    const [s1] = sampleSessions(CPO, EMSP);
+    for (const [i, commandId] of ids.entries()) {
+      const session = { ...s1, id: `R${i}`, location_id: location.id };
+      await s.insertSession(
+        PEER,
+        {
+          session,
+          fieldTimes: {},
+          driverRef: `guest-ref-${i}`,
+          commandId,
+          completedAt: NOW,
+        },
+        NOW,
+      );
+      const cdr = (await s.insertCdr(
+        PEER,
+        {
+          cdr: cdrForSession(session, location, {
+            id: `RCDR-${i}`,
+            cdr_token: sampleCdrToken(EMSP),
+          }),
+          driverRef: `guest-ref-${i}`,
+          commandId,
+          source: "push",
+        },
+        NOW,
+      ))!;
+      const p = (await store.insert(
+        {
+          commandId,
+          driverRef: `guest:${crypto.randomUUID()}`,
+          currency: "EUR",
+          holdAmount: 2500,
+          paymentMethodId: null,
+          settlementMode: "charge_rest",
+          limitAmount: 7500,
+        },
+        NOW,
+      ))!;
+      await store.transition(
+        p.id,
+        ["pending"],
+        {
+          status: "captured",
+          authorizedAmount: 2500,
+          capturedAmount: 2500,
+          cdrId: cdr.id,
+          cdrCurrency: "EUR",
+          cdrAmount: 4000,
+        },
+        NOW,
+      );
+      if (i === 2) continue;
+      const { rest } = await store.reserveRest(
+        { paymentId: p.id, amount: 1500, currency: "EUR" },
+        NOW,
+      );
+      await store.updateRest(
+        rest.id,
+        ["pending"],
+        i === 0
+          ? { status: "succeeded" }
+          : { status: "failed", failureCode: "card_declined" },
+        NOW,
+      );
+      if (i === 0) {
+        const r = await store.reserveRefund({
+          paymentId: p.id,
+          requestId: "refund-0001",
+          amount: 400,
+          reason: "Test refund",
+          actor: "admin:test",
+          charge: "rest",
+        });
+        await store.settleRefund(r.refund!.id, "succeeded", null);
+      }
+    }
+  }
+
+  it(
+    "a payment whose two charges add up to its bill is no mismatch, and the second charges are summed apart",
+    { timeout: 30_000 },
+    async () => {
+      const ids = [
+        (await command()).id,
+        (await command()).id,
+        (await command()).id,
+      ];
+      await fill(sessions, payments, ids);
+      const rows = await payments.reconcileCdrs({ ...q, peerId: PEER });
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        cdrsPaid: 3,
+        cdrAmount: 12000,
+        // The first charges only, as before.
+        capturedAmount: 7500,
+        refundedAmount: 0,
+        restAmount: 1500,
+        restRefundedAmount: 400,
+        // The refused second charge and the missing one leave €15.00 uncollected each.
+        amountMismatches: 2,
+      });
+      const mismatched = await Promise.all(
+        rows[0].amountMismatchIds.map(
+          async (id) => (await payments.get(id))!.commandId,
+        ),
+      );
+      expect(mismatched.sort()).toEqual([ids[1], ids[2]].sort());
+
+      // The memory store gives the same figures.
+      const memSessions = new MemorySessionStore();
+      const mem = new MemoryPaymentStore(() => memSessions.cdrs.values());
+      await fill(memSessions, mem, ids);
+      const [m] = await mem.reconcileCdrs({ ...q, peerId: PEER });
+      const { amountMismatchIds: _a, ...db1 } = rows[0];
+      const { amountMismatchIds: _b, ...mem1 } = m;
+      expect(mem1).toEqual(db1);
+    },
+  );
+});

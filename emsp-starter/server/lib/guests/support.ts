@@ -1,4 +1,5 @@
 import "server-only";
+import { brand } from "@/brand";
 import { CommandError, stopSession } from "@/lib/commands/manage";
 import type { Command } from "@/lib/commands/store";
 import {
@@ -13,6 +14,7 @@ import { config } from "@/lib/server/config";
 import { logText } from "@/lib/server/log-error";
 import type { CostReporting } from "@/lib/sessions/store";
 import { chargeReference } from "./after";
+import { agreementText } from "./agreement";
 import { holdPlaced, linkState, type LinkState } from "./charge-link";
 import { guestCommandDeps, type GuestStartDeps } from "./deps";
 import { sendLinkEmail, sendReceiptCopy, type EmailOutcome } from "./email";
@@ -98,6 +100,8 @@ export type GuestSummary = {
     charges: number;
     /** Of them, those whose bill was above the hold. */
     aboveHold: number;
+    /** What second charges took (Charge the rest), by currency. */
+    rest: { currency: string; amount: number; payments: number }[];
     borne: BorneTotal[];
     /** The figures stop at SUMMARY_LIMIT payments: there are more. */
     capped: boolean;
@@ -124,6 +128,17 @@ export async function guestSummary(
     deps.payments.listHeldGuest(SUMMARY_LIMIT),
   ]);
   const placed = payments.filter(holdPlaced);
+  const rest = new Map<string, { amount: number; payments: number }>();
+  for (const r of await deps.payments.listRests(
+    payments.filter((p) => p.settlementMode === "charge_rest").map((p) => p.id),
+  )) {
+    if (r.status !== "succeeded") continue;
+    const t = rest.get(r.currency) ?? { amount: 0, payments: 0 };
+    rest.set(r.currency, {
+      amount: t.amount + r.amount,
+      payments: t.payments + 1,
+    });
+  }
   return {
     settings,
     options: modeOptions(
@@ -134,8 +149,16 @@ export async function guestSummary(
     running,
     month: {
       charges: placed.length,
-      aboveHold: placed.filter((p) => ABOVE_HOLD.includes(p.shortfallReason))
-        .length,
+      aboveHold: placed.filter(
+        (p) =>
+          ABOVE_HOLD.includes(p.shortfallReason) ||
+          (p.cdrAmount !== null &&
+            p.cdrCurrency === p.currency &&
+            p.cdrAmount > p.holdAmount),
+      ).length,
+      rest: [...rest.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([currency, t]) => ({ currency, ...t })),
       borne: borneTotals(payments),
       capped: payments.length === SUMMARY_LIMIT,
     },
@@ -178,8 +201,14 @@ export function modeChangeText(
   return `${what} ${running}`;
 }
 
+/**
+ * How long past its deadline a saved card may be found before Health shows it: the
+ * payment sweep deletes it within a pass or two.
+ */
+export const CARD_OVERDUE_MS = 10 * 60_000;
+
 export type GuestHealthEntry = {
-  kind: "not_stopped" | "paused" | "no_running_cost";
+  kind: "not_stopped" | "paused" | "no_running_cost" | "card_past_deadline";
   title: string;
   detail: string;
   /** The charge to open, for a session that did not stop. */
@@ -191,9 +220,9 @@ export type GuestHealthEntry = {
 /**
  * What a person should look at (Amendment 1, sections 3 and 8; README "Limits"): a
  * session that did not stop after three requests, guest starts paused by the circuit
- * breaker, and Stop at the hold in use where operators report no running cost. A saved
- * card past its deadline cannot exist yet: no card is saved until the second charge is
- * built. A read that fails (a database without the guest tables) adds nothing.
+ * breaker, Stop at the hold in use where operators report no running cost, and a saved
+ * card (Charge the rest) that outlived its deadline, which the payment sweep should
+ * have deleted. A read that fails (a database without the guest tables) adds nothing.
  */
 export async function guestHealth(
   deps: GuestStartDeps,
@@ -217,6 +246,22 @@ export async function guestHealth(
             "It was asked to stop three times and still runs. Look at it under Guest support, and ask the operator to stop it.",
           commandId: p.commandId,
         });
+  });
+  // Whether guest charging is on or not: a card saved while it was on is still there.
+  await safe("the saved cards", async () => {
+    const overdue = (await deps.payments.listSavedCards(SUMMARY_LIMIT)).filter(
+      (p) =>
+        p.restDeadline !== null &&
+        Date.parse(p.restDeadline) + CARD_OVERDUE_MS <= now.getTime(),
+    );
+    for (const p of overdue.slice(0, 20))
+      out.push({
+        kind: "card_past_deadline",
+        title: `The saved card of charge ${chargeReference(p.commandId)} outlived its deadline`,
+        detail:
+          "A guest's card is still saved on Stripe after the time the guest agreed to. The payment sweep deletes it once Stripe answers: check that the cron job runs and that Stripe is reachable. If it stays, delete the Customer of this payment in the Stripe Dashboard.",
+        commandId: p.commandId,
+      });
   });
   if (!config.guestCharging) return out;
   await safe("the declines", async () => {
@@ -479,6 +524,21 @@ export type GuestChargeDetail = GuestChargeRow & {
     review: Payment["review"];
     reviewedAt: string | null;
     error: string;
+    /** Charge the rest: the second charge, when one was reserved. */
+    rest: { amount: number; status: string; refunded: number } | null;
+    /** Charge the rest: when the saved card was deleted, or until when it is kept. */
+    card: { deadline: string | null; deletedAt: string | null } | null;
+  } | null;
+  /**
+   * Charge the rest: the agreement the guest ticked before the card step, as stored
+   * with the charge (the evidence for a dispute): its version, when, the "at most"
+   * amount, and that version's text.
+   */
+  agreement: {
+    version: string;
+    agreedAt: string;
+    maxRest: number;
+    text: string | null;
   } | null;
   session: { status: string; open: boolean; kwh: number } | null;
   /** The saved address, masked; null without one. */
@@ -504,6 +564,10 @@ export async function guestChargeDetail(
   if (!charge) return null;
   const { row, c } = await rowOf(charge, deps);
   const p = await deps.payments.getByCommand(charge.commandId);
+  const rest =
+    p?.settlementMode === "charge_rest"
+      ? await deps.payments.getRest(p.id)
+      : null;
   const s = c ? await sessionOfStart(c, deps.sessions) : null;
   const view = s && sessionView(s);
   const blocks = await deps.guests.listBlocks(BLOCK_LIMIT);
@@ -523,8 +587,32 @@ export async function guestChargeDetail(
           review: p.review,
           reviewedAt: p.reviewedAt,
           error: p.error,
+          rest: rest && {
+            amount: rest.amount,
+            status: rest.status,
+            refunded: rest.refundedAmount,
+          },
+          card: p.stripeCustomerId
+            ? { deadline: p.restDeadline, deletedAt: p.cardDeletedAt }
+            : null,
         }
       : null,
+    agreement:
+      charge.agreementVersion && charge.agreedAt && charge.agreedMaxRest
+        ? {
+            version: charge.agreementVersion,
+            agreedAt: charge.agreedAt,
+            maxRest: charge.agreedMaxRest,
+            text:
+              p &&
+              agreementText(charge.agreementVersion, {
+                network: brand.name,
+                holdAmount: p.holdAmount,
+                maxRest: charge.agreedMaxRest,
+                currency: p.currency,
+              }),
+          }
+        : null,
     session: view && {
       status: view.status,
       open: view.open,

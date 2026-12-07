@@ -36,10 +36,82 @@ export type GuestQuote = {
   mode: SettlementMode;
   limitMultiple: number;
   limitAmount: number;
-  /** The server's lines for the hold, the ceiling and the stop, in English. */
-  wording: { hold: string; ceiling: string; stop: string };
+  /**
+   * The server's lines, in English. `card` comes with every mode from a server that
+   * knows Charge the rest; in that mode `bill` and `later` take the ceiling's place.
+   * An older server sends only the first three.
+   */
+  wording: {
+    hold: string;
+    ceiling: string;
+    stop: string;
+    card?: string | null;
+    bill?: string | null;
+    later?: string | null;
+  };
+  /** What the guest agrees to before the card, in Charge the rest only. */
+  agreement?: GuestAgreement | null;
   /** Minutes the card page stays open. */
   cardPageMinutes: number;
+};
+
+/**
+ * The agreement of Charge the rest (design, Amendment 1, section 4): the sentence next
+ * to the box, the most the later charge can be (minor units) and the days it can come
+ * within. The start sends `version` back, so the server knows which text was agreed.
+ */
+export type GuestAgreement = {
+  version: string;
+  text: string;
+  maxRest: number;
+  days: number;
+  termsUrl: string | null;
+};
+
+/** What the start sends once the box is ticked. */
+export type AgreementGiven = { version: string; agreed: true };
+
+/**
+ * The agreement to send with a start: only in Charge the rest, only for the text the
+ * quote showed, and only once the box is ticked. Null means "send none".
+ */
+export function agreementFor(
+  quote: Pick<GuestQuote, "mode" | "agreement">,
+  ticked: boolean,
+): AgreementGiven | null {
+  if (quote.mode !== "charge_rest" || !quote.agreement || !ticked) return null;
+  return { version: quote.agreement.version, agreed: true };
+}
+
+/** True while "Continue to card" must do nothing: Charge the rest with the box not ticked. */
+export const needsTick = (
+  quote: Pick<GuestQuote, "mode"> | null,
+  ticked: boolean,
+) => quote?.mode === "charge_rest" && !ticked;
+
+/** The second charge of Charge the rest: the part of the bill above the hold. */
+export type RestCharge = {
+  amount: number;
+  status: "pending" | "succeeded" | "failed";
+  charged: number;
+  refunded: number;
+};
+
+/** Both charges of a guest payment; `rest` is null when there is no second charge. */
+export type GuestCharges = {
+  hold: { held: number; charged: number; refunded: number };
+  rest: RestCharge | null;
+};
+
+/**
+ * The part of the bill charged to nobody, with the server's words for the guest. The
+ * reasons of Charge the rest: `rest_refused`, `rest_needs_customer`, `rest_too_late`,
+ * `rest_below_minimum`, `above_limit`, `rest_skipped_dispute`.
+ */
+export type GuestShortfall = {
+  amount: number;
+  reason: string | null;
+  text: string | null;
 };
 
 /** What the guest sees of one charge while it starts. */
@@ -97,6 +169,11 @@ export type GuestSession = {
     authorizedAmount: number;
     capturedAmount: number;
     refundedAmount: number;
+    /** Both charges together. Not sent by a server older than Charge the rest. */
+    totalCharged?: number;
+    totalRefunded?: number;
+    charges?: GuestCharges;
+    shortfall?: GuestShortfall | null;
     sessionCost: number | null;
     settlementMode: SettlementMode | null;
     limitAmount: number | null;
@@ -115,7 +192,65 @@ export type GuestReceipt = Receipt & {
   reference: string;
   settlementMode: SettlementMode | null;
   limitAmount: number | null;
+  /** Both charges and their totals. Not sent by a server older than Charge the rest. */
+  charges?: GuestCharges;
+  totalCharged?: number;
+  totalRefunded?: number;
+  shortfallReason?: string | null;
+  /** The server's words for a shortfall, for the guest. */
+  shortfallText?: string | null;
 };
+
+/**
+ * The money rows of a guest's receipt, each figure as the server sent it: what came
+ * from the hold, the second charge if there is one, and what the card paid in all.
+ * An older server sends no `charges`: the receipt's own `charged` is then the total.
+ */
+export type ReceiptMoney = {
+  fromHold: number;
+  rest: RestCharge | null;
+  total: number;
+  refunded: number;
+  /** The server's words for a shortfall; null when it sent none. */
+  shortfallText: string | null;
+};
+
+export function receiptMoney(
+  r: Pick<
+    GuestReceipt,
+    | "charged"
+    | "refunded"
+    | "charges"
+    | "totalCharged"
+    | "totalRefunded"
+    | "shortfallText"
+  >,
+): ReceiptMoney {
+  return {
+    fromHold: r.charges?.hold.charged ?? r.charged,
+    rest: r.charges?.rest ?? null,
+    total: r.totalCharged ?? r.charged,
+    refunded: r.totalRefunded ?? r.refunded,
+    shortfallText: r.shortfallText?.trim() || null,
+  };
+}
+
+/**
+ * True while a second charge is still on its way: it is `pending`, or the hold was
+ * captured in Charge the rest for a bill above it and the server has said neither a
+ * second charge nor a shortfall yet. The charge's page keeps asking until it is known.
+ */
+export function restOpen(p: GuestSession["payment"]): boolean {
+  if (!p?.charges) return false;
+  if (p.charges.rest) return p.charges.rest.status === "pending";
+  return (
+    p.settlementMode === "charge_rest" &&
+    p.status === "captured" &&
+    p.sessionCost !== null &&
+    p.sessionCost > p.capturedAmount &&
+    !p.shortfall
+  );
+}
 
 export type GuestLink = {
   link: {
@@ -237,6 +372,7 @@ export type Refusal =
   | "blocked"
   | "notSupported"
   | "settings"
+  | "agreement"
   | "cardPage"
   | "noStorage"
   | "notFound"
@@ -270,6 +406,8 @@ export function refusalOf(e: unknown): Refusal {
     case "settings_changed":
     case "mode_not_available":
       return "settings";
+    case "agreement_required":
+      return "agreement";
     case "card_step_failed":
       return "cardPage";
   }

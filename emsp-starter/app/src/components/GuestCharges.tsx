@@ -52,8 +52,11 @@ export function GuestCharges() {
         .filter(Boolean)
         .join(" · "),
       amount:
-        s.payment && s.payment.capturedAmount > 0
-          ? i18n.minor(s.payment.capturedAmount, s.payment.currency)
+        s.payment && (s.payment.totalCharged ?? s.payment.capturedAmount) > 0
+          ? i18n.minor(
+              s.payment.totalCharged ?? s.payment.capturedAmount,
+              s.payment.currency,
+            )
           : undefined,
       open: false,
     }));

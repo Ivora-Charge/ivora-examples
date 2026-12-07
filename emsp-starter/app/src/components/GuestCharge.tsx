@@ -10,6 +10,8 @@ import {
   cardSecondsLeft,
   endKind,
   holdPlaced,
+  receiptMoney,
+  restOpen,
   settled,
   stageOf,
   type DemoCardAction,
@@ -29,7 +31,13 @@ import {
 } from "../lib/guest-api";
 import { openCardStep } from "../lib/guest-card";
 import { forgetStart, recallStart } from "../lib/guest-pending";
-import { currencyName, endText, phaseText } from "../lib/guest-words";
+import {
+  currencyName,
+  endText,
+  holdNote,
+  phaseText,
+  receiptNotes,
+} from "../lib/guest-words";
 import { fontSize, radius, space, type, useScale, useTheme } from "../theme";
 import { Button } from "./Controls";
 import { KeepLink } from "./KeepLink";
@@ -127,11 +135,23 @@ export function GuestCharge({
     }
   }, [returned, onReturnSeen, confirm]);
 
+  // A receipt is read again while its second charge (Charge the rest) is still on its
+  // way, or is behind what the payment now says, so the page ends on both charges.
+  const payRest = session?.payment?.charges?.rest?.status ?? null;
+  const receiptRest = receipt?.charges?.rest?.status ?? null;
+  const restWaits =
+    !!receipt?.charges &&
+    (receiptRest === "pending" ||
+      payRest !== receiptRest ||
+      restOpen(session?.payment ?? null));
   const final =
     problem === "notFound" ||
     problem === "gone" ||
     problem === "expired" ||
-    (session !== null && settled(session) && (!session.receipt || !!receipt));
+    (session !== null &&
+      settled(session) &&
+      !restOpen(session.payment) &&
+      (!session.receipt || (!!receipt && !restWaits)));
   useEffect(() => {
     void refresh();
     if (final) return;
@@ -142,7 +162,7 @@ export function GuestCharge({
   // The receipt, once the operator's bill is in.
   const hasReceipt = session?.receipt === true;
   useEffect(() => {
-    if (!hasReceipt || receipt) return;
+    if (!hasReceipt || (receipt && !restWaits)) return;
     let live = true;
     getGuestReceipt(id, link).then(
       (r) => live && setReceipt(r),
@@ -151,7 +171,7 @@ export function GuestCharge({
     return () => {
       live = false;
     };
-  }, [hasReceipt, receipt, id, link, now]);
+  }, [hasReceipt, receipt, restWaits, id, link, now]);
 
   const stage = session ? stageOf(session.charge, session, checking) : null;
   // A second's tick while the card page counts down.
@@ -577,15 +597,11 @@ export function GuestCharge({
             <LiveReadout live={session.live} now={now} />
           )}
           {pay && !over && (
-            <Text style={small} testID="guest-hold-note">
-              {pay.settlementMode === "charge_rest" && pay.limitAmount
-                ? t("guest.limitLine", {
-                    amount: money(pay.authorizedAmount || pay.holdAmount),
-                    limit: money(pay.limitAmount),
-                  })
-                : t("guest.holdLine", {
-                    amount: money(pay.authorizedAmount || pay.holdAmount),
-                  })}
+            <Text
+              style={holdNote(pay, session.cost).above ? medium : small}
+              testID="guest-hold-note"
+            >
+              {holdNote(pay, session.cost).text}
             </Text>
           )}
           {why && (
@@ -632,12 +648,13 @@ export function GuestCharge({
       {receipt && (
         <>
           <Notice kind="info">{t("guest.receipt.note")}</Notice>
-          <ReceiptDetails receipt={receipt} />
-          {receipt.shortfall ? (
+          <ReceiptDetails
+            receipt={receipt}
+            guest={{ ...receiptMoney(receipt), ...receiptNotes(receipt) }}
+          />
+          {receiptNotes(receipt).shortfall ? (
             <Notice kind="warning" testID="guest-above-hold">
-              {t("guest.receipt.above", {
-                amount: i18n.minor(receipt.charged, receipt.currency),
-              })}
+              {receiptNotes(receipt).shortfall}
             </Notice>
           ) : null}
           {mail && (

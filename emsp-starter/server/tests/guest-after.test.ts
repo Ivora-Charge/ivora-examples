@@ -1384,8 +1384,12 @@ describe("admin support behind role checks", () => {
     );
     expect(report.days[0].borneAmount).toBe(500);
     const [head, row] = reconciliationCsv(report, new Map()).split("\r\n");
-    expect(head.endsWith(",guest_shortfall_borne")).toBe(true);
-    expect(row.endsWith(",5.00")).toBe(true);
+    expect(
+      head.endsWith(
+        ",guest_shortfall_borne,second_charge,second_charge_refunded",
+      ),
+    ).toBe(true);
+    expect(row.endsWith(",5.00,0.00,0.00")).toBe(true);
   });
 });
 
@@ -1435,7 +1439,7 @@ describe("Settings", () => {
     ).toBe(false);
   });
 
-  it("N7: Charge the rest is shown as not available in this version, and cannot be saved", async () => {
+  it("Charge the rest can be chosen and saved, now that its second charge is built", async () => {
     signIn("admin");
     const { summary } = await settingsAction({}, form());
     const html = renderToStaticMarkup(
@@ -1444,14 +1448,12 @@ describe("Settings", () => {
         onSend: async () => {},
       }),
     );
-    expect(html).toContain(
-      "Not available in this version: the second charge is not built yet.",
-    );
+    expect(html).not.toContain("Not available in this version");
+    // It says what a deployment must set for it.
+    expect(html).toContain("GUEST_TERMS_URL");
     const radios = html.match(/<input type="radio"[^>]*>/g)!;
     expect(radios).toHaveLength(3);
-    expect(radios.filter((r) => r.includes("disabled"))).toEqual([
-      expect.stringContaining('value="charge_rest"'),
-    ]);
+    expect(radios.filter((r) => r.includes("disabled"))).toEqual([]);
     // N4: Stop at the hold can be saved from the first charge, and says what A7 does.
     expect(html).toContain("Available from the first charge.");
     expect(
@@ -1461,11 +1463,11 @@ describe("Settings", () => {
         limitMultiple: "3",
         confirmed: "charge_rest",
       }),
-    ).toMatchObject({ ok: false, code: "mode_not_available" });
-    expect(guests.settings.settlementMode).toBe("stop_at_hold");
+    ).toMatchObject({ ok: true });
+    expect(guests.settings.settlementMode).toBe("charge_rest");
   });
 
-  it("selects nothing while no mode is saved", async () => {
+  it("preselects Charge the rest while no mode is saved, and saves nothing by itself", async () => {
     guests.settings = { ...guests.settings, settlementMode: null };
     signIn("admin");
     const { summary } = await settingsAction({}, form());
@@ -1475,7 +1477,11 @@ describe("Settings", () => {
         onSend: async () => {},
       }),
     );
-    expect(html).not.toContain("checked");
-    expect(html).toMatch(/<button class="btn" type="submit" disabled="">/);
+    const radios = html.match(/<input type="radio"[^>]*>/g)!;
+    expect(radios.filter((r) => r.includes("checked"))).toEqual([
+      expect.stringContaining('value="charge_rest"'),
+    ]);
+    // Preselected is not saved: guest charging stays off until the operator saves.
+    expect(guests.settings.settlementMode).toBeNull();
   });
 });

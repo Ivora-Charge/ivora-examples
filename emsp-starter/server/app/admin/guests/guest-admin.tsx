@@ -63,6 +63,28 @@ export function ChargeFacts({ d }: { d: GuestChargeDetail }) {
     ["Charged", p ? amount(d.charged, d.currency) : null],
     ["Refunded", p ? amount(p.refunded, d.currency) : null],
     [
+      "Second charge",
+      p?.rest
+        ? `${amount(p.rest.amount, d.currency)}, ${p.rest.status === "succeeded" ? "paid" : p.rest.status === "failed" ? "not paid" : "waiting for Stripe's answer"}${p.rest.refunded ? `, ${amount(p.rest.refunded, d.currency)} refunded` : ""}`
+        : null,
+    ],
+    [
+      "Saved card",
+      p?.card
+        ? p.card.deletedAt
+          ? `Deleted ${utc(p.card.deletedAt)}`
+          : p.card.deadline
+            ? `Kept at most until ${utc(p.card.deadline)}`
+            : "Saved"
+        : null,
+    ],
+    [
+      "Agreement",
+      d.agreement
+        ? `${d.agreement.version}, ticked ${utc(d.agreement.agreedAt)}, at most ${amount(d.agreement.maxRest, d.currency)}${d.agreement.text ? `: "${d.agreement.text}"` : ""}`
+        : null,
+    ],
+    [
       "Not charged",
       p?.shortfallAmount
         ? `${amount(p.shortfallAmount, d.currency)}${p.shortfallReason ? `: ${SHORTFALL_TEXT[p.shortfallReason]}` : ""}`

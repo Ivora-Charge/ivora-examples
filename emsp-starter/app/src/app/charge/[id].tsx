@@ -26,6 +26,8 @@ import {
 import { openCardStep } from "../../lib/guest-card";
 import { rememberStart } from "../../lib/guest-pending";
 import {
+  agreementFor,
+  needsTick,
   refusalOf,
   typedEmail,
   type GuestQuote,
@@ -101,6 +103,13 @@ export default function ConfirmCharge() {
   const [refusal, setRefusal] = useState<Refusal | null>(null);
   const [email, setEmail] = useState("");
   const [emailBad, setEmailBad] = useState(false);
+  // Charge the rest: the agreement's box, never ticked for the guest, and whether
+  // "Continue to card" was pressed (or the server asked) without it.
+  const [agreed, setAgreed] = useState(false);
+  const [tickAsked, setTickAsked] = useState(false);
+  // Read the quote again, keeping what the server just refused on screen.
+  const [quoteRound, setQuoteRound] = useState(0);
+  const keepRefusal = useRef(false);
   const [openCharge, setOpenCharge] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -197,12 +206,19 @@ export default function ConfirmCharge() {
 
   const choice = options.find((o) => o.key === picked);
 
-  // A guest's quote: the price, hold and terms, read before any card page.
+  // A guest's quote: the price, hold and terms, read before any card page. It is read
+  // again when the server says the terms changed; any new quote starts with the
+  // agreement's box not ticked, since its text or amounts may differ.
   useEffect(() => {
     if (!guest || !choice) return;
     let live = true;
     setGuestQuote(null);
-    setRefusal(null);
+    setAgreed(false);
+    if (keepRefusal.current) keepRefusal.current = false;
+    else {
+      setRefusal(null);
+      setTickAsked(false);
+    }
     getGuestQuote(id, choice.evseUid, choice.connectorId).then(
       (q) => live && setGuestQuote(q),
       (e: unknown) => live && setRefusal(refusalOf(e)),
@@ -210,7 +226,7 @@ export default function ConfirmCharge() {
     return () => {
       live = false;
     };
-  }, [guest, id, choice?.evseUid, choice?.connectorId]);
+  }, [guest, id, choice?.evseUid, choice?.connectorId, quoteRound]);
 
   useEffect(() => {
     if (!token || !choice) return;
@@ -295,6 +311,12 @@ export default function ConfirmCharge() {
    */
   const startAsGuest = async () => {
     if (!choice || !guestQuote) return;
+    // Charge the rest: nothing is sent before the box is ticked.
+    if (needsTick(guestQuote, agreed)) return setTickAsked(true);
+    const agreement = agreementFor(guestQuote, agreed);
+    // The mode without its agreement (a server that sent none): nothing to agree to.
+    if (guestQuote.mode === "charge_rest" && !agreement)
+      return setRefusal("failed");
     const typed = typedEmail(email);
     setEmailBad(typed === null);
     if (typed === null) return;
@@ -312,6 +334,7 @@ export default function ConfirmCharge() {
         ...(typed ? { email: typed } : {}),
         mode: guestQuote.mode,
         limitMultiple: guestQuote.limitMultiple,
+        ...(agreement ? { agreement } : {}),
       };
       const used = request.id;
       const res = await request.send(
@@ -335,7 +358,15 @@ export default function ConfirmCharge() {
           },
         });
     } catch (e) {
-      setRefusal(refusalOf(e));
+      const why = refusalOf(e);
+      setRefusal(why);
+      // The settings or the agreement's text moved, or the server has no agreement
+      // for this start: show the terms as they are now, with the box not ticked.
+      if (why === "settings" || why === "agreement") {
+        keepRefusal.current = true;
+        setTickAsked(why === "agreement");
+        setQuoteRound((n) => n + 1);
+      }
     } finally {
       // On the web the page is gone once Stripe's has opened: stay busy until then.
       if (!left) setBusy(false);
@@ -639,6 +670,12 @@ export default function ConfirmCharge() {
             quote={guestQuote}
             busy={busy}
             onContinue={() => void startAsGuest()}
+            agreed={agreed}
+            onAgreed={(ticked) => {
+              setAgreed(ticked);
+              if (ticked) setTickAsked(false);
+            }}
+            asked={tickAsked}
           />
         ))}
       {!guest && quote && quote.holdAmount === null && (

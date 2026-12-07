@@ -45,6 +45,28 @@ export function ceilingWording(holdAmount: number, currency: string): string {
   return `You pay the operator's bill for this session, never more than ${formatMinorAmount(holdAmount, currency)}. The rest is released.`;
 }
 
+/** The "Card" line of the two modes that save no card. */
+export const CARD_NOT_SAVED = "Your card is not saved.";
+
+/**
+ * The rows of Charge the rest before the card (Amendment 1, section 4), in place of the
+ * Ceiling and Card rows: the bill, the later charge and the saved card. The agreement
+ * itself is in lib/guests/agreement.ts.
+ */
+export function restWording(
+  holdAmount: number,
+  limitAmount: number,
+  currency: string,
+): { bill: string; later: string; card: string } {
+  const hold = formatMinorAmount(holdAmount, currency);
+  const limit = formatMinorAmount(limitAmount, currency);
+  return {
+    bill: `You pay the operator's bill for this session. Up to ${hold} it comes from the hold, and the rest of the hold is released.`,
+    later: `If the bill is higher, we charge the amount above ${hold} to the same card when the bill arrives, usually within minutes. In total you pay never more than ${limit} for this session.`,
+    card: "Stripe saves your card for this network until this charge is settled, at most 7 days from now. Then it is deleted. It is used for nothing else.",
+  };
+}
+
 /** What a mode means for the Settings screen, and whether it can be saved now. */
 export type ModeOption = {
   mode: SettlementMode;
@@ -60,7 +82,8 @@ export type ModeOption = {
  *   charge, before any session has reported a cost, and the screen says that sessions
  *   without a reported cost are stopped on the estimate. Under (ii) it is not offered
  *   while no session of the last 30 days reported its cost, and the screen says why.
- * - **Charge the rest**: not available while its second charge is not built.
+ * - **Charge the rest**: available now that its second charge is built
+ *   (REST_CHARGE_BUILT); it says what a deployment must set for it.
  * - **Cover the rest**: always.
  *
  * `operatorsReporting`: how many operators had a session that reported its cost before
@@ -91,7 +114,11 @@ export function modeOptions(
   return [
     stop,
     REST_CHARGE_BUILT
-      ? { mode: "charge_rest", available: true, note: "" }
+      ? {
+          mode: "charge_rest",
+          available: true,
+          note: "Needs your terms page (GUEST_TERMS_URL), which Stripe's card page links to: it must describe the later charge and the saved card.",
+        }
       : {
           mode: "charge_rest",
           available: false,

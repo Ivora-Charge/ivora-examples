@@ -1,14 +1,19 @@
-import { ApiError } from "./api";
-import type { CommandView, Receipt } from "./charging";
+import { createI18n } from "../i18n/core";
+import en from "../i18n/en.json";
+import { ApiError, DEMO_STATUS } from "./api";
+import type { CommandView, Receipt, StopCode } from "./charging";
 import { DEMO_HOLD, type DemoCharging } from "./demo-charge";
 import type {
   DemoCardAction,
+  GuestCharges,
   GuestChargeView,
   GuestLink,
   GuestQuote,
   GuestReceipt,
   GuestSession,
+  GuestShortfall,
   GuestStarted,
+  SettlementMode,
 } from "./guest";
 import type { GuestStartInput } from "./guest-api";
 import type { LocationDetail } from "./types";
@@ -22,12 +27,27 @@ import type { LocationDetail } from "./types";
  *
  * Like the server, a card page lasts ten minutes, three declines close it, and one
  * guest has one open charge at a time.
+ *
+ * The settlement mode is Stop at the hold everywhere but at one sample place
+ * (DEMO_REST_LOCATION), which shows Charge the rest: the agreement's box before the
+ * card step, a session that may cost more than the hold, and a receipt with two
+ * charges. Its session is stopped when the cost reaches the session limit.
  */
 export const DEMO_CARD_PAGE_MS = 10 * 60_000;
 export const DEMO_DECLINES = 3;
 /** "Held, starting" is shown for this long before the charger "accepts". */
 export const DEMO_STARTING_MS = 1500;
 const DEMO_LIMIT_MULTIPLE = 3;
+const DEMO_LIMIT = DEMO_HOLD * DEMO_LIMIT_MULTIPLE;
+/** "Ring Road Services East" of the sample data: the place that shows Charge the rest. */
+export const DEMO_REST_LOCATION =
+  "WyJkZW1vLW1vY2stY3BvIiwiWloiLCJNQ0siLCJMT0MxMSJd";
+export const DEMO_AGREEMENT_VERSION = "demo-1";
+const DEMO_REST_DAYS = 7;
+
+/** The mode a sample place shows. */
+export const demoModeOf = (locationId: string): SettlementMode =>
+  locationId === DEMO_REST_LOCATION ? "charge_rest" : "stop_at_hold";
 const DEMO_LINK_TOKEN = "demo-link-token-0000000000000000000";
 const REPORTS_PER_CHARGE = 3;
 
@@ -43,7 +63,16 @@ type G = {
   linkOff: boolean;
   linkVersion: number;
   reports: number;
+  /** Charge the rest: this demo stopped the session at its limit. */
+  limitStop: boolean;
 };
+
+/**
+ * The demo's own lines are English, as a server's are (its wording and its agreement
+ * are not translated): the app shows them as they come.
+ */
+const i18n = createI18n("en", en);
+const { t } = i18n;
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
@@ -92,8 +121,74 @@ export function createDemoGuest(
   const command = (g: G): CommandView | null =>
     g.demoId ? demo.charge(g.demoId).command : null;
 
+  const rest = (g: G) => demoModeOf(g.input.locationId) === "charge_rest";
+
+  /** Charge the rest: a session whose cost has reached the limit is stopped. */
+  const atLimit = (g: G) => {
+    if (!g.demoId || !rest(g)) return;
+    const s = demo.session(g.demoId).session;
+    if (s?.open && (s.cost?.amount ?? 0) >= DEMO_LIMIT) {
+      demo.stop(g.demoId);
+      g.limitStop = true;
+    }
+  };
+
+  /**
+   * The mode's part of a payment: both charges, their totals and a shortfall. In
+   * Charge the rest the bill above the hold is "charged" once more at once, up to the
+   * limit; anything above the limit is charged to nobody (`above_limit`).
+   */
+  function money(
+    g: G,
+    p: { capturedAmount: number; authorizedAmount: number },
+    currency: string,
+    cost: number | null,
+  ): {
+    totalCharged: number;
+    totalRefunded: number;
+    charges: GuestCharges;
+    shortfall: GuestShortfall | null;
+    stopCode: StopCode | undefined;
+  } {
+    const hold = {
+      held: p.authorizedAmount,
+      charged: p.capturedAmount,
+      refunded: 0,
+    };
+    if (!rest(g) || cost === null || cost <= DEMO_HOLD)
+      return {
+        totalCharged: p.capturedAmount,
+        totalRefunded: 0,
+        charges: { hold, rest: null },
+        shortfall: null,
+        stopCode: undefined,
+      };
+    const amount = Math.min(cost, DEMO_LIMIT) - DEMO_HOLD;
+    const unpaid = cost - DEMO_LIMIT;
+    return {
+      totalCharged: p.capturedAmount + amount,
+      totalRefunded: 0,
+      charges: {
+        hold,
+        rest: { amount, status: "succeeded", charged: amount, refunded: 0 },
+      },
+      shortfall:
+        unpaid > 0
+          ? {
+              amount: unpaid,
+              reason: "above_limit",
+              text: t("guest.demoRest.aboveLimit", {
+                amount: i18n.minor(unpaid, currency),
+              }),
+            }
+          : null,
+      stopCode: g.limitStop ? "session_limit_reached" : undefined,
+    };
+  }
+
   function view(g: G): GuestChargeView {
     age(g);
+    atLimit(g);
     const started = g.demoId !== null;
     const starting =
       started &&
@@ -128,8 +223,8 @@ export function createDemoGuest(
         status: pay ? pay.status : g.endReason ? "failed" : "pending",
         holdAmount: DEMO_HOLD,
         currency,
-        settlementMode: "stop_at_hold",
-        limitAmount: DEMO_HOLD * DEMO_LIMIT_MULTIPLE,
+        settlementMode: demoModeOf(g.input.locationId),
+        limitAmount: DEMO_LIMIT,
       },
     };
   }
@@ -168,6 +263,46 @@ export function createDemoGuest(
     }
   };
 
+  /** The mode's part of a quote: in Charge the rest, its lines and the agreement. */
+  function terms(
+    locationId: string,
+    currency: string,
+  ): Pick<GuestQuote, "mode" | "wording" | "agreement"> {
+    if (demoModeOf(locationId) !== "charge_rest")
+      return {
+        mode: "stop_at_hold",
+        wording: { hold: "", ceiling: "", stop: "" },
+        agreement: null,
+      };
+    const amount = i18n.minor(DEMO_HOLD, currency);
+    const limit = i18n.minor(DEMO_LIMIT, currency);
+    const days = i18n.number(DEMO_REST_DAYS);
+    const bill = t("guest.demoRest.bill", { amount });
+    return {
+      mode: "charge_rest",
+      wording: {
+        hold: "",
+        ceiling: bill,
+        stop: "",
+        bill,
+        later: t("guest.demoRest.later", { amount, limit }),
+        card: t("guest.demoRest.card", { days }),
+      },
+      agreement: {
+        version: DEMO_AGREEMENT_VERSION,
+        text: t("guest.demoRest.agreement", {
+          network: DEMO_STATUS.name,
+          amount,
+          max: i18n.minor(DEMO_LIMIT - DEMO_HOLD, currency),
+          days,
+        }),
+        maxRest: DEMO_LIMIT - DEMO_HOLD,
+        days: DEMO_REST_DAYS,
+        termsUrl: null,
+      },
+    };
+  }
+
   return {
     ensure: () => Promise.resolve(),
 
@@ -199,11 +334,10 @@ export function createDemoGuest(
           maxPrice: null,
           pricedAt: iso(now()),
           holdAmount: DEMO_HOLD,
-          mode: "stop_at_hold",
           limitMultiple: DEMO_LIMIT_MULTIPLE,
-          limitAmount: DEMO_HOLD * DEMO_LIMIT_MULTIPLE,
-          wording: { hold: "", ceiling: "", stop: "" },
+          limitAmount: DEMO_LIMIT,
           cardPageMinutes: DEMO_CARD_PAGE_MS / 60_000,
+          ...terms(locationId, connector.price.currency),
         };
       }),
 
@@ -223,6 +357,32 @@ export function createDemoGuest(
         const busy = open();
         if (busy) return { state: "busy", charge: view(busy), cardStep: null };
         locationOf(input.locationId);
+        // As the server: the mode the guest was shown must be the one in force, and
+        // Charge the rest starts only with the agreement that was shown, ticked.
+        const mode = demoModeOf(input.locationId);
+        if (input.mode !== mode)
+          throw new ApiError(
+            "http_409",
+            "The terms changed.",
+            undefined,
+            "settings_changed",
+          );
+        if (mode === "charge_rest") {
+          if (input.agreement?.agreed !== true)
+            throw new ApiError(
+              "invalid",
+              "Agree to the later charge first.",
+              undefined,
+              "agreement_required",
+            );
+          if (input.agreement.version !== DEMO_AGREEMENT_VERSION)
+            throw new ApiError(
+              "http_409",
+              "The terms changed.",
+              undefined,
+              "settings_changed",
+            );
+        }
         const g: G = {
           id: `demo-guest-${now().toString(36)}-${++seq}`,
           input,
@@ -235,6 +395,7 @@ export function createDemoGuest(
           linkOff: false,
           linkVersion: 1,
           reports: 0,
+          limitStop: false,
         };
         charges.unshift(g);
         return {
@@ -296,6 +457,7 @@ export function createDemoGuest(
         const s = g.demoId ? demo.session(g.demoId) : null;
         const running = v.state === "started" && s;
         const p = s?.payment ?? null;
+        const m = p && money(g, p, p.currency, p.sessionCost);
         return {
           charge: v,
           via: "device",
@@ -316,16 +478,20 @@ export function createDemoGuest(
             authorizedAmount: p.authorizedAmount,
             capturedAmount: p.capturedAmount,
             refundedAmount: p.refundedAmount,
+            totalCharged: m!.totalCharged,
+            totalRefunded: m!.totalRefunded,
+            charges: m!.charges,
+            shortfall: m!.shortfall,
             sessionCost: p.sessionCost,
-            settlementMode: "stop_at_hold",
-            limitAmount: DEMO_HOLD * DEMO_LIMIT_MULTIPLE,
-            stopCode: p.stopCode,
+            settlementMode: demoModeOf(g.input.locationId),
+            limitAmount: DEMO_LIMIT,
+            stopCode: m!.stopCode ?? p.stopCode,
             underReview: p.underReview,
             demo: true,
           },
           stop: {
             allowed: !!running && s.session?.open === true,
-            requested: p?.stopCode ?? null,
+            requested: m?.stopCode ?? p?.stopCode ?? null,
           },
           receipt: !!running && s.session?.open === false,
           place: placeOf(locationOf(g.input.locationId)),
@@ -351,11 +517,29 @@ export function createDemoGuest(
         } catch {
           throw new ApiError("http_409", "Not ready.", undefined, "not_ready");
         }
+        const m = money(
+          g,
+          { capturedAmount: r.charged, authorizedAmount: r.held },
+          r.currency,
+          r.sessionCost.amount,
+        );
         return {
           ...r,
+          // In Charge the rest only the part above the limit is charged to nobody.
+          ...(rest(g)
+            ? {
+                shortfall: m.shortfall?.amount ?? null,
+                shortfallReason: m.shortfall?.reason ?? null,
+                shortfallText: m.shortfall?.text ?? null,
+                stopCode: m.stopCode ?? r.stopCode,
+              }
+            : {}),
           reference: demoReference(g.id),
-          settlementMode: "stop_at_hold",
-          limitAmount: DEMO_HOLD * DEMO_LIMIT_MULTIPLE,
+          settlementMode: demoModeOf(g.input.locationId),
+          limitAmount: DEMO_LIMIT,
+          charges: m.charges,
+          totalCharged: m.totalCharged,
+          totalRefunded: m.totalRefunded,
         };
       }),
 

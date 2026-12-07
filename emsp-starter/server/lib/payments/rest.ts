@@ -1,0 +1,1124 @@
+import "server-only";
+import { isDemo } from "@/lib/server/demo";
+import { logText } from "@/lib/server/log-error";
+import { placeName } from "./card-step";
+import type { PaymentDeps } from "./registry";
+import {
+  audit,
+  blockGuestCard,
+  holdKey,
+  nowOf,
+  sendReceipt,
+  sessionReportedCost,
+} from "./settle";
+import {
+  PAYMENT_STATUSES,
+  type ChargeKind,
+  type Payment,
+  type PaymentPatch,
+  type Refund,
+  type RestCharge,
+  type ReviewReason,
+  type ShortfallReason,
+} from "./store";
+import { StripeError, StripeUnknownError, type PaymentIntent } from "./stripe";
+
+/**
+ * The second charge of Charge the rest (design/guest-charging/AMENDMENT-1.md, sections
+ * 2, 5, 6 and 12, with N2, N3 and N5 of "To be settled in build").
+ *
+ * When a guest payment in that mode is captured from a bill above its hold, the amount
+ * above the hold, `min(bill, limit) − hold`, is charged once to the card the card step
+ * saved. `finishRest` is the one function that takes a payment from wherever it is to
+ * the end of that, and then deletes the saved card. The CDR's settlement, the Stripe
+ * webhook and the payment sweep all call it, at once or again: every step is a
+ * compare-and-swap, and every Stripe write has its own idempotency key.
+ *
+ * The rules:
+ *
+ * - **At most one second charge per payment.** A row is reserved for it before Stripe
+ *   is asked (`emsp_payment_rest_charges`, unique on the payment). A retry, a second
+ *   CDR, or a race between the listener, the sweep and the webhook finds that row.
+ * - It is made only for a captured payment whose bill is in the hold's currency, that
+ *   is not disputed and not under review for another reason, before its deadline, and
+ *   never for more than the guest agreed to.
+ * - An amount under Stripe's minimum is not sent (`rest_below_minimum`); Stripe's own
+ *   `amount_too_small` ends the same way.
+ * - **Only the bank's answer is a refusal**: a card error ends it (`rest_refused`, or
+ *   `rest_needs_customer` for `authentication_required`). No answer, a rate limit or
+ *   any other Stripe error leaves the row `pending`, and the sweep sends the same
+ *   request again with the same key (`emsp:<command>:rest`). Once that key may have
+ *   expired at Stripe, the Customer's PaymentIntents are looked up first, and one found
+ *   with `kind: rest` and this `payment_id` gives the result: a second one is never sent.
+ * - **A failed second charge is cancelled** (`emsp:<command>:rest-cancel`) before the
+ *   card is deleted. A cancel with no answer is retried, and the card stays until it is
+ *   known. A cancel refused because the PaymentIntent succeeded after all is recorded
+ *   as money received.
+ * - **Nothing is sent after the deadline.** A row still `pending` then is looked up
+ *   once on Stripe: one that succeeded is recorded; otherwise any PaymentIntent found
+ *   is cancelled and the row is set `failed` (`rest_too_late`, review
+ *   `rest_not_charged`), also when the lookup got no answer. At the deadline the card
+ *   is always deleted; a cancel that got no answer is retried afterwards (N2).
+ * - **A success that comes late** (Stripe reports the money as received after the row
+ *   was set `failed`) is recorded: the row becomes `succeeded`, the shortfall is taken
+ *   back, and the payment goes to review as `rest_late_success`. It is never charged
+ *   again and never refunded automatically (N3).
+ * - **A dispute before the second charge** skips it (`rest_skipped_dispute`) and the
+ *   card is deleted at once (N5).
+ * - The saved card and its Customer are deleted as soon as the payment can take no
+ *   second charge, and never kept past the deadline.
+ *
+ * Demo mode charges nothing: its second charge is marked as made, with no card.
+ */
+
+/**
+ * Stripe's minimum charge, in minor units, for the currencies we know it for. It
+ * depends on the Stripe account's settlement currency, so this table can be wrong:
+ * Stripe's own `amount_too_small` is handled the same way. A currency not listed is
+ * sent, and Stripe decides.
+ */
+export const REST_MINIMUMS: Readonly<Record<string, number>> = {
+  EUR: 50,
+  USD: 50,
+  GBP: 30,
+  CHF: 50,
+  CAD: 50,
+  AUD: 50,
+  NZD: 50,
+  DKK: 250,
+  NOK: 300,
+  SEK: 300,
+  PLN: 200,
+  CZK: 1500,
+  HUF: 17500,
+  RON: 200,
+  JPY: 50,
+};
+
+export const restMinimum = (currency: string): number =>
+  REST_MINIMUMS[currency.toUpperCase()] ?? 0;
+
+/**
+ * How long after a second charge was reserved its idempotency key is surely still held
+ * by Stripe (it keeps keys at least 24 hours). After that the sweep looks the
+ * PaymentIntent up before it sends anything.
+ */
+export const REST_KEY_SAFE_MS = 23 * 60 * 60_000;
+
+/** The amount above the hold a Charge the rest payment would charge: 0 when none. */
+export function restAmount(
+  p: Pick<
+    Payment,
+    | "settlementMode"
+    | "cdrAmount"
+    | "cdrCurrency"
+    | "currency"
+    | "limitAmount"
+    | "holdAmount"
+  >,
+): number {
+  if (
+    p.settlementMode !== "charge_rest" ||
+    p.cdrAmount === null ||
+    p.limitAmount === null ||
+    p.cdrCurrency !== p.currency
+  )
+    return 0;
+  return Math.max(0, Math.min(p.cdrAmount, p.limitAmount) - p.holdAmount);
+}
+
+/** The part of the bill above the session limit, which the operator always bears. */
+export const aboveLimit = (
+  p: Pick<Payment, "cdrAmount" | "limitAmount">,
+): number =>
+  p.cdrAmount !== null && p.limitAmount !== null
+    ? Math.max(0, p.cdrAmount - p.limitAmount)
+    : 0;
+
+/** The shortfall reasons that say no second charge is to come for a payment. */
+const DECIDED: readonly (ShortfallReason | null)[] = [
+  "above_hold",
+  "above_hold_unreported",
+  "covered",
+  "rest_refused",
+  "rest_needs_customer",
+  "rest_too_late",
+  "rest_below_minimum",
+  "rest_skipped_dispute",
+  "hold_expired",
+];
+
+export type RestPlan =
+  /** Nothing above the hold to charge (or not a Charge the rest payment). */
+  | { kind: "none" }
+  /** A second charge of `amount`. */
+  | { kind: "charge"; amount: number }
+  /**
+   * The bill is above the hold and no second charge is made:
+   *
+   * - `dispute`: the payment is disputed (N5);
+   * - `review`: it is under review for another reason;
+   * - `deadline`: the deadline has passed (or none is recorded);
+   * - `no_card`: no saved card to charge;
+   * - `no_agreement`: no agreement on record for the charge;
+   * - `minimum`: the amount is under Stripe's minimum.
+   */
+  | {
+      kind: "skip";
+      why:
+        | "dispute"
+        | "review"
+        | "deadline"
+        | "no_card"
+        | "no_agreement"
+        | "minimum";
+    };
+
+/**
+ * What to do about the part of a bill above the hold. `p` is the payment as captured
+ * (its CDR amount and currency on it); `review` the review it is, or is about to be,
+ * under.
+ */
+export function planRest(
+  p: Payment,
+  ctx: {
+    now: Date;
+    review: ReviewReason | null;
+    /** The maximum the guest agreed to (`agreed_max_rest`); null without a record. */
+    agreedMaxRest: number | null;
+  },
+): RestPlan {
+  const rest = restAmount(p);
+  if (rest <= 0) return { kind: "none" };
+  if (p.holdDisputedAt || ctx.review === "dispute")
+    return { kind: "skip", why: "dispute" };
+  if (ctx.review) return { kind: "skip", why: "review" };
+  if (ctx.agreedMaxRest === null || ctx.agreedMaxRest <= 0)
+    return { kind: "skip", why: "no_agreement" };
+  if (!isDemo()) {
+    if (!p.restDeadline || Date.parse(p.restDeadline) <= ctx.now.getTime())
+      return { kind: "skip", why: "deadline" };
+    if (!p.stripeCustomerId || !p.paymentMethodId || p.cardDeletedAt)
+      return { kind: "skip", why: "no_card" };
+  }
+  // Never more than the guest agreed to.
+  const amount = Math.min(rest, ctx.agreedMaxRest);
+  if (amount < restMinimum(p.currency)) return { kind: "skip", why: "minimum" };
+  return { kind: "charge", amount };
+}
+
+/** The agreed maximum of a payment's charge; null without a record of the agreement. */
+export async function agreedMaxRest(
+  p: Payment,
+  deps: PaymentDeps,
+): Promise<number | null> {
+  const charge = await deps.guests?.getChargeById(p.commandId);
+  return charge?.agreementVersion && charge.agreedAt
+    ? charge.agreedMaxRest
+    : null;
+}
+
+/**
+ * The shortfall a skipped second charge leaves, for every reason but `review` (whose
+ * reason depends on the session: lib/payments/settle.ts): the whole part of the bill
+ * above the hold, the reason, and the review where the amendment's table has one.
+ */
+export function skipShortfall(
+  p: Pick<Payment, "holdAmount">,
+  bill: number,
+  why: Exclude<Extract<RestPlan, { kind: "skip" }>["why"], "review">,
+): {
+  shortfallAmount: number;
+  shortfallReason: ShortfallReason;
+  review: ReviewReason | null;
+} {
+  const shortfallAmount = bill - p.holdAmount;
+  if (why === "dispute")
+    // The payment is under review as disputed already.
+    return {
+      shortfallAmount,
+      shortfallReason: "rest_skipped_dispute",
+      review: null,
+    };
+  if (why === "minimum")
+    return {
+      shortfallAmount,
+      shortfallReason: "rest_below_minimum",
+      review: null,
+    };
+  return {
+    shortfallAmount,
+    shortfallReason: "rest_too_late",
+    review: "rest_not_charged",
+  };
+}
+
+/** The shortfall once the second charge is paid: only what is above the limit. */
+const paidShortfall = (p: Payment): PaymentPatch => {
+  const over = aboveLimit(p);
+  return {
+    shortfallAmount: over || null,
+    shortfallReason: over ? "above_limit" : null,
+  };
+};
+
+const metadataOf = (p: Payment) => ({
+  payment_id: p.id,
+  command_id: p.commandId,
+  kind: "rest",
+});
+
+/** True when a PaymentIntent is this payment's second charge, by what we put on it. */
+export const isRestIntentOf = (pi: PaymentIntent, p: Payment): boolean =>
+  pi.metadata?.kind === "rest" &&
+  pi.metadata?.payment_id === p.id &&
+  pi.metadata?.command_id === p.commandId;
+
+async function fresh(p: Payment, deps: PaymentDeps): Promise<Payment> {
+  return (await deps.payments.get(p.id)) ?? p;
+}
+
+/**
+ * Looks on Stripe for the payment's second charge: the PaymentIntents of its Customer
+ * with `kind: rest` and this `payment_id`. Any other PaymentIntent of the Customer (the
+ * hold's) is ignored. "unknown" when Stripe does not answer or cannot be asked.
+ */
+export async function findRestIntent(
+  p: Payment,
+  rest: RestCharge,
+  deps: PaymentDeps,
+): Promise<PaymentIntent | null | "unknown"> {
+  if (!deps.stripe) return "unknown";
+  try {
+    if (rest.paymentIntentId) {
+      const pi = await deps.stripe.getPaymentIntent(rest.paymentIntentId);
+      return isRestIntentOf(pi, p) ? pi : "unknown";
+    }
+    if (!p.stripeCustomerId) return "unknown";
+    const mine = (
+      await deps.stripe.listCustomerIntents(p.stripeCustomerId)
+    ).filter((pi) => isRestIntentOf(pi, p));
+    // One at most, by the idempotency key. Should there be more, a paid one counts.
+    return (
+      mine.find((pi) => pi.status === "succeeded") ??
+      mine.find((pi) => pi.status !== "canceled") ??
+      mine[0] ??
+      null
+    );
+  } catch (e) {
+    if (e instanceof StripeError || e instanceof StripeUnknownError)
+      return "unknown";
+    throw e;
+  }
+}
+
+/** Records a second charge as paid, from `pending`. */
+async function succeedRest(
+  p: Payment,
+  rest: RestCharge,
+  paymentIntentId: string | null,
+  deps: PaymentDeps,
+  details: Record<string, unknown> = {},
+): Promise<void> {
+  const done = await deps.payments.updateRest(
+    rest.id,
+    ["pending"],
+    {
+      status: "succeeded",
+      failureCode: null,
+      ...(paymentIntentId ? { paymentIntentId } : {}),
+    },
+    nowOf(deps).toISOString(),
+  );
+  if (!done) return;
+  await audit(deps, "payment.rest_succeeded", p, {
+    rest_id: done.id,
+    amount: done.amount,
+    ...details,
+  });
+}
+
+/**
+ * Stripe reports a second charge as paid that this server had ended as not paid (N3):
+ * the money is recorded as received. The row goes `failed` → `succeeded`, the shortfall
+ * the failure left is taken back (what is above the limit stays), and the payment goes
+ * to review as `rest_late_success` for a person. Nothing is charged again and nothing
+ * is refunded here. Once: a second report finds the row `succeeded`.
+ */
+export async function recordLateSuccess(
+  p: Payment,
+  rest: RestCharge,
+  pi: PaymentIntent,
+  deps: PaymentDeps,
+  source: string,
+): Promise<boolean> {
+  const now = nowOf(deps).toISOString();
+  const done = await deps.payments.updateRest(
+    rest.id,
+    ["failed"],
+    { status: "succeeded", paymentIntentId: pi.id, failureCode: null },
+    now,
+  );
+  if (!done) return false;
+  const current = await fresh(p, deps);
+  const written = await deps.payments.transition(
+    current.id,
+    [current.status],
+    {
+      ...paidShortfall(current),
+      review: "rest_late_success",
+      reviewedAt: null,
+    },
+    now,
+  );
+  await audit(deps, "payment.rest_late_success", written ?? current, {
+    rest_id: done.id,
+    amount: done.amount,
+    earlier_failure: rest.failureCode,
+    earlier_shortfall_reason: current.shortfallReason,
+    earlier_review: current.review,
+    source,
+  });
+  return true;
+}
+
+/**
+ * Asks Stripe to cancel the PaymentIntent of a failed second charge, so nothing is left
+ * that could be confirmed later (rule 8). Safe to repeat: the same key, and a
+ * PaymentIntent that is cancelled already counts.
+ *
+ * - `canceled`: confirmed, and recorded on the row.
+ * - `succeeded`: Stripe refused because the charge was paid after all: recorded as
+ *   money received.
+ * - `unknown`: no answer yet; the sweep tries again.
+ */
+export async function cancelRest(
+  p: Payment,
+  rest: RestCharge,
+  deps: PaymentDeps,
+): Promise<"canceled" | "succeeded" | "unknown"> {
+  if (rest.canceledAt || !rest.paymentIntentId) return "canceled";
+  if (isDemo()) return "canceled";
+  if (!deps.stripe) return "unknown";
+  const confirm = async () => {
+    const done = await deps.payments.updateRest(
+      rest.id,
+      ["failed"],
+      { canceledAt: nowOf(deps).toISOString() },
+      nowOf(deps).toISOString(),
+      { ifUncanceled: true },
+    );
+    if (done)
+      await audit(deps, "payment.rest_cancelled", p, { rest_id: rest.id });
+  };
+  try {
+    await deps.stripe.cancel(
+      rest.paymentIntentId,
+      holdKey(p.commandId, "rest-cancel"),
+    );
+    await confirm();
+    return "canceled";
+  } catch (e) {
+    if (e instanceof StripeUnknownError) return "unknown";
+    if (!(e instanceof StripeError)) throw e;
+    // Refused: cancelled already, or paid in the meantime. Go by what Stripe holds.
+    let pi: PaymentIntent;
+    try {
+      pi = await deps.stripe.getPaymentIntent(rest.paymentIntentId);
+    } catch {
+      return "unknown";
+    }
+    if (pi.status === "canceled") {
+      await confirm();
+      return "canceled";
+    }
+    if (pi.status === "succeeded" && isRestIntentOf(pi, p)) {
+      await recordLateSuccess(p, rest, pi, deps, "cancel");
+      return "succeeded";
+    }
+    return "unknown";
+  }
+}
+
+type Failure = {
+  /** Stripe's code or our own word; never card data. */
+  failureCode: string;
+  paymentIntentId?: string | null;
+  shortfallReason: ShortfallReason;
+  /** Whether the payment goes to review as `rest_not_charged`. */
+  review: boolean;
+  /** Whether the card is blocked from guest charging (the bank declined). */
+  block: boolean;
+};
+
+/**
+ * Ends a second charge as not paid, from `pending`: the row, then the payment's
+ * shortfall (the whole part of the bill above the hold) with its reason and review,
+ * the card block where the bank declined, and the cancel of its PaymentIntent. Only
+ * the caller whose compare-and-swap on the row wins does any of it.
+ */
+async function failRest(
+  p: Payment,
+  rest: RestCharge,
+  f: Failure,
+  deps: PaymentDeps,
+): Promise<void> {
+  const now = nowOf(deps).toISOString();
+  const failed = await deps.payments.updateRest(
+    rest.id,
+    ["pending"],
+    {
+      status: "failed",
+      failureCode: f.failureCode.slice(0, 100),
+      ...(f.paymentIntentId && !rest.paymentIntentId
+        ? { paymentIntentId: f.paymentIntentId }
+        : {}),
+    },
+    now,
+  );
+  if (!failed) return;
+  const current = await fresh(p, deps);
+  // A dispute stays the payment's review: it is the more urgent thing to look at.
+  const keepReview = current.review === "dispute" && !current.reviewedAt;
+  const written =
+    current.cdrAmount === null
+      ? null
+      : await deps.payments.transition(
+          current.id,
+          [current.status],
+          {
+            shortfallAmount: current.cdrAmount - current.holdAmount,
+            shortfallReason: f.shortfallReason,
+            ...(f.review && !keepReview
+              ? { review: "rest_not_charged", reviewedAt: null }
+              : {}),
+          },
+          now,
+        );
+  const after = written ?? current;
+  await audit(deps, "payment.rest_failed", after, {
+    rest_id: failed.id,
+    amount: failed.amount,
+    failure_code: failed.failureCode,
+    shortfall_reason: f.shortfallReason,
+    above_limit: aboveLimit(after),
+  });
+  if (f.block) await blockGuestCard(after, "rest_refused", deps);
+  await cancelRest(after, failed, deps);
+}
+
+/** How a card error, or a PaymentIntent's last error, ends a second charge. */
+function refusal(
+  code: string | undefined,
+  declineCode: string | undefined,
+): Pick<Failure, "failureCode" | "shortfallReason" | "review" | "block"> {
+  // The bank wanted the customer: nobody was there. Not a refusal to pay (A10).
+  if (
+    code === "authentication_required" ||
+    declineCode === "authentication_required"
+  )
+    return {
+      failureCode: "authentication_required",
+      shortfallReason: "rest_needs_customer",
+      review: true,
+      block: false,
+    };
+  return {
+    failureCode: declineCode ?? code ?? "card_declined",
+    shortfallReason: "rest_refused",
+    review: true,
+    block: true,
+  };
+}
+
+/**
+ * Takes what Stripe shows of a second charge's PaymentIntent. A PaymentIntent that is
+ * not this payment's second charge, or not for the reserved amount, is left alone.
+ */
+async function applyIntent(
+  p: Payment,
+  rest: RestCharge,
+  pi: PaymentIntent,
+  deps: PaymentDeps,
+  source: string,
+): Promise<void> {
+  if (
+    !isRestIntentOf(pi, p) ||
+    pi.amount !== rest.amount ||
+    pi.currency.toUpperCase() !== rest.currency.toUpperCase() ||
+    (rest.paymentIntentId !== null && rest.paymentIntentId !== pi.id)
+  ) {
+    console.error(
+      `Second charge of payment ${p.id}: a PaymentIntent that is not its own was ignored`,
+    );
+    return;
+  }
+  if (rest.status === "succeeded") return;
+  if (pi.status === "succeeded") {
+    if (rest.status === "pending")
+      await succeedRest(p, rest, pi.id, deps, { source });
+    else await recordLateSuccess(p, rest, pi, deps, source);
+    return;
+  }
+  if (rest.status === "failed") {
+    if (pi.status === "canceled" && !rest.canceledAt) {
+      const now = nowOf(deps).toISOString();
+      const done = await deps.payments.updateRest(
+        rest.id,
+        ["failed"],
+        {
+          canceledAt: now,
+          ...(rest.paymentIntentId ? {} : { paymentIntentId: pi.id }),
+        },
+        now,
+        { ifUncanceled: true },
+      );
+      if (done)
+        await audit(deps, "payment.rest_cancelled", p, {
+          rest_id: rest.id,
+          source,
+        });
+    }
+    return;
+  }
+  // Still pending here.
+  if (pi.status === "processing" || pi.status === "requires_capture") {
+    // Not decided yet: keep the PaymentIntent, so the sweep asks about this one.
+    if (!rest.paymentIntentId)
+      await deps.payments.updateRest(
+        rest.id,
+        ["pending"],
+        { paymentIntentId: pi.id },
+        nowOf(deps).toISOString(),
+      );
+    return;
+  }
+  if (pi.status === "canceled") {
+    // Cancelled outside this server before it was paid: the charge was not made.
+    await failRest(
+      p,
+      rest,
+      {
+        failureCode: "canceled",
+        paymentIntentId: pi.id,
+        shortfallReason: "rest_too_late",
+        review: true,
+        block: false,
+      },
+      deps,
+    );
+    return;
+  }
+  // requires_payment_method (the bank refused), requires_action (it wants the
+  // customer) or requires_confirmation: an off-session charge ends here.
+  const err = pi.last_payment_error ?? {};
+  await failRest(
+    p,
+    rest,
+    {
+      ...refusal(
+        pi.status === "requires_action"
+          ? "authentication_required"
+          : (err.code ?? undefined),
+        err.decline_code ?? undefined,
+      ),
+      paymentIntentId: pi.id,
+    },
+    deps,
+  );
+}
+
+/** The words on the guest's statement and in Stripe: the place and the day. */
+async function restDescription(p: Payment, deps: PaymentDeps): Promise<string> {
+  let place: string | undefined;
+  let day = "";
+  try {
+    const c = await deps.commands.get(p.commandId);
+    if (c) {
+      const stored = await deps.locations.getLocation({
+        peerId: c.peerId,
+        countryCode: c.toCountryCode,
+        partyId: c.toPartyId,
+        id: c.locationId ?? "",
+      });
+      place = stored?.location.name;
+    }
+    const cdr = (await deps.sessions.findCdrsByCommand(p.commandId)).find(
+      (x) => x.id === p.cdrId,
+    );
+    const start = cdr ? new Date(cdr.cdr.start_date_time) : null;
+    if (start && !Number.isNaN(start.getTime()))
+      day = ` on ${start.toISOString().slice(0, 10)}`;
+  } catch (e) {
+    console.error(
+      `Describing the second charge of payment ${p.id} failed: ${logText(e)}`,
+    );
+  }
+  return `Charging at ${placeName(place)}${day}: the amount above the hold`.slice(
+    0,
+    300,
+  );
+}
+
+/**
+ * Ends a second charge that is still `pending` and may no longer be sent: at the
+ * deadline (`rest_too_late`), or because the payment was disputed first
+ * (`rest_skipped_dispute`). In the order of rule 7: one lookup on Stripe; a
+ * PaymentIntent found paid is recorded as paid; otherwise any found is cancelled and
+ * the row is set `failed`, also when the lookup got no answer.
+ */
+async function endPendingRest(
+  p: Payment,
+  rest: RestCharge,
+  reason: "rest_too_late" | "rest_skipped_dispute",
+  deps: PaymentDeps,
+): Promise<void> {
+  const found = isDemo() ? null : await findRestIntent(p, rest, deps);
+  if (found && found !== "unknown" && found.status === "succeeded") {
+    await succeedRest(p, rest, found.id, deps, { source: "lookup" });
+    return;
+  }
+  await failRest(
+    p,
+    rest,
+    {
+      failureCode: reason === "rest_too_late" ? "rest_too_late" : "dispute",
+      paymentIntentId:
+        found && found !== "unknown" ? found.id : rest.paymentIntentId,
+      shortfallReason: reason,
+      review: reason === "rest_too_late",
+      block: false,
+    },
+    deps,
+  );
+}
+
+/** Sends a pending second charge to Stripe, or takes the result of one sent before. */
+async function sendRest(
+  p: Payment,
+  rest: RestCharge,
+  deps: PaymentDeps,
+  now: Date,
+): Promise<void> {
+  if (isDemo()) {
+    // Demo mode: no card is charged. The second charge is shown as made.
+    await succeedRest(p, rest, null, deps, { demo: true });
+    return;
+  }
+  if (!deps.stripe) return;
+  if (!p.stripeCustomerId || !p.paymentMethodId || p.cardDeletedAt) {
+    // No card to charge: the second charge cannot be made.
+    await endPendingRest(p, rest, "rest_too_late", deps);
+    return;
+  }
+  // Sent before with an answer still open, or with a key Stripe may have forgotten:
+  // ask what became of it, and never send a second one.
+  if (
+    rest.paymentIntentId ||
+    now.getTime() - Date.parse(rest.createdAt) >= REST_KEY_SAFE_MS
+  ) {
+    const found = await findRestIntent(p, rest, deps);
+    if (found === "unknown") return;
+    if (found) {
+      await applyIntent(p, rest, found, deps, "lookup");
+      return;
+    }
+  }
+  let pi: PaymentIntent;
+  try {
+    pi = await deps.stripe.createRestCharge(
+      {
+        amount: rest.amount,
+        currency: rest.currency,
+        customer: p.stripeCustomerId,
+        paymentMethod: p.paymentMethodId,
+        metadata: metadataOf(p),
+        description: await restDescription(p, deps),
+      },
+      holdKey(p.commandId, "rest"),
+    );
+  } catch (e) {
+    if (e instanceof StripeUnknownError) return; // the sweep sends it again
+    if (!(e instanceof StripeError)) throw e;
+    if (e.code === "amount_too_small") {
+      // Our table of minimums was wrong: an error of ours, never a refusal by the card.
+      await failRest(
+        p,
+        rest,
+        {
+          failureCode: "amount_too_small",
+          paymentIntentId: e.paymentIntentId,
+          shortfallReason: "rest_below_minimum",
+          review: false,
+          block: false,
+        },
+        deps,
+      );
+      return;
+    }
+    if (e.isCardError) {
+      await failRest(
+        p,
+        rest,
+        {
+          ...refusal(e.code, e.declineCode),
+          paymentIntentId: e.paymentIntentId,
+        },
+        deps,
+      );
+      return;
+    }
+    // Not the bank's answer: the row stays pending for the same request, same key.
+    // Its last error is kept for a person to see.
+    await deps.payments.updateRest(
+      rest.id,
+      ["pending"],
+      { failureCode: `Stripe ${e.code ?? e.type}`.slice(0, 100) },
+      nowOf(deps).toISOString(),
+    );
+    return;
+  }
+  await applyIntent(p, rest, pi, deps, "charge");
+}
+
+/**
+ * Whether the saved card may be deleted now: the payment can take no second charge
+ * (it ended without one, or its second charge ended and, where it failed, its cancel
+ * is known), or the deadline has passed.
+ */
+export function cardMayGo(
+  p: Payment,
+  rest: RestCharge | null,
+  now: Date,
+): boolean {
+  if (!p.stripeCustomerId || p.cardDeletedAt) return false;
+  // A row is ended before this is asked: a pending one waits for that.
+  if (rest?.status === "pending") return false;
+  // Never kept past the deadline, whatever is still owed (N2).
+  if (p.restDeadline && Date.parse(p.restDeadline) <= now.getTime())
+    return true;
+  if (p.status === "pending" || p.status === "held") return false;
+  if (p.status !== "captured") return true;
+  if (!rest) return restAmount(p) <= 0 || DECIDED.includes(p.shortfallReason);
+  if (rest.status === "succeeded") return true;
+  return rest.canceledAt !== null || rest.paymentIntentId === null;
+}
+
+/**
+ * Deletes the saved card and its Customer on Stripe (and with the Customer what
+ * Checkout kept on it), then records when. Charges, refunds and disputes are not
+ * affected. While Stripe does not answer, nothing is recorded and the sweep tries again.
+ */
+export async function deleteSavedCard(
+  p: Payment,
+  deps: PaymentDeps,
+  reason: string,
+): Promise<Payment> {
+  if (!p.stripeCustomerId || p.cardDeletedAt) return p;
+  if (!isDemo()) {
+    if (!deps.stripe) return p;
+    if (p.paymentMethodId)
+      try {
+        await deps.stripe.detachPaymentMethod(
+          p.paymentMethodId,
+          holdKey(p.commandId, "card-detach"),
+        );
+      } catch (e) {
+        if (e instanceof StripeUnknownError) return p;
+        // Refused: detached already, or never attached. Deleting the Customer below
+        // removes whatever card it has.
+        if (!(e instanceof StripeError)) throw e;
+      }
+    try {
+      await deps.stripe.deleteCustomer(p.stripeCustomerId);
+    } catch (e) {
+      if (e instanceof StripeUnknownError) return p;
+      if (!(e instanceof StripeError)) throw e;
+      // Gone already is done. Anything else: try again later.
+      if (e.code !== "resource_missing" && e.status !== 404) {
+        console.error(
+          `Deleting the saved card of payment ${p.id} failed: ${logText(e)}`,
+        );
+        return p;
+      }
+    }
+  }
+  const now = nowOf(deps).toISOString();
+  const done = await deps.payments.transition(
+    p.id,
+    PAYMENT_STATUSES,
+    { cardDeletedAt: now },
+    now,
+    { ifCardKept: true },
+  );
+  if (!done) return fresh(p, deps);
+  await audit(deps, "payment.card_deleted", done, { reason });
+  return done;
+}
+
+/** Why a card is deleted, for the audit log. */
+function deleteReason(p: Payment, rest: RestCharge | null, now: Date): string {
+  if (
+    p.restDeadline &&
+    Date.parse(p.restDeadline) <= now.getTime() &&
+    (p.status === "held" ||
+      (rest?.status === "failed" &&
+        rest.paymentIntentId !== null &&
+        rest.canceledAt === null))
+  )
+    return "deadline";
+  if (p.status !== "captured") return p.status;
+  if (!rest) return p.shortfallReason ?? "no_rest";
+  return rest.status === "succeeded" ? "rest_charged" : "rest_not_charged";
+}
+
+/**
+ * Takes a Charge the rest payment as far as it can go now: decides and reserves its
+ * second charge, sends it or takes its result, ends it at the deadline or on a
+ * dispute, retries the cancel of a failed one, deletes the saved card when the payment
+ * can take no second charge, and sends the receipt once the second charge has ended.
+ * See the file comment. Returns the payment as it is afterwards.
+ */
+export async function finishRest(
+  input: Payment,
+  deps: PaymentDeps,
+): Promise<Payment> {
+  if (input.settlementMode !== "charge_rest") return input;
+  let p = await fresh(input, deps);
+  const now = nowOf(deps);
+  let rest = await deps.payments.getRest(p.id);
+
+  if (
+    p.status === "captured" &&
+    !rest &&
+    !DECIDED.includes(p.shortfallReason)
+  ) {
+    const plan = planRest(p, {
+      now,
+      review: p.review,
+      agreedMaxRest: await agreedMaxRest(p, deps),
+    });
+    if (plan.kind === "charge")
+      rest = (
+        await deps.payments.reserveRest(
+          { paymentId: p.id, amount: plan.amount, currency: p.currency },
+          now.toISOString(),
+        )
+      ).rest;
+    else if (plan.kind === "skip" && p.cdrAmount !== null) {
+      // Decided after the capture was written (a dispute or the deadline came in
+      // between): record what the capture's own write would have.
+      const s: ReturnType<typeof skipShortfall> =
+        plan.why === "review"
+          ? {
+              // Under review for another reason, which stays the one a person looks
+              // at: the shortfall is recorded as the capture's own write records it.
+              shortfallAmount: p.cdrAmount - p.holdAmount,
+              shortfallReason: (await sessionReportedCost(p, deps))
+                ? "above_hold"
+                : "above_hold_unreported",
+              review: null,
+            }
+          : skipShortfall(p, p.cdrAmount, plan.why);
+      const written = await deps.payments.transition(
+        p.id,
+        ["captured"],
+        {
+          shortfallAmount: s.shortfallAmount,
+          shortfallReason: s.shortfallReason,
+          ...(s.review ? { review: s.review, reviewedAt: null } : {}),
+        },
+        now.toISOString(),
+        { ifShortfallReason: p.shortfallReason },
+      );
+      if (written) {
+        await audit(deps, "payment.rest_skipped", written, {
+          why: plan.why,
+          shortfall_reason: s.shortfallReason,
+          amount: s.shortfallAmount,
+        });
+        p = written;
+      } else p = await fresh(p, deps);
+    }
+  }
+
+  if (rest) {
+    if (rest.status === "pending") {
+      if (p.status !== "captured") {
+        // A row exists only for a captured payment; never send for anything else.
+        console.error(
+          `Second charge of payment ${p.id} is pending while the payment is ${p.status}`,
+        );
+      } else if (
+        !isDemo() &&
+        (!p.restDeadline || Date.parse(p.restDeadline) <= now.getTime())
+      )
+        await endPendingRest(p, rest, "rest_too_late", deps);
+      else if (p.holdDisputedAt || (p.review === "dispute" && !p.reviewedAt))
+        await endPendingRest(p, rest, "rest_skipped_dispute", deps);
+      else await sendRest(p, rest, deps, now);
+    } else if (rest.status === "failed") await cancelRest(p, rest, deps);
+    rest = await deps.payments.getRest(p.id);
+    p = await fresh(p, deps);
+  }
+
+  if (cardMayGo(p, rest, now))
+    p = await deleteSavedCard(p, deps, deleteReason(p, rest, now));
+
+  // The receipt of a payment with a second charge waits for that charge's end, so it
+  // can say what both took.
+  if (
+    rest &&
+    rest.status !== "pending" &&
+    p.status === "captured" &&
+    p.cdrId &&
+    !p.receiptSentAt
+  ) {
+    const cdr = (await deps.sessions.findCdrsByCommand(p.commandId)).find(
+      (c) => c.id === p.cdrId,
+    );
+    if (cdr) await sendReceipt(p, cdr, deps);
+  }
+  return p;
+}
+
+/** finishRest for callers that must not fail with it: the sweep finishes it later. */
+export async function finishRestSafely(
+  p: Payment,
+  deps: PaymentDeps,
+): Promise<Payment> {
+  try {
+    return await finishRest(p, deps);
+  } catch (e) {
+    console.error(
+      `Finishing the second charge of payment ${p.id} failed: ${logText(e)}`,
+    );
+    return p;
+  }
+}
+
+/**
+ * A `payment_intent.*` event for a second charge (told apart by `kind: rest` in its
+ * metadata, or by its ID on a reserved row): the charge's own result is read from the
+ * call that made it, and these events back it up. It never touches the hold: a
+ * `payment_intent.canceled` here confirms the cancel of a failed second charge and
+ * nothing else. True when the event was a second charge's.
+ *
+ * Only the three events that say how it ended are acted on. Any other
+ * (`payment_intent.created`, `.processing`, `.requires_action`, …) may show the
+ * PaymentIntent as it was before its confirm had an answer, which looks like a refusal
+ * and is not one: it changes nothing here.
+ */
+export const REST_INTENT_EVENTS: readonly string[] = [
+  "payment_intent.succeeded",
+  "payment_intent.payment_failed",
+  "payment_intent.canceled",
+];
+
+export async function onRestIntent(
+  type: string,
+  pi: PaymentIntent,
+  deps: PaymentDeps,
+): Promise<boolean> {
+  let rest = await deps.payments.getRestByIntent(pi.id);
+  if (!rest && pi.metadata?.kind !== "rest") return false;
+  let p: Payment | null = null;
+  if (rest) p = await deps.payments.get(rest.paymentId);
+  else {
+    const id = pi.metadata?.payment_id;
+    if (typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id))
+      p = await deps.payments.get(id);
+    if (p) rest = await deps.payments.getRest(p.id);
+  }
+  // Marked as a second charge: from here on it is never read as a hold's event.
+  if (!p || !rest || !REST_INTENT_EVENTS.includes(type)) return true;
+  // The event's own word, not only the snapshot's status: a success is taken from
+  // `succeeded` alone, and the other two never from a snapshot that says "paid".
+  if ((type === "payment_intent.succeeded") !== (pi.status === "succeeded"))
+    return true;
+  await applyIntent(p, rest, pi, deps, "webhook");
+  await finishRest(p, deps);
+  return true;
+}
+
+/**
+ * The scheduled pass over second charges and saved cards (part of the payment sweep):
+ * every payment with a saved card not yet deleted, and every second charge with
+ * something still to do (pending, or failed with its cancel not confirmed).
+ */
+export async function sweepRests(
+  deps: PaymentDeps,
+  {
+    limit = 100,
+    outOfTime = () => false,
+  }: { limit?: number; outOfTime?: () => boolean } = {},
+): Promise<{ rests: number; cardsDeleted: number }> {
+  const out = { rests: 0, cardsDeleted: 0 };
+  const todo = new Map<string, Payment>();
+  try {
+    for (const p of await deps.payments.listSavedCards(limit))
+      todo.set(p.id, p);
+  } catch (e) {
+    console.error(`Listing saved guest cards failed: ${logText(e)}`);
+  }
+  try {
+    for (const r of await deps.payments.listRestOpen(limit)) {
+      if (todo.has(r.paymentId)) continue;
+      const p = await deps.payments.get(r.paymentId);
+      if (p) todo.set(p.id, p);
+    }
+  } catch (e) {
+    console.error(`Listing open second charges failed: ${logText(e)}`);
+  }
+  for (const p of todo.values()) {
+    if (outOfTime()) continue;
+    try {
+      const before = await deps.payments.getRest(p.id);
+      const after = await finishRest(p, deps);
+      const rest = await deps.payments.getRest(p.id);
+      if (rest && rest.status !== "pending" && before?.status !== rest.status)
+        out.rests++;
+      if (!p.cardDeletedAt && after.cardDeletedAt) out.cardsDeleted++;
+    } catch (e) {
+      console.error(`Second-charge sweep of ${p.id} failed: ${logText(e)}`);
+    }
+  }
+  return out;
+}
+
+/** What can still be refunded from each of a payment's charges. */
+export type Refundable = {
+  hold: number;
+  rest: number;
+  total: number;
+  /** Charges left out because they are under an open dispute. */
+  disputed: ChargeKind[];
+};
+
+/**
+ * What an admin can refund now (Amendment 1, section 6): what each charge took, less
+ * its refunds that are not failed. A charge under an open dispute is left out: its
+ * money is with the bank.
+ */
+export function refundableOf(
+  p: Payment,
+  rest: RestCharge | null,
+  refunds: readonly Refund[],
+): Refundable {
+  const reserved = (charge: ChargeKind) =>
+    refunds
+      .filter((r) => r.charge === charge && r.status !== "failed")
+      .reduce((sum, r) => sum + r.amount, 0);
+  const disputed: ChargeKind[] = [];
+  let hold = 0;
+  if (p.status === "captured") {
+    if (p.holdDisputedAt) disputed.push("hold");
+    else hold = Math.max(0, p.capturedAmount - reserved("hold"));
+  }
+  let restLeft = 0;
+  if (rest?.status === "succeeded") {
+    if (rest.disputedAt) disputed.push("rest");
+    else restLeft = Math.max(0, rest.amount - reserved("rest"));
+  }
+  return { hold, rest: restLeft, total: hold + restLeft, disputed };
+}

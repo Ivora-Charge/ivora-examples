@@ -272,7 +272,8 @@ export async function quoteRoute(request: Request, deps: GuestRouteDeps = {}) {
 
 /**
  * POST /api/v1/guest/charges { requestId, locationId, evseUid, connectorId, email?,
- * mode, limitMultiple }: the first step of a start. A browser (it sends an Origin) gets
+ * mode, limitMultiple, agreement? }: the first step of a start (`agreement`, in Charge
+ * the rest: `{ version, agreed: true }`, the box the guest ticked). A browser (it sends an Origin) gets
  * Stripe's hosted Checkout page; a phone gets the PaymentSheet's client secret; demo
  * mode a labelled demo card step. 201 when made, 200 for a replay of the same request
  * ID, 409 `busy` with the guest's open charge.
@@ -295,6 +296,7 @@ export function startChargeRoute(request: Request, deps: GuestRouteDeps = {}) {
           connectorId: String(input.connectorId ?? ""),
           email: input.email,
           shown: { mode: input.mode, limitMultiple: input.limitMultiple },
+          agreement: input.agreement,
           kind: request.headers.get("origin") !== null ? "checkout" : "sheet",
           clientHash: address ? clientHash(address) : null,
         },

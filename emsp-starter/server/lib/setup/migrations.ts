@@ -116,4 +116,16 @@ export const MIGRATIONS: readonly ShippedMigration[] = [
     file: "202612050001_guest_after_start.sql",
     probe: { table: "emsp_guest_emails", column: "command_id" },
   },
+  {
+    file: "202612070001_guest_second_charge.sql",
+    probe: {
+      rpc: "emsp_payment_rest_reconciliation",
+      // An empty range: the call reads no row.
+      args: {
+        p_from: "2000-01-01T00:00:00Z",
+        p_to: "2000-01-01T00:00:00Z",
+        p_peer_id: null,
+      },
+    },
+  },
 ];

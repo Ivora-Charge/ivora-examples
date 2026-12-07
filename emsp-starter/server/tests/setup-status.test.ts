@@ -1594,6 +1594,41 @@ describe("the guest charging check", () => {
     expect(guestCheck({ ...s, demo: true }, T0).state).toBe("demo");
   });
 
+  it("Charge the rest needs the terms address: named while GUEST_TERMS_URL is unset or not https, in order once it is set", async () => {
+    const { guests, read } = await ready();
+    const { rev } = await guests.getSettings();
+    await guests.saveSettings({
+      rev,
+      mode: "charge_rest",
+      limitMultiple: 3,
+      actor: "admin",
+    });
+    for (const terms of [undefined, "http://network.example.test/terms"]) {
+      if (terms) process.env.GUEST_TERMS_URL = terms;
+      else delete process.env.GUEST_TERMS_URL;
+      const s = live(await read());
+      expect(s.guest).toEqual({
+        enabled: true,
+        appAddress: true,
+        modeSaved: true,
+        termsMissing: true,
+      });
+      const check = guestCheck(s, T0);
+      expect(check.state).toBe("attention");
+      expect(check.problems).toEqual([
+        expect.stringContaining("GUEST_TERMS_URL"),
+      ]);
+    }
+    process.env.GUEST_TERMS_URL = "https://network.example.test/terms";
+    const s = live(await read());
+    expect(s.guest).toEqual({
+      enabled: true,
+      appAddress: true,
+      modeSaved: true,
+    });
+    expect(guestCheck(s, T0)).toEqual({ state: "ok", problems: [] });
+  });
+
   it("does not count a guest settings read that failed as a saved mode", async () => {
     const { read } = await ready();
     const log = vi.spyOn(console, "error").mockImplementation(() => {});

@@ -114,7 +114,7 @@ async function gather(
   // With no tables there is nothing to read, and nothing is asked.
   const empty = database?.state === "empty";
   const [events, notes, runs, sweptAt, admins, mode, peers] = empty
-    ? [null, null, null, null, 0, { saved: false }, null]
+    ? [null, null, null, null, 0, { saved: false, rest: false }, null]
     : await Promise.all([
         known("the last payment event", async () => ({
           last: await deps.payments.lastEvent(),
@@ -127,12 +127,16 @@ async function gather(
         adminsRead ?? readAdmins(deps, brief),
         // Only asked when guest charging is on: off needs no read.
         config.guestCharging
-          ? known("the guest settings", async () => ({
-              saved:
-                (await (deps.guests ?? guestStore()).getSettings())
-                  .settlementMode !== null,
-            }))
-          : { saved: false },
+          ? known("the guest settings", async () => {
+              const { settlementMode } = await (
+                deps.guests ?? guestStore()
+              ).getSettings();
+              return {
+                saved: settlementMode !== null,
+                rest: settlementMode === "charge_rest",
+              };
+            })
+          : { saved: false, rest: false },
         known("the peers", async () => {
           if (brief) {
             const any = Number(await deps.peers.hasRegisteredPeer());
@@ -192,6 +196,10 @@ async function gather(
       enabled: config.guestCharging,
       appAddress: config.driverAppUrl !== undefined,
       modeSaved: mode ? mode.saved : null,
+      // Charge the rest needs the terms address Stripe's card page links to.
+      ...(mode?.rest && config.guestTermsUrl === undefined
+        ? { termsMissing: true as const }
+        : {}),
     },
     peers:
       peers ??

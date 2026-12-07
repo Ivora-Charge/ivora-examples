@@ -298,25 +298,46 @@ describe("refused before the card: nothing is created or held", () => {
     nothingCreated();
   });
 
-  it("Charge the rest is locked: a settings row with it anyway is refused, with no payment, Customer or hold", async () => {
-    expect(REST_CHARGE_BUILT).toBe(false);
+  it("Charge the rest is unlocked, and a start without the ticked agreement is refused, with no payment, Customer or hold", async () => {
+    expect(REST_CHARGE_BUILT).toBe(true);
+    process.env.GUEST_TERMS_URL = "https://network.example.test/terms";
     expect(
       await saveGuestSettings(
         { rev: 1, mode: "charge_rest", limitMultiple: 3, actor: "admin:a" },
         guests,
       ),
-    ).toEqual({ ok: false, error: "mode_not_available" });
-    // Written by hand, or by a newer version before a rollback.
+    ).toMatchObject({ ok: true });
+    const { guest } = await newGuest();
+    const shown = { mode: "charge_rest", limitMultiple: 3 };
+    // No agreement, a box not ticked, and a version this server does not have.
+    for (const [agreement, code] of [
+      [undefined, "agreement_required"],
+      [{ version: "rest-1", agreed: false }, "agreement_required"],
+      [{ version: "rest-0", agreed: true }, "settings_changed"],
+    ] as const)
+      expect(
+        await startGuestCharge(
+          startInput(guest.id, { shown, agreement }),
+          gdeps(),
+        ),
+      ).toMatchObject({ ok: false, code });
+    nothingCreated();
+    expect(stripe.state.customers.size).toBe(0);
+  });
+
+  it("Charge the rest is refused while the network's terms address is not set", async () => {
+    delete process.env.GUEST_TERMS_URL;
     guests.settings = { ...guests.settings, settlementMode: "charge_rest" };
     const { guest } = await newGuest();
     expect(
       await startGuestCharge(
         startInput(guest.id, {
           shown: { mode: "charge_rest", limitMultiple: 3 },
+          agreement: { version: "rest-1", agreed: true },
         }),
         gdeps(),
       ),
-    ).toMatchObject({ ok: false, status: 409, code: "mode_not_available" });
+    ).toMatchObject({ ok: false, status: 503, code: "not_set_up" });
     nothingCreated();
     expect(stripe.state.customers.size).toBe(0);
   });
@@ -1561,8 +1582,8 @@ describe("the settlement modes in Settings (N4) and the stop wording (N6)", () =
     const [stop, rest, cover] = modeOptions({ operatorsReporting: 0 });
     expect(stop).toMatchObject({ mode: "stop_at_hold", available: true });
     expect(stop.note).toMatch(/estimate/);
-    expect(rest).toMatchObject({ mode: "charge_rest", available: false });
-    expect(rest.note).toMatch(/not built yet/);
+    expect(rest).toMatchObject({ mode: "charge_rest", available: true });
+    expect(rest.note).toMatch(/GUEST_TERMS_URL/);
     expect(cover).toMatchObject({ available: true });
     // A new deployment with no session at all saves it.
     const fresh = new MemoryGuestStore();
