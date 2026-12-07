@@ -36,6 +36,7 @@ export const REVIEW_TEXT: Record<string, string> = {
 const REST_FAILURE: Record<string, string> = {
   authentication_required: "the bank wanted the customer",
   rest_too_late: "not made by its deadline",
+  no_card: "no saved card was left to charge",
   dispute: "skipped: the payment was disputed",
   amount_too_small: "under Stripe's minimum",
   canceled: "cancelled before it was paid",

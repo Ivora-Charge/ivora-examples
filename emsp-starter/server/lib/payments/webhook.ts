@@ -393,12 +393,22 @@ async function onRefund(re: StripeRefund, deps: PaymentDeps) {
 /** Stripe's statuses of a dispute that is over. */
 const DISPUTE_CLOSED = ["won", "lost", "warning_closed"];
 
+/** The audit entries of a payment that are looked through for a dispute's end. */
+const DISPUTE_AUDIT_LIMIT = 50;
+
 /**
  * A dispute of either charge (Amendment 1, section 6). Which charge is disputed is
  * stored while the dispute is open (`hold_disputed_at` on the payment, `disputed_at` on
  * the second charge), for the split refund, and cleared when it closes. Every dispute
  * event puts the payment in review and blocks a guest's card. A dispute that comes
  * before the second charge skips it, and the saved card is deleted at once (N5).
+ *
+ * Stripe does not deliver events in order, and delivers one again after a failure. The
+ * end of a dispute is its last word: it is kept in the audit log
+ * (`payment.dispute_closed`, with the charge and Stripe's dispute ID), and an event
+ * that shows the same dispute as still open and comes after that is older, and changes
+ * nothing. Another dispute of the same charge (an inquiry that became a chargeback) has
+ * an ID of its own and is taken as new.
  */
 async function onDispute(
   type: string,
@@ -411,35 +421,74 @@ async function onDispute(
   if (!found) return;
   const { p, charge, rest } = found;
   const now = nowOf(deps).toISOString();
+  const disputeId =
+    typeof dispute.id === "string" && /^[A-Za-z0-9_]{1,100}$/.test(dispute.id)
+      ? dispute.id
+      : null;
   const closed =
     type === "charge.dispute.closed" ||
     (typeof dispute.status === "string" &&
       DISPUTE_CLOSED.includes(dispute.status));
+  // Read, not caught: without it an older event could not be told from a new one, so
+  // the event fails and Stripe delivers it again.
+  const ended = (
+    await deps.peers.listAudit(
+      p.id,
+      DISPUTE_AUDIT_LIMIT,
+      "payment.dispute_closed",
+    )
+  ).some(
+    (e) =>
+      e.details?.charge === charge &&
+      (e.details?.dispute_id ?? null) === disputeId,
+  );
+  if (!closed && ended) {
+    console.warn(
+      `Stripe event for payment ${p.id}: a dispute that has ended was shown as open by an older event, which was ignored`,
+    );
+    return;
+  }
   if (closed) {
-    // Over: the charge can be refunded from here again.
-    let cleared = false;
-    if (charge === "rest" && rest?.disputedAt)
-      cleared = !!(await deps.payments.updateRest(
-        rest.id,
-        [rest.status],
-        { disputedAt: null },
-        now,
-      ));
-    else if (charge === "hold" && p.holdDisputedAt)
-      cleared = !!(await deps.payments.transition(
-        p.id,
-        [p.status],
-        { holdDisputedAt: null },
-        now,
-      ));
-    if (cleared)
-      await audit(deps, "payment.dispute_closed", p, {
-        charge,
-        dispute_status:
-          typeof dispute.status === "string"
-            ? dispute.status.slice(0, 40)
-            : null,
+    // An end that is recorded already changes nothing more: a mark on the charge now
+    // would be another dispute's.
+    if (!ended) {
+      // Over: the charge can be refunded from here again.
+      if (charge === "rest" && rest?.disputedAt)
+        await deps.payments.updateRest(
+          rest.id,
+          [rest.status],
+          { disputedAt: null },
+          now,
+        );
+      else if (charge === "hold" && p.holdDisputedAt)
+        await deps.payments.transition(
+          p.id,
+          [p.status],
+          { holdDisputedAt: null },
+          now,
+        );
+      // Kept also when nothing was marked (the end came before the start): the event
+      // that shows this dispute as open, when it comes, is then known to be older.
+      // Not through `audit`, which only logs a failure: without this entry an older
+      // event would mark the charge again, so the event fails and is delivered again.
+      await deps.peers.audit({
+        actor: deps.actor ?? "system",
+        action: "payment.dispute_closed",
+        subjectId: p.id,
+        details: {
+          command_id: p.commandId,
+          status: p.status,
+          currency: p.currency,
+          review: p.review,
+          charge,
+          dispute_id: disputeId,
+          dispute_status:
+            typeof dispute.status === "string"
+              ? dispute.status.slice(0, 40)
+              : null,
+        },
       });
+    }
   } else if (charge === "rest" && rest && !rest.disputedAt)
     await deps.payments.updateRest(
       rest.id,
