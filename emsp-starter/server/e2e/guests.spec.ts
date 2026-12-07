@@ -29,7 +29,7 @@ test("demo: the guest charging pages show only a sign-in prompt when nobody is s
   }
 });
 
-test("demo: Settings keeps Charge the rest locked, saves a mode and asks before changing it", async ({
+test("demo: Settings offers all three modes, Charge the rest among them", async ({
   page,
 }) => {
   await signIn(page);
@@ -37,13 +37,9 @@ test("demo: Settings keeps Charge the rest locked, saves a mode and asks before 
   const rest = page.getByRole("radio", { name: /Charge the rest/ });
   const stop = page.getByRole("radio", { name: /Stop at the hold/ });
   const cover = page.getByRole("radio", { name: /Cover the rest/ });
-  // Not available in this version, and said so (N7).
-  await expect(rest).toBeDisabled();
-  await expect(
-    page.getByText(
-      "Not available in this version: the second charge is not built yet.",
-    ),
-  ).toBeVisible();
+  // The second charge is built: the mode can be chosen, and nothing says otherwise.
+  await expect(rest).toBeEnabled();
+  await expect(page.getByText("Not available in this version")).toHaveCount(0);
   await expect(stop).toBeEnabled();
   await expect(
     page.getByText("Available from the first charge."),
@@ -52,8 +48,20 @@ test("demo: Settings keeps Charge the rest locked, saves a mode and asks before 
     await page.emulateMedia({ colorScheme });
     await expectAccessible(page, `Settings, ${colorScheme}`);
   }
+});
 
-  // The demo server keeps what an earlier project saved: start from Stop at the hold.
+test("demo: Settings saves a mode and asks before changing it, Charge the rest too", async ({
+  page,
+}) => {
+  // One settings row, saved by compare-and-set: two projects saving at once would be
+  // refused as "another admin saved first". The saves run in one project.
+  test.skip(test.info().project.name !== "desktop", "one settings row");
+  await signIn(page);
+  await goTo(page, "Settings");
+  const rest = page.getByRole("radio", { name: /Charge the rest/ });
+  const stop = page.getByRole("radio", { name: /Stop at the hold/ });
+  const cover = page.getByRole("radio", { name: /Cover the rest/ });
+  // The demo server keeps what an earlier run saved: start from Stop at the hold.
   const save = page.getByRole("button", { name: "Save", exact: true });
   const saved = page.getByText("Saved. It applies to guest charges started");
   const change = page.getByRole("button", { name: "Change the mode" });
@@ -77,6 +85,16 @@ test("demo: Settings keeps Charge the rest locked, saves a mode and asks before 
   await change.click();
   await expect(
     page.getByRole("radio", { name: /Cover the rest \(in use\)/ }),
+  ).toBeChecked();
+
+  // Charge the rest is saved like the other two, after the same question.
+  await rest.check();
+  await save.click();
+  await expect(page.getByText("Change to Charge the rest?")).toBeVisible();
+  await expectAccessible(page, "Settings, asking before Charge the rest");
+  await change.click();
+  await expect(
+    page.getByRole("radio", { name: /Charge the rest \(in use\)/ }),
   ).toBeChecked();
 });
 
