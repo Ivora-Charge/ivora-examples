@@ -30,7 +30,7 @@ import {
   stopGuestCharge,
 } from "../lib/guest-api";
 import { openCardStep } from "../lib/guest-card";
-import { forgetStart, recallStart } from "../lib/guest-pending";
+import { forgetEmail, forgetStart, recallStart } from "../lib/guest-pending";
 import {
   currencyName,
   endText,
@@ -172,6 +172,12 @@ export function GuestCharge({
       live = false;
     };
   }, [hasReceipt, receipt, restWaits, id, link, now]);
+
+  // The start is confirmed (or over): the typed email has no further use here.
+  const chargeState = session?.charge.state;
+  useEffect(() => {
+    if (chargeState && chargeState !== "card_step") forgetEmail(id);
+  }, [chargeState, id]);
 
   const stage = session ? stageOf(session.charge, session, checking) : null;
   // A second's tick while the card page counts down.

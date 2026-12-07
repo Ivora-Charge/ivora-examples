@@ -3,7 +3,8 @@
  * for the same card step again (the same request ID returns it) after the browser came
  * back from Stripe's page or the page was reloaded. On the web it lives in this tab's
  * sessionStorage (gone when the tab closes); on phones in memory, as the sheet never
- * leaves the app. It holds no secret and no card detail.
+ * leaves the app. It holds no secret and no card detail; the typed email is dropped once
+ * the card step is over.
  */
 export type PendingStart = {
   requestId: string;
@@ -36,6 +37,17 @@ export function recallStart(chargeId: string): PendingStart | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Drops the typed email once no card step is left to replay; the charger stays, for
+ * "Try again".
+ */
+export function forgetEmail(chargeId: string) {
+  const start = recallStart(chargeId);
+  if (start?.email === undefined) return;
+  const { email: _email, ...rest } = start;
+  rememberStart(chargeId, rest);
 }
 
 export function forgetStart(chargeId: string) {
