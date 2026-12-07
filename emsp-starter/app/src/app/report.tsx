@@ -10,6 +10,7 @@ import { Field } from "../components/Field";
 import { Card, Notice, Page } from "../components/Page";
 import { t } from "../i18n";
 import { ApiError, getLocation, reportProblem } from "../lib/api";
+import { reportGuestProblem } from "../lib/guest-api";
 import { PROBLEM_CATEGORIES, type ProblemCategory } from "../lib/charging";
 import type { LocationDetail } from "../lib/types";
 import { fontSize, radius, space, type, useScale, useTheme } from "../theme";
@@ -38,9 +39,15 @@ export default function Report() {
   const { fs } = useScale();
   const auth = useAuth();
   const token = auth.token;
-  const { location: locationId, evse } = useLocalSearchParams<{
+  const {
+    location: locationId,
+    evse,
+    charge,
+  } = useLocalSearchParams<{
     location: string;
     evse?: string;
+    /** A guest's charge: the report is made from it, without an account. */
+    charge?: string;
   }>();
   const [location, setLocation] = useState<LocationDetail | null>(null);
   const [evseUid, setEvseUid] = useState<string>(evse ?? "");
@@ -94,19 +101,26 @@ export default function Report() {
   };
 
   const send = async () => {
-    if (!token || !locationId) return;
+    if (!(token || charge) || !locationId) return;
     if (!category) return setError(t("report.needCategory"));
     if (!message.trim()) return setError(t("report.needMessage"));
     setBusy(true);
     setError("");
     try {
-      await reportProblem(token, {
-        locationId,
-        ...(evseUid ? { evseUid } : {}),
-        category,
-        message: message.trim(),
-        ...(photo ? { photo: photo.base64 } : {}),
-      });
+      if (charge)
+        await reportGuestProblem(charge, {
+          category,
+          message: message.trim(),
+          ...(photo ? { photo: photo.base64 } : {}),
+        });
+      else
+        await reportProblem(token!, {
+          locationId,
+          ...(evseUid ? { evseUid } : {}),
+          category,
+          message: message.trim(),
+          ...(photo ? { photo: photo.base64 } : {}),
+        });
       setSent(true);
     } catch (e) {
       setError(
@@ -123,7 +137,7 @@ export default function Report() {
     }
   };
 
-  if (auth.state !== "signedIn")
+  if (auth.state !== "signedIn" && !charge)
     return (
       <Page title={t("report.title")}>
         <Notice kind="info">{t("report.signIn")}</Notice>

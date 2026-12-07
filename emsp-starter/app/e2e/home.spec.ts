@@ -129,9 +129,7 @@ test("a charger's page: price from the tariff, connectors, hours and directions"
   );
   await expect(page.getByText("Mon–Sat")).toBeVisible();
   await expect(page.getByTestId("directions")).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Sign in to charge" }),
-  ).toBeVisible();
+  await expect(page.getByTestId("charge")).toHaveText("Charge here");
   await page.getByTestId("detail-close").click();
   if (isPhone(page))
     await expect(page.getByTestId("search-input")).toBeVisible();

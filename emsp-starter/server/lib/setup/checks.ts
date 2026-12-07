@@ -82,6 +82,19 @@ export type SetupStatus = {
     hubs: number;
     trustedParties: number;
   } | null;
+  /** What the guest charging check is judged from (`guestCheck`); no value of any setting. */
+  guest: GuestSetup;
+};
+
+/**
+ * The facts behind the guest charging check: whether GUEST_CHARGING is on, whether the
+ * app address (DRIVER_APP_URL) is set and well formed, and whether an admin has saved a
+ * settlement mode (null: could not be read).
+ */
+export type GuestSetup = {
+  enabled: boolean;
+  appAddress: boolean;
+  modeSaved: boolean | null;
 };
 
 /**
@@ -158,4 +171,69 @@ export type PublicStop = { name: string; pass: boolean };
 export function publicStops(s: SetupStatus, now: number): PublicStop[] {
   const pass = passes(s, now);
   return STOP_NAMES.map((name, i) => ({ name, pass: pass[i] === true }));
+}
+
+/**
+ * The one more check of Setup (design/guest-charging, "Settings"): not a stop, and
+ * never counted in the six. Guest charging is off by default, so off is a fine answer;
+ * when it is on, what it needs must be in order:
+ *
+ * - payments: the Stripe key is set (guests pay on the deployer's own Stripe account);
+ * - the webhook: the signing secret is set and the newest signed event was handled
+ *   (the card step's hold is confirmed from it, with the sweep and the return);
+ * - the sweep: the scheduled job's secret is set and its payment sweep is fresh (it
+ *   ends abandoned card pages and backs up a late approval);
+ * - the app address: Stripe sends the guest back to it, and links are built on it;
+ * - a settlement mode saved in Settings: without one guests cannot start.
+ *
+ * Demo mode needs none of these: its card step is a labelled stand-in.
+ */
+export type GuestCheck =
+  | { state: "off" | "demo" | "ok"; problems: [] }
+  | { state: "attention"; problems: string[] };
+
+export function guestCheck(s: SetupStatus, now: number): GuestCheck {
+  if (s.demo) return { state: "demo", problems: [] };
+  if (!s.guest.enabled) return { state: "off", problems: [] };
+  const problems: string[] = [];
+  if (!s.environment.stripeKey)
+    problems.push(
+      "Payments are not set up: STRIPE_SECRET_KEY is missing. Guests pay on your own Stripe account.",
+    );
+  if (!s.environment.webhookSecret)
+    problems.push(
+      "The payments webhook is not set up: STRIPE_WEBHOOK_SECRET is missing.",
+    );
+  else if (s.webhook === null)
+    problems.push("The webhook's last event could not be read just now.");
+  else if (s.webhook.lastSigned?.result !== "handled")
+    problems.push(
+      "The payments webhook has not handled a signed event yet. Send a test event from Stripe's test mode.",
+    );
+  const age = sweepAge(s, now);
+  if (!s.environment.cronSecret)
+    problems.push(
+      "The scheduled job is not set up: CRON_SECRET is missing. It must run every minute.",
+    );
+  else if (age === null)
+    problems.push(
+      "The payment sweep has not run yet. The scheduled job must run every minute.",
+    );
+  else if (age > HOLD_SWEEP_MAX_AGE_MS)
+    problems.push(
+      "The payment sweep is more than 5 minutes old. The scheduled job must run every minute: abandoned card pages are ended by it.",
+    );
+  if (!s.guest.appAddress)
+    problems.push(
+      "The app address is not set: DRIVER_APP_URL must be the address of your driver app's web build, so Stripe can send guests back to it and charge links have an address.",
+    );
+  if (s.guest.modeSaved === false)
+    problems.push(
+      "No settlement mode is saved. Choose one in Settings: until then guests cannot start a charge.",
+    );
+  else if (s.guest.modeSaved === null)
+    problems.push("The saved settlement mode could not be read just now.");
+  return problems.length
+    ? { state: "attention", problems }
+    : { state: "ok", problems: [] };
 }

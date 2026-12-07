@@ -1,0 +1,44 @@
+/**
+ * The start the guest has open, kept so that "Back to the card page" can ask the server
+ * for the same card step again (the same request ID returns it) after the browser came
+ * back from Stripe's page or the page was reloaded. On the web it lives in this tab's
+ * sessionStorage (gone when the tab closes); on phones in memory, as the sheet never
+ * leaves the app. It holds no secret and no card detail.
+ */
+export type PendingStart = {
+  requestId: string;
+  locationId: string;
+  evseUid: string;
+  connectorId: string;
+  email?: string;
+  mode: string;
+  limitMultiple: number;
+};
+
+const memory = new Map<string, PendingStart>();
+const key = (chargeId: string) => `guest-start:${chargeId}`;
+
+export function rememberStart(chargeId: string, start: PendingStart) {
+  memory.set(chargeId, start);
+  try {
+    globalThis.sessionStorage?.setItem(key(chargeId), JSON.stringify(start));
+  } catch {}
+}
+
+export function recallStart(chargeId: string): PendingStart | null {
+  const held = memory.get(chargeId);
+  if (held) return held;
+  try {
+    const raw = globalThis.sessionStorage?.getItem(key(chargeId));
+    return raw ? (JSON.parse(raw) as PendingStart) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function forgetStart(chargeId: string) {
+  memory.delete(chargeId);
+  try {
+    globalThis.sessionStorage?.removeItem(key(chargeId));
+  } catch {}
+}

@@ -29,6 +29,23 @@ export const config = {
   get mapStyleDark(): string | undefined {
     return clean(process.env.EXPO_PUBLIC_MAP_STYLE_URL_DARK);
   },
+  /**
+   * The network's terms and privacy notice (https links) and its support address, for
+   * charging without an account: shown before the card, where the driver accepts them.
+   * The deployer supplies all three; guest charging should not be switched on before.
+   */
+  get termsUrl(): string | undefined {
+    return httpsUrl(process.env.EXPO_PUBLIC_TERMS_URL);
+  },
+  get privacyUrl(): string | undefined {
+    return httpsUrl(process.env.EXPO_PUBLIC_PRIVACY_URL);
+  },
+  get supportEmail(): string | undefined {
+    const v = clean(process.env.EXPO_PUBLIC_SUPPORT_EMAIL);
+    return v && /^[^\s@<>]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}$/.test(v)
+      ? v
+      : undefined;
+  },
   /** Attribution your map provider requires, shown on the map. */
   get mapAttribution(): string | undefined {
     return clean(process.env.EXPO_PUBLIC_MAP_ATTRIBUTION);

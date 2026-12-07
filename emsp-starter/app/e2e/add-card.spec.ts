@@ -45,7 +45,8 @@ test("signed out, no screen sends a driver to the phone app for a card", async (
   await page.route(TILES, (r) => r.abort());
   await page.goto("/");
   await page.getByTestId(`place-${PLACE}`).click();
-  await expect(page.getByTestId("charge")).toHaveText("Sign in to charge");
+  // The offline demo lets a driver charge without an account (e2e/guest.spec.ts).
+  await expect(page.getByTestId("charge")).toHaveText("Charge here");
   await expect(page.getByText(/phone app/i)).toHaveCount(0);
   await page.goto("/");
   await page.getByTestId("tab-charging").click();
@@ -53,14 +54,21 @@ test("signed out, no screen sends a driver to the phone app for a card", async (
   await expect(page.getByText(/phone app/i)).toHaveCount(0);
 });
 
-for (const path of ["/start", "/charge/any-charger"])
-  test(`a link to ${path} asks for sign-in alone`, async ({ page }) => {
-    await deepLink(page, path);
-    await expect(
-      page.getByRole("button", { name: "Sign in to charge" }),
-    ).toBeVisible();
-    await expect(page.getByText(/phone app/i)).toHaveCount(0);
-  });
+test("a link to /start lets a guest enter a charger's ID", async ({ page }) => {
+  await deepLink(page, "/start");
+  await expect(page.getByTestId("charger-code")).toBeVisible();
+  await expect(page.getByText(/phone app/i)).toHaveCount(0);
+});
+
+test("a link to a charger that does not exist says so, and sends nobody to the phone app", async ({
+  page,
+}) => {
+  await deepLink(page, "/charge/any-charger");
+  await expect(
+    page.getByText("This charger is no longer listed."),
+  ).toBeVisible();
+  await expect(page.getByText(/phone app/i)).toHaveCount(0);
+});
 
 for (const scheme of ["light", "dark"] as const)
   test(`Wallet's "Add a card" in the demo uses the demo cards (${scheme})`, async ({
