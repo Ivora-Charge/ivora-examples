@@ -138,11 +138,19 @@ const pay = (over: Partial<Pay> = {}): Pay =>
 
 describe("the charge's page above the hold", () => {
   it("under the hold it names the hold and the limit; above it, that the rest is charged at the end", () => {
-    const under = holdNote(pay(), { amount: 1200, vatIncluded: true });
+    const under = holdNote(pay(), {
+      amount: 1200,
+      currency: "EUR",
+      reported: true,
+    });
     expect(under.above).toBe(false);
     expect(under.text).toContain("€25.00");
     expect(under.text).toContain("€75.00");
-    const over = holdNote(pay(), { amount: 3141, vatIncluded: true });
+    const over = holdNote(pay(), {
+      amount: 3141,
+      currency: "EUR",
+      reported: true,
+    });
     expect(over.above).toBe(true);
     expect(over.text).toContain(
       "€25.00 is held; the rest is charged to your card at the end",
@@ -153,7 +161,8 @@ describe("the charge's page above the hold", () => {
   it("the other modes never say a rest is charged", () => {
     const note = holdNote(pay({ settlementMode: "stop_at_hold" }), {
       amount: 3141,
-      vatIncluded: true,
+      currency: "EUR",
+      reported: true,
     });
     expect(note.above).toBe(false);
     expect(note.text).toContain("never more than this");
