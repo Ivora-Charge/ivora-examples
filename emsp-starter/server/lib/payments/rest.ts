@@ -63,6 +63,10 @@ import { StripeError, StripeUnknownError, type PaymentIntent } from "./stripe";
  *   was set `failed`) is recorded: the row becomes `succeeded`, the shortfall is taken
  *   back, and the payment goes to review as `rest_late_success`. It is never charged
  *   again and never refunded automatically (N3).
+ * - **The row is written first, the payment after it**, in two writes. Should the
+ *   second be lost, `finishRest` writes it on its next pass from what the row says
+ *   (`repairEnded`): the shortfall and review of a charge that was not paid, or the
+ *   correction of one paid late.
  * - **A dispute before the second charge** skips it (`rest_skipped_dispute`) and the
  *   card is deleted at once (N5).
  * - The saved card and its Customer are deleted as soon as the payment can take no
@@ -147,6 +151,27 @@ const DECIDED: readonly (ShortfallReason | null)[] = [
   "rest_skipped_dispute",
   "hold_expired",
 ];
+
+/**
+ * The shortfall reasons a second charge that was not paid leaves on its payment. A
+ * payment whose row is `succeeded` and that still has one of them was paid late, with
+ * the write that says so lost.
+ */
+const UNPAID: readonly (ShortfallReason | null)[] = [
+  "rest_refused",
+  "rest_needs_customer",
+  "rest_too_late",
+  "rest_below_minimum",
+  "rest_skipped_dispute",
+];
+
+/**
+ * The shortfall reasons of a captured payment whose second charge has not ended: what
+ * the capture writes when one is to be made (nothing, or the part above the limit). A
+ * payment whose row is `failed` and that still has one of them lost the write of the
+ * failure.
+ */
+const OPEN: readonly (ShortfallReason | null)[] = [null, "above_limit"];
 
 export type RestPlan =
   /** Nothing above the hold to charge (or not a Charge the rest payment). */
@@ -246,6 +271,13 @@ export function skipShortfall(
       shortfallReason: "rest_below_minimum",
       review: null,
     };
+  // `deadline`, `no_card` and `no_agreement` share `rest_too_late`. The reasons a
+  // payment can carry are fixed by a check constraint in the database
+  // (emsp_payments_shortfall_reason_check), so a reason of their own would need a
+  // migration. For a person they are the same case: nothing was charged, nothing can be
+  // any more, and the payment is reviewed as `rest_not_charged`. Which of the three it
+  // was is in the audit log (`payment.rest_skipped`, `why`), and for a reserved charge
+  // that found no card, in the row's `failure_code` (`no_card`).
   return {
     shortfallAmount,
     shortfallReason: "rest_too_late",
@@ -339,11 +371,52 @@ async function succeedRest(
 }
 
 /**
+ * The payment's side of a second charge paid late: the shortfall its failure left is
+ * taken back (what is above the limit stays) and the payment goes to review as
+ * `rest_late_success`. An open dispute stays the payment's review: it is the more
+ * urgent thing to look at, and the audit log has the late success. Written only while
+ * the shortfall reason is the one read here, so of several callers one writes and
+ * audits it. Null when another caller changed the payment first.
+ */
+async function writeLateSuccess(
+  p: Payment,
+  rest: RestCharge,
+  deps: PaymentDeps,
+  details: Record<string, unknown>,
+): Promise<Payment | null> {
+  const now = nowOf(deps).toISOString();
+  const current = await fresh(p, deps);
+  const keepReview = current.review === "dispute" && !current.reviewedAt;
+  const written = await deps.payments.transition(
+    current.id,
+    [current.status],
+    {
+      ...paidShortfall(current),
+      ...(keepReview
+        ? {}
+        : { review: "rest_late_success" as const, reviewedAt: null }),
+    },
+    now,
+    { ifShortfallReason: current.shortfallReason },
+  );
+  if (!written) return null;
+  await audit(deps, "payment.rest_late_success", written, {
+    rest_id: rest.id,
+    amount: rest.amount,
+    earlier_shortfall_reason: current.shortfallReason,
+    earlier_review: current.review,
+    ...details,
+  });
+  return written;
+}
+
+/**
  * Stripe reports a second charge as paid that this server had ended as not paid (N3):
  * the money is recorded as received. The row goes `failed` → `succeeded`, the shortfall
  * the failure left is taken back (what is above the limit stays), and the payment goes
  * to review as `rest_late_success` for a person. Nothing is charged again and nothing
- * is refunded here. Once: a second report finds the row `succeeded`.
+ * is refunded here. Once: a second report finds the row `succeeded`. Should the
+ * payment's write be lost after the row's, `finishRest` makes it (`repairEnded`).
  */
 export async function recordLateSuccess(
   p: Payment,
@@ -352,31 +425,15 @@ export async function recordLateSuccess(
   deps: PaymentDeps,
   source: string,
 ): Promise<boolean> {
-  const now = nowOf(deps).toISOString();
   const done = await deps.payments.updateRest(
     rest.id,
     ["failed"],
     { status: "succeeded", paymentIntentId: pi.id, failureCode: null },
-    now,
+    nowOf(deps).toISOString(),
   );
   if (!done) return false;
-  const current = await fresh(p, deps);
-  const written = await deps.payments.transition(
-    current.id,
-    [current.status],
-    {
-      ...paidShortfall(current),
-      review: "rest_late_success",
-      reviewedAt: null,
-    },
-    now,
-  );
-  await audit(deps, "payment.rest_late_success", written ?? current, {
-    rest_id: done.id,
-    amount: done.amount,
+  await writeLateSuccess(p, done, deps, {
     earlier_failure: rest.failureCode,
-    earlier_shortfall_reason: current.shortfallReason,
-    earlier_review: current.review,
     source,
   });
   return true;
@@ -440,30 +497,117 @@ export async function cancelRest(
   }
 }
 
-type Failure = {
-  /** Stripe's code or our own word; never card data. */
-  failureCode: string;
-  paymentIntentId?: string | null;
+/**
+ * What a second charge that ended as not paid leaves on its payment, from the code
+ * stored on its row (`failure_code`), so that it can be written again from the row
+ * alone: the shortfall reason, whether the payment goes to review as
+ * `rest_not_charged`, and whether the card is blocked from guest charging (only where
+ * the bank declined).
+ *
+ * The codes are our own words (`rest_too_late`, `no_card`, `canceled`, `dispute`,
+ * `amount_too_small`, `authentication_required`) or, for a refusal by the bank,
+ * Stripe's decline code. A row without a code is read as not charged in time: nobody
+ * is blocked for a reason that is not known.
+ */
+export function failureOf(code: string | null): {
   shortfallReason: ShortfallReason;
-  /** Whether the payment goes to review as `rest_not_charged`. */
   review: boolean;
-  /** Whether the card is blocked from guest charging (the bank declined). */
   block: boolean;
-};
+} {
+  switch (code) {
+    case null:
+    case "rest_too_late":
+    case "no_card":
+    // Cancelled outside this server before it was paid.
+    case "canceled":
+      return { shortfallReason: "rest_too_late", review: true, block: false };
+    // The payment is under review as disputed already.
+    case "dispute":
+      return {
+        shortfallReason: "rest_skipped_dispute",
+        review: false,
+        block: false,
+      };
+    // Our table of minimums was wrong: an error of ours, never a refusal by the card.
+    case "amount_too_small":
+      return {
+        shortfallReason: "rest_below_minimum",
+        review: false,
+        block: false,
+      };
+    // The bank wanted the customer: nobody was there. Not a refusal to pay (A10).
+    case "authentication_required":
+      return {
+        shortfallReason: "rest_needs_customer",
+        review: true,
+        block: false,
+      };
+    default:
+      return { shortfallReason: "rest_refused", review: true, block: true };
+  }
+}
 
 /**
- * Ends a second charge as not paid, from `pending`: the row, then the payment's
- * shortfall (the whole part of the bill above the hold) with its reason and review,
- * the card block where the bank declined, and the cancel of its PaymentIntent. Only
- * the caller whose compare-and-swap on the row wins does any of it.
+ * The payment's side of a second charge that ended as not paid, from its `failed` row:
+ * the shortfall (the whole part of the bill above the hold) with its reason and
+ * review, and the card block where the bank declined. Written only while the payment
+ * still reads as it did before the charge ended, so of several callers (the one that
+ * ended the row, and a later pass that finds the write missing) one writes, audits and
+ * blocks. Returns the payment as it is afterwards.
+ */
+async function writeFailure(
+  p: Payment,
+  rest: RestCharge,
+  deps: PaymentDeps,
+  details: Record<string, unknown> = {},
+): Promise<Payment> {
+  const current = await fresh(p, deps);
+  if (current.cdrAmount === null || !OPEN.includes(current.shortfallReason))
+    return current;
+  const f = failureOf(rest.failureCode);
+  // A dispute stays the payment's review: it is the more urgent thing to look at.
+  const keepReview = current.review === "dispute" && !current.reviewedAt;
+  const written = await deps.payments.transition(
+    current.id,
+    [current.status],
+    {
+      shortfallAmount: current.cdrAmount - current.holdAmount,
+      shortfallReason: f.shortfallReason,
+      ...(f.review && !keepReview
+        ? { review: "rest_not_charged" as const, reviewedAt: null }
+        : {}),
+    },
+    nowOf(deps).toISOString(),
+    { ifShortfallReason: current.shortfallReason },
+  );
+  if (!written) return fresh(current, deps);
+  await audit(deps, "payment.rest_failed", written, {
+    rest_id: rest.id,
+    amount: rest.amount,
+    failure_code: rest.failureCode,
+    shortfall_reason: f.shortfallReason,
+    above_limit: aboveLimit(written),
+    ...details,
+  });
+  if (f.block) await blockGuestCard(written, "rest_refused", deps);
+  return written;
+}
+
+/**
+ * Ends a second charge as not paid, from `pending`: the row with its code, then what
+ * that code leaves on the payment (`failureOf`), and the cancel of its PaymentIntent.
+ * Only the caller whose compare-and-swap on the row wins goes on from it.
  */
 async function failRest(
   p: Payment,
   rest: RestCharge,
-  f: Failure,
+  f: {
+    /** Stripe's code or our own word; never card data. */
+    failureCode: string;
+    paymentIntentId?: string | null;
+  },
   deps: PaymentDeps,
 ): Promise<void> {
-  const now = nowOf(deps).toISOString();
   const failed = await deps.payments.updateRest(
     rest.id,
     ["pending"],
@@ -474,62 +618,51 @@ async function failRest(
         ? { paymentIntentId: f.paymentIntentId }
         : {}),
     },
-    now,
+    nowOf(deps).toISOString(),
   );
   if (!failed) return;
-  const current = await fresh(p, deps);
-  // A dispute stays the payment's review: it is the more urgent thing to look at.
-  const keepReview = current.review === "dispute" && !current.reviewedAt;
-  const written =
-    current.cdrAmount === null
-      ? null
-      : await deps.payments.transition(
-          current.id,
-          [current.status],
-          {
-            shortfallAmount: current.cdrAmount - current.holdAmount,
-            shortfallReason: f.shortfallReason,
-            ...(f.review && !keepReview
-              ? { review: "rest_not_charged", reviewedAt: null }
-              : {}),
-          },
-          now,
-        );
-  const after = written ?? current;
-  await audit(deps, "payment.rest_failed", after, {
-    rest_id: failed.id,
-    amount: failed.amount,
-    failure_code: failed.failureCode,
-    shortfall_reason: f.shortfallReason,
-    above_limit: aboveLimit(after),
-  });
-  if (f.block) await blockGuestCard(after, "rest_refused", deps);
+  const after = await writeFailure(p, failed, deps);
   await cancelRest(after, failed, deps);
 }
 
-/** How a card error, or a PaymentIntent's last error, ends a second charge. */
-function refusal(
+/**
+ * The payment's side of a second charge that has ended, written again where it is
+ * missing. The row and the payment are two writes: when the second was lost (the
+ * database did not answer, or the server stopped between them), the row says `failed`
+ * or `succeeded` and the payment still reads as before. From the row alone:
+ *
+ * - `failed`, and the payment has no shortfall for it: the shortfall, its reason and
+ *   the review are written, and the card blocked where the bank declined.
+ * - `succeeded`, and the payment still has the shortfall of a charge that was not
+ *   paid: it was paid late (N3); the shortfall is taken back and the payment reviewed
+ *   as `rest_late_success`.
+ *
+ * Anything else is as it should be and is left alone, so this changes a payment once.
+ */
+async function repairEnded(
+  p: Payment,
+  rest: RestCharge,
+  deps: PaymentDeps,
+): Promise<Payment> {
+  if (rest.status === "failed" && OPEN.includes(p.shortfallReason))
+    return writeFailure(p, rest, deps, { source: "repair" });
+  if (rest.status === "succeeded" && UNPAID.includes(p.shortfallReason))
+    return (
+      (await writeLateSuccess(p, rest, deps, { source: "repair" })) ??
+      fresh(p, deps)
+    );
+  return p;
+}
+
+/** The code a card error, or a PaymentIntent's last error, ends a second charge with. */
+const refusal = (
   code: string | undefined,
   declineCode: string | undefined,
-): Pick<Failure, "failureCode" | "shortfallReason" | "review" | "block"> {
-  // The bank wanted the customer: nobody was there. Not a refusal to pay (A10).
-  if (
-    code === "authentication_required" ||
-    declineCode === "authentication_required"
-  )
-    return {
-      failureCode: "authentication_required",
-      shortfallReason: "rest_needs_customer",
-      review: true,
-      block: false,
-    };
-  return {
-    failureCode: declineCode ?? code ?? "card_declined",
-    shortfallReason: "rest_refused",
-    review: true,
-    block: true,
-  };
-}
+): string =>
+  code === "authentication_required" ||
+  declineCode === "authentication_required"
+    ? "authentication_required"
+    : (declineCode ?? code ?? "card_declined");
 
 /**
  * Takes what Stripe shows of a second charge's PaymentIntent. A PaymentIntent that is
@@ -598,13 +731,7 @@ async function applyIntent(
     await failRest(
       p,
       rest,
-      {
-        failureCode: "canceled",
-        paymentIntentId: pi.id,
-        shortfallReason: "rest_too_late",
-        review: true,
-        block: false,
-      },
+      { failureCode: "canceled", paymentIntentId: pi.id },
       deps,
     );
     return;
@@ -616,7 +743,7 @@ async function applyIntent(
     p,
     rest,
     {
-      ...refusal(
+      failureCode: refusal(
         pi.status === "requires_action"
           ? "authentication_required"
           : (err.code ?? undefined),
@@ -662,15 +789,16 @@ async function restDescription(p: Payment, deps: PaymentDeps): Promise<string> {
 
 /**
  * Ends a second charge that is still `pending` and may no longer be sent: at the
- * deadline (`rest_too_late`), or because the payment was disputed first
- * (`rest_skipped_dispute`). In the order of rule 7: one lookup on Stripe; a
+ * deadline (`rest_too_late`), with no saved card left to charge (`no_card`, which
+ * leaves the same shortfall as the deadline: see `skipShortfall`), or because the
+ * payment was disputed first (`dispute`). In the order of rule 7: one lookup on Stripe; a
  * PaymentIntent found paid is recorded as paid; otherwise any found is cancelled and
  * the row is set `failed`, also when the lookup got no answer.
  */
 async function endPendingRest(
   p: Payment,
   rest: RestCharge,
-  reason: "rest_too_late" | "rest_skipped_dispute",
+  reason: "rest_too_late" | "no_card" | "dispute",
   deps: PaymentDeps,
 ): Promise<void> {
   const found = isDemo() ? null : await findRestIntent(p, rest, deps);
@@ -682,12 +810,9 @@ async function endPendingRest(
     p,
     rest,
     {
-      failureCode: reason === "rest_too_late" ? "rest_too_late" : "dispute",
+      failureCode: reason,
       paymentIntentId:
         found && found !== "unknown" ? found.id : rest.paymentIntentId,
-      shortfallReason: reason,
-      review: reason === "rest_too_late",
-      block: false,
     },
     deps,
   );
@@ -708,7 +833,7 @@ async function sendRest(
   if (!deps.stripe) return;
   if (!p.stripeCustomerId || !p.paymentMethodId || p.cardDeletedAt) {
     // No card to charge: the second charge cannot be made.
-    await endPendingRest(p, rest, "rest_too_late", deps);
+    await endPendingRest(p, rest, "no_card", deps);
     return;
   }
   // Sent before with an answer still open, or with a key Stripe may have forgotten:
@@ -745,13 +870,7 @@ async function sendRest(
       await failRest(
         p,
         rest,
-        {
-          failureCode: "amount_too_small",
-          paymentIntentId: e.paymentIntentId,
-          shortfallReason: "rest_below_minimum",
-          review: false,
-          block: false,
-        },
+        { failureCode: "amount_too_small", paymentIntentId: e.paymentIntentId },
         deps,
       );
       return;
@@ -761,7 +880,7 @@ async function sendRest(
         p,
         rest,
         {
-          ...refusal(e.code, e.declineCode),
+          failureCode: refusal(e.code, e.declineCode),
           paymentIntentId: e.paymentIntentId,
         },
         deps,
@@ -875,7 +994,8 @@ function deleteReason(p: Payment, rest: RestCharge | null, now: Date): string {
 /**
  * Takes a Charge the rest payment as far as it can go now: decides and reserves its
  * second charge, sends it or takes its result, ends it at the deadline or on a
- * dispute, retries the cancel of a failed one, deletes the saved card when the payment
+ * dispute, retries the cancel of a failed one, writes what an ended one leaves on the
+ * payment where that write was lost, deletes the saved card when the payment
  * can take no second charge, and sends the receipt once the second charge has ended.
  * See the file comment. Returns the payment as it is afterwards.
  */
@@ -955,11 +1075,13 @@ export async function finishRest(
       )
         await endPendingRest(p, rest, "rest_too_late", deps);
       else if (p.holdDisputedAt || (p.review === "dispute" && !p.reviewedAt))
-        await endPendingRest(p, rest, "rest_skipped_dispute", deps);
+        await endPendingRest(p, rest, "dispute", deps);
       else await sendRest(p, rest, deps, now);
     } else if (rest.status === "failed") await cancelRest(p, rest, deps);
     rest = await deps.payments.getRest(p.id);
     p = await fresh(p, deps);
+    // An ended charge whose payment does not say so yet: the write that was lost.
+    if (rest && rest.status !== "pending") p = await repairEnded(p, rest, deps);
   }
 
   if (cardMayGo(p, rest, now))

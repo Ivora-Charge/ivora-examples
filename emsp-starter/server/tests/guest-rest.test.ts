@@ -73,6 +73,7 @@ import {
   setStripeForTests,
 } from "@/lib/payments/registry";
 import {
+  failureOf,
   finishRest,
   planRest,
   refundableOf,
@@ -86,7 +87,11 @@ import {
   settleCdr,
   sweepPayments,
 } from "@/lib/payments/settle";
-import { MemoryPaymentStore, type Payment } from "@/lib/payments/store";
+import {
+  MemoryPaymentStore,
+  type Payment,
+  type PaymentPatch,
+} from "@/lib/payments/store";
 import { stripeClient, type PaymentIntent } from "@/lib/payments/stripe";
 import { handleEvent } from "@/lib/payments/webhook";
 import { DemoOutbox, setMailerForTests } from "@/lib/receipts/mailer";
@@ -367,6 +372,28 @@ const blockedCard = () =>
 /** Stripe does not answer the next `times` requests to `path`. */
 const noAnswer = (path: RegExp, times = 2, after = false) =>
   stripe.state.failures.push({ path, kind: "network", times, after });
+
+/**
+ * The database does not take the next write of a payment that `match` picks: it fails
+ * once, as a lost connection would. Returns how many writes were lost.
+ */
+function loseWrite(match: (patch: PaymentPatch) => boolean) {
+  const real = payments.transition.bind(payments);
+  let lost = 0;
+  vi.spyOn(payments, "transition").mockImplementation(
+    async (id, from, patch, now, options) => {
+      if (!lost && match(patch)) {
+        lost++;
+        throw new Error("the database did not answer");
+      }
+      return real(id, from, patch, now, options);
+    },
+  );
+  return () => lost;
+}
+
+const audited = (action: string) =>
+  peers.auditLog.filter((e) => e.action === action);
 
 const CHARGE = /^\/v1\/payment_intents$/;
 const CANCEL = /^\/v1\/payment_intents\/[^/]+\/cancel$/;
@@ -1479,6 +1506,391 @@ describe("N3: a payment_intent.succeeded for the second charge and the deadline,
     });
     expect((await paymentOf(g.commandId)).cardDeletedAt).not.toBeNull();
   });
+
+  it("a late success whose payment write is lost: the row says paid, and the event delivered again takes the shortfall back, once", async () => {
+    const { g, pi, past } = await paidUnknown();
+    noAnswer(CHARGE);
+    await sweepPayments(pdeps(past));
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 6500,
+      shortfallReason: "rest_too_late",
+      review: "rest_not_charged",
+    });
+    const writes = () =>
+      stripe.state.calls.filter((c) => c.method !== "GET").length;
+    const before = writes();
+    const lost = loseWrite((patch) => patch.review === "rest_late_success");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    // The row is written, the payment's write fails: the event is not acknowledged.
+    const late = new Date(past.getTime() + 3_600_000);
+    await expect(
+      webhook("payment_intent.succeeded", { ...pi }, late),
+    ).rejects.toThrow("the database did not answer");
+    expect(lost()).toBe(1);
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      paymentIntentId: pi.id,
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 6500,
+      shortfallReason: "rest_too_late",
+      review: "rest_not_charged",
+    });
+    expect(audited("payment.rest_late_success")).toEqual([]);
+
+    // Stripe delivers it again: the row is paid already, and the payment is put right.
+    await webhook("payment_intent.succeeded", { ...pi }, late);
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: "rest_late_success",
+      reviewedAt: null,
+    });
+    expect(audited("payment.rest_late_success")).toEqual([
+      expect.objectContaining({
+        details: expect.objectContaining({
+          source: "repair",
+          earlier_shortfall_reason: "rest_too_late",
+          amount: 5000,
+        }),
+      }),
+    ]);
+
+    // Again, and again by hand: nothing more, and no Stripe write at any point.
+    await webhook("payment_intent.succeeded", { ...pi }, late);
+    await finishRest(await paymentOf(g.commandId), pdeps(late));
+    expect(audited("payment.rest_late_success")).toHaveLength(1);
+    expect((await paymentOf(g.commandId)).shortfallAmount).toBe(1500);
+    expect(writes()).toBe(before);
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(stripe.state.refunds.size).toBe(0);
+  });
+
+  it("a late success leaves an open dispute review as it is: the shortfall is taken back, the dispute stays the thing to look at", async () => {
+    const { g, p, pi, past } = await paidUnknown();
+    noAnswer(CHARGE);
+    await sweepPayments(pdeps(past));
+    await webhook("charge.dispute.created", {
+      object: "dispute",
+      id: "dp_late0001",
+      payment_intent: p.paymentIntentId,
+      status: "needs_response",
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 6500,
+      shortfallReason: "rest_too_late",
+      review: "dispute",
+      reviewedAt: null,
+    });
+
+    const late = new Date(past.getTime() + 3_600_000);
+    await webhook("payment_intent.succeeded", { ...pi }, late);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "succeeded" });
+    const after = await paymentOf(g.commandId);
+    expect(after).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: "dispute",
+      reviewedAt: null,
+    });
+    expect(after.holdDisputedAt).not.toBeNull();
+    // The late success is still on record for the person who looks at the dispute.
+    expect(audited("payment.rest_late_success")).toEqual([
+      expect.objectContaining({
+        details: expect.objectContaining({
+          source: "webhook",
+          earlier_review: "dispute",
+        }),
+      }),
+    ]);
+  });
+
+  it("a dispute review that a person has closed does not hold a late success back", async () => {
+    const { g, p, pi, past } = await paidUnknown();
+    noAnswer(CHARGE);
+    await sweepPayments(pdeps(past));
+    await webhook("charge.dispute.created", {
+      object: "dispute",
+      id: "dp_late0002",
+      payment_intent: p.paymentIntentId,
+      status: "needs_response",
+    });
+    const reviewed = new Date(past.getTime() + 60_000).toISOString();
+    await payments.transition(
+      p.id,
+      ["captured"],
+      { reviewedAt: reviewed },
+      reviewed,
+    );
+    await webhook(
+      "payment_intent.succeeded",
+      { ...pi },
+      new Date(past.getTime() + 3_600_000),
+    );
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallReason: "above_limit",
+      review: "rest_late_success",
+      reviewedAt: null,
+    });
+  });
+
+  it("a PaymentIntent marked as this payment's second charge but for another amount is left alone, pending or failed", async () => {
+    const { g, pi, past } = await paidUnknown();
+    const wrong = { ...pi, amount: 4999, amount_received: 4999 };
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const ignored = () =>
+      errors.mock.calls.filter((c) =>
+        String(c[0]).includes(
+          "a PaymentIntent that is not its own was ignored",
+        ),
+      ).length;
+
+    // Pending: the event is not taken as the result. (Stripe does not answer the
+    // request the pass then sends again, so the row shows only what the event did.)
+    noAnswer(CHARGE);
+    await webhook("payment_intent.succeeded", wrong);
+    expect(ignored()).toBe(1);
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "pending",
+      amount: 5000,
+      paymentIntentId: null,
+    });
+    expect((await paymentOf(g.commandId)).shortfallReason).toBe("above_limit");
+
+    // Failed at the deadline: the same event is not a late success either.
+    noAnswer(CHARGE);
+    await sweepPayments(pdeps(past));
+    expect(await restOf(g.commandId)).toMatchObject({ status: "failed" });
+    const late = new Date(past.getTime() + 3_600_000);
+    await webhook("payment_intent.succeeded", wrong, late);
+    expect(ignored()).toBe(2);
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "rest_too_late",
+      paymentIntentId: null,
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 6500,
+      shortfallReason: "rest_too_late",
+      review: "rest_not_charged",
+    });
+    expect(audited("payment.rest_late_success")).toEqual([]);
+
+    // The guard is what held it: the PaymentIntent for the reserved amount is taken.
+    await webhook("payment_intent.succeeded", { ...pi }, late);
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      amount: 5000,
+      paymentIntentId: pi.id,
+    });
+    expect(ignored()).toBe(2);
+  });
+});
+
+describe("the payment's write after the row's is lost (the two are separate writes)", () => {
+  it("a refusal whose payment write is lost: the next sweep writes the shortfall and the review, blocks the card, and finishes; once", async () => {
+    const g = await charging({ later: "declined" });
+    const customer = await customerOf(g.commandId);
+    const lost = loseWrite((patch) => patch.shortfallReason === "rest_refused");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const p0 = await billed(g, 40);
+    expect(lost()).toBe(1);
+    // The row says the bank declined; the payment says nothing of it yet.
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "generic_decline",
+      canceledAt: null,
+    });
+    expect(p0).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: null,
+      cardDeletedAt: null,
+    });
+    expect(await blockedCard()).toBe(false);
+    expect(audited("payment.rest_failed")).toEqual([]);
+    expect(outbox.sent.filter((m) => /receipt/i.test(m.subject))).toEqual([]);
+
+    await sweepPayments(pdeps());
+    const p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({
+      status: "captured",
+      capturedAmount: 2500,
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+      reviewedAt: null,
+    });
+    expect(guests.blocks).toEqual([
+      expect.objectContaining({ reason: "rest_refused", paymentId: p.id }),
+    ]);
+    expect(audited("payment.rest_failed")).toEqual([
+      expect.objectContaining({
+        details: expect.objectContaining({
+          source: "repair",
+          failure_code: "generic_decline",
+          shortfall_reason: "rest_refused",
+          amount: 1500,
+        }),
+      }),
+    ]);
+    // And the rest of the pass: the cancel, the card, the receipt.
+    expect((await restOf(g.commandId))!.canceledAt).not.toBeNull();
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(stripe.state.customers.has(customer)).toBe(false);
+    const [mail] = outbox.sent.filter((m) => /receipt/i.test(m.subject));
+    expect(mail.text).toContain("The rest was not charged.");
+    // Charged nothing more: the one request the bank declined.
+    expect(restCalls()).toHaveLength(1);
+
+    // Later passes change nothing.
+    const n = stripe.state.calls.length;
+    await sweepPayments(pdeps());
+    await finishRest(p, pdeps());
+    expect(audited("payment.rest_failed")).toHaveLength(1);
+    expect(guests.blocks).toHaveLength(1);
+    expect(stripe.state.calls.length).toBe(n);
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+    });
+  });
+
+  it("a failure at the deadline whose payment write is lost is written by the next sweep, with no block", async () => {
+    const g = await charging();
+    noAnswer(CHARGE);
+    const p0 = await billed(g, 40);
+    const past = new Date(Date.parse(p0.restDeadline!) + 1000);
+    const lost = loseWrite(
+      (patch) => patch.shortfallReason === "rest_too_late",
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await sweepPayments(pdeps(past));
+    expect(lost()).toBe(1);
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "rest_too_late",
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallReason: null,
+      review: null,
+      cardDeletedAt: null,
+    });
+
+    await sweepPayments(pdeps(new Date(past.getTime() + 60_000)));
+    const p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_too_late",
+      review: "rest_not_charged",
+    });
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(guests.blocks).toEqual([]);
+    expect(stripe.restIntents()).toEqual([]);
+  });
+
+  it("a repair leaves an open dispute review as it is", async () => {
+    const g = await charging({ later: "declined" });
+    const lost = loseWrite((patch) => patch.shortfallReason === "rest_refused");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const p0 = await billed(g, 40);
+    expect(lost()).toBe(1);
+    await webhook("charge.dispute.created", {
+      object: "dispute",
+      id: "dp_repair001",
+      payment_intent: p0.paymentIntentId,
+      status: "needs_response",
+    });
+    // The dispute's own pass repaired it, and the dispute stays the review.
+    const p = await paymentOf(g.commandId);
+    expect(p).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "dispute",
+      reviewedAt: null,
+    });
+  });
+
+  it("a second charge that was paid in the ordinary way is left alone: no payment write at all", async () => {
+    const paid = await charging();
+    const q0 = await billed(paid, 90);
+    expect(await restOf(paid.commandId)).toMatchObject({ status: "succeeded" });
+    const writes = vi.spyOn(payments, "transition");
+    const q = await finishRest(q0, pdeps());
+    expect(q).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: null,
+    });
+    await sweepPayments(pdeps());
+    expect(writes).not.toHaveBeenCalled();
+    expect(audited("payment.rest_late_success")).toEqual([]);
+    expect(audited("payment.rest_failed")).toEqual([]);
+  });
+
+  it("what a failed row leaves on its payment is read from its stored code alone", () => {
+    const late = { shortfallReason: "rest_too_late", review: true };
+    expect(failureOf("rest_too_late")).toEqual({ ...late, block: false });
+    expect(failureOf("no_card")).toEqual({ ...late, block: false });
+    expect(failureOf("canceled")).toEqual({ ...late, block: false });
+    // No code: not charged in time, and nobody is blocked for an unknown reason.
+    expect(failureOf(null)).toEqual({ ...late, block: false });
+    expect(failureOf("dispute")).toEqual({
+      shortfallReason: "rest_skipped_dispute",
+      review: false,
+      block: false,
+    });
+    expect(failureOf("amount_too_small")).toEqual({
+      shortfallReason: "rest_below_minimum",
+      review: false,
+      block: false,
+    });
+    expect(failureOf("authentication_required")).toEqual({
+      shortfallReason: "rest_needs_customer",
+      review: true,
+      block: false,
+    });
+    // Anything else is the bank's own decline code.
+    for (const code of [
+      "generic_decline",
+      "insufficient_funds",
+      "card_declined",
+    ])
+      expect(failureOf(code)).toEqual({
+        shortfallReason: "rest_refused",
+        review: true,
+        block: true,
+      });
+  });
+
+  it("a reserved charge that finds no saved card ends as no_card on its row, with the deadline's shortfall rest_too_late", async () => {
+    const g = await charging();
+    noAnswer(CHARGE);
+    const p0 = await billed(g, 40);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "pending" });
+    // The card's ID is gone from the payment (it cannot happen by this code's own
+    // writes; the pass must still end the charge and never send it).
+    payments.payments.get(p0.id)!.paymentMethodId = null;
+    const sent = restCalls().length;
+    const p = await finishRest(p0, pdeps());
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "no_card",
+    });
+    expect(p).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_too_late",
+      review: "rest_not_charged",
+    });
+    expect(restCalls()).toHaveLength(sent);
+    expect(guests.blocks).toEqual([]);
+  });
 });
 
 describe("disputes of either charge (section 6, N5)", () => {
@@ -1486,7 +1898,8 @@ describe("disputes of either charge (section 6, N5)", () => {
     type: string,
     pi: string | null,
     status = "needs_response",
-  ) => webhook(type, { object: "dispute", payment_intent: pi, status });
+    id?: string,
+  ) => webhook(type, { object: "dispute", id, payment_intent: pi, status });
 
   it("N5: a dispute on the hold before the second charge skips it, shortfall rest_skipped_dispute, and the card is deleted at once", async () => {
     const g = await charging();
@@ -1565,6 +1978,119 @@ describe("disputes of either charge (section 6, N5)", () => {
     await dispute("charge.dispute.updated", p0.paymentIntentId, "won");
     p = await paymentOf(g.commandId);
     expect(p.holdDisputedAt).toBeNull();
+  });
+
+  it("an open dispute event that comes after the dispute closed is older: the charge is not marked disputed again", async () => {
+    const g = await charging();
+    const p0 = await billed(g, 40);
+    const rest = (await restOf(g.commandId))!;
+    const hold = p0.paymentIntentId;
+    await dispute("charge.dispute.created", hold, "needs_response", "dp_a");
+    expect((await paymentOf(g.commandId)).holdDisputedAt).not.toBeNull();
+    await dispute("charge.dispute.closed", hold, "won", "dp_a");
+    let p = await paymentOf(g.commandId);
+    expect(p.holdDisputedAt).toBeNull();
+    expect(audited("payment.dispute_closed")).toEqual([
+      expect.objectContaining({
+        subjectId: p.id,
+        details: expect.objectContaining({
+          charge: "hold",
+          dispute_id: "dp_a",
+          dispute_status: "won",
+        }),
+      }),
+    ]);
+    // A person has looked at it.
+    const reviewed = new Date().toISOString();
+    await payments.transition(
+      p.id,
+      ["captured"],
+      { reviewedAt: reviewed },
+      reviewed,
+    );
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // Stripe delivers the older events late: the start, and an update still open.
+    await dispute("charge.dispute.created", hold, "needs_response", "dp_a");
+    await dispute("charge.dispute.updated", hold, "under_review", "dp_a");
+    p = await paymentOf(g.commandId);
+    expect(p.holdDisputedAt).toBeNull();
+    expect(p).toMatchObject({ review: "dispute", reviewedAt: reviewed });
+    expect(refundableOf(p, await restOf(g.commandId), [])).toMatchObject({
+      hold: 2500,
+      rest: 1500,
+      disputed: [],
+    });
+    // The end delivered again adds nothing.
+    await dispute("charge.dispute.closed", hold, "won", "dp_a");
+    expect(audited("payment.dispute_closed")).toHaveLength(1);
+
+    // The same dispute's end says nothing of the other charge, or of another dispute.
+    await dispute(
+      "charge.dispute.created",
+      rest.paymentIntentId,
+      "needs_response",
+      "dp_a",
+    );
+    expect((await restOf(g.commandId))!.disputedAt).not.toBeNull();
+    await dispute("charge.dispute.created", hold, "needs_response", "dp_b");
+    p = await paymentOf(g.commandId);
+    expect(p.holdDisputedAt).not.toBeNull();
+    expect(p).toMatchObject({ review: "dispute", reviewedAt: null });
+    // An end already recorded for dp_a does not clear dp_b's mark.
+    await dispute("charge.dispute.closed", hold, "won", "dp_a");
+    expect((await paymentOf(g.commandId)).holdDisputedAt).not.toBeNull();
+    await dispute("charge.dispute.closed", hold, "lost", "dp_b");
+    expect((await paymentOf(g.commandId)).holdDisputedAt).toBeNull();
+  });
+
+  it("the end of a dispute that comes before its start: the start, when it comes, does not mark the second charge", async () => {
+    const g = await charging();
+    await billed(g, 40);
+    const rest = (await restOf(g.commandId))!;
+    await dispute(
+      "charge.dispute.closed",
+      rest.paymentIntentId,
+      "lost",
+      "dp_c",
+    );
+    expect((await restOf(g.commandId))!.disputedAt).toBeNull();
+    expect((await paymentOf(g.commandId)).review).toBe("dispute");
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await dispute(
+      "charge.dispute.created",
+      rest.paymentIntentId,
+      "needs_response",
+      "dp_c",
+    );
+    expect((await restOf(g.commandId))!.disputedAt).toBeNull();
+    expect(audited("payment.dispute_closed")).toHaveLength(1);
+  });
+
+  it("the record of a dispute's end is not written: the event fails, and is taken when delivered again", async () => {
+    const g = await charging();
+    const p0 = await billed(g, 40);
+    const hold = p0.paymentIntentId;
+    await dispute("charge.dispute.created", hold, "needs_response", "dp_d");
+    const real = peers.audit.bind(peers);
+    let failed = false;
+    vi.spyOn(peers, "audit").mockImplementation(async (entry) => {
+      if (!failed && entry.action === "payment.dispute_closed") {
+        failed = true;
+        throw new Error("the database did not answer");
+      }
+      return real(entry);
+    });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(
+      dispute("charge.dispute.closed", hold, "won", "dp_d"),
+    ).rejects.toThrow("the database did not answer");
+    await dispute("charge.dispute.closed", hold, "won", "dp_d");
+    expect((await paymentOf(g.commandId)).holdDisputedAt).toBeNull();
+    expect(audited("payment.dispute_closed")).toHaveLength(1);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await dispute("charge.dispute.created", hold, "needs_response", "dp_d");
+    expect((await paymentOf(g.commandId)).holdDisputedAt).toBeNull();
   });
 });
 
