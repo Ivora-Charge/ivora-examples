@@ -18,7 +18,7 @@
     "screenshots": "playwright test -c playwright.screens.config.ts"
   },
   "dependencies": {
-    "next": "^16.4.6",
+    "next": "^16.5.0",
     "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -26,12 +26,12 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
-    "@playwright/test": "~1.65.1",
+    "@playwright/test": "~1.65.2",
     "@types/node": "^26.6.11",
     "@types/pg": "^8.23.1",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }
