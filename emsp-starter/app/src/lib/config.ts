@@ -46,6 +46,14 @@ export const config = {
       ? v
       : undefined;
   },
+  /**
+   * Your Stripe custom domain for Checkout, if you set one up: a host name only. A
+   * guest's card page is opened on checkout.stripe.com or here, nowhere else.
+   */
+  get checkoutDomain(): string | undefined {
+    const v = clean(process.env.EXPO_PUBLIC_CHECKOUT_DOMAIN)?.toLowerCase();
+    return v && /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(v) ? v : undefined;
+  },
   /** Attribution your map provider requires, shown on the map. */
   get mapAttribution(): string | undefined {
     return clean(process.env.EXPO_PUBLIC_MAP_ATTRIBUTION);
