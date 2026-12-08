@@ -117,6 +117,7 @@ describe("the card page the web build leaves for", () => {
   it.each([
     "http://pay.example.com/c/pay/cs_test_1",
     "https://pay.example.com.evil.test/c/pay/cs_test_1",
+    "https://evil-pay.example.com/c/pay/cs_test_1",
     "https://user@pay.example.com/c/pay/cs_test_1",
     "https://:secret@pay.example.com/c/pay/cs_test_1",
     "https://user:secret@pay.example.com/c/pay/cs_test_1",

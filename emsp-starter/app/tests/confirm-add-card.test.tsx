@@ -218,6 +218,77 @@ describe("the web confirm screen without a saved card", () => {
     expect(assign).not.toHaveBeenCalled();
   });
 
+  /** Presses "Add a card" with the server answering this address; where it went. */
+  const addWith = async (url: string) => {
+    checkout = () => json({ mode: "live", url });
+    await open();
+    await press("add-card");
+    await vi.waitFor(() =>
+      expect(sent).toEqual(["POST /api/v1/cards/checkout"]),
+    );
+  };
+
+  it.each([
+    "http://checkout.stripe.com/c/pay/cs_test_1",
+    "https://example.com/c/pay/cs_test_1",
+    "https://checkout.stripe.com.evil.test/c/pay/cs_test_1",
+    "https://evil-checkout.stripe.com/c/pay/cs_test_1",
+    "https://checkout.stripe.com:8443/c/pay/cs_test_1",
+    "https://checkout.stripe.com@example.com/c/pay/cs_test_1",
+    "https://user@checkout.stripe.com/c/pay/cs_test_1",
+    "https://:secret@checkout.stripe.com/c/pay/cs_test_1",
+    "https://user:secret@checkout.stripe.com/c/pay/cs_test_1",
+  ])("never opens %j, and says so", async (url) => {
+    await addWith(url);
+    await vi.waitFor(() =>
+      expect(byId("confirm-add-card-note")?.textContent).toBe(
+        "Couldn't save the card. Try again.",
+      ),
+    );
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("opens the checked address even when the server's is oddly written", async () => {
+    await addWith("https:checkout.stripe.com/c/pay/x");
+    await vi.waitFor(() =>
+      expect(assign).toHaveBeenCalledWith(
+        "https://checkout.stripe.com/c/pay/x",
+      ),
+    );
+  });
+
+  describe("with the deployer's own Checkout domain", () => {
+    beforeEach(() => {
+      vi.stubEnv("EXPO_PUBLIC_CHECKOUT_DOMAIN", " Pay.Example.com ");
+    });
+
+    it.each([
+      "https://pay.example.com/c/pay/cs_test_1",
+      "https://checkout.stripe.com/c/pay/cs_test_1",
+    ])("opens %j", async (url) => {
+      await addWith(url);
+      await vi.waitFor(() => expect(assign).toHaveBeenCalledWith(url));
+    });
+
+    it.each([
+      "http://pay.example.com/c/pay/cs_test_1",
+      "https://other.example.com/c/pay/cs_test_1",
+      "https://pay.example.com.evil.test/c/pay/cs_test_1",
+      "https://evil-pay.example.com/c/pay/cs_test_1",
+      "https://user@pay.example.com/c/pay/cs_test_1",
+      "https://:secret@pay.example.com/c/pay/cs_test_1",
+      "https://user:secret@pay.example.com/c/pay/cs_test_1",
+    ])("never opens %j", async (url) => {
+      await addWith(url);
+      await vi.waitFor(() =>
+        expect(byId("confirm-add-card-note")?.textContent).toBe(
+          "Couldn't save the card. Try again.",
+        ),
+      );
+      expect(assign).not.toHaveBeenCalled();
+    });
+  });
+
   it("in demo mode says the demo cards are used", async () => {
     checkout = () => json({ mode: "demo", url: null });
     await open();
