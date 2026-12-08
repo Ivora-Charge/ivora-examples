@@ -99,6 +99,7 @@ import { setSessionStoreForTests } from "@/lib/sessions/registry";
 import { MemorySessionStore } from "@/lib/sessions/store";
 import { setTokenStoreForTests } from "@/lib/tokens/registry";
 import { MemoryTokenStore } from "@/lib/tokens/store";
+import { gated, transitionOf } from "./support/gate";
 import { createMockStripe, type MockStripe } from "./support/mock-stripe";
 import {
   emspHandler,
@@ -1893,6 +1894,374 @@ describe("the payment's write after the row's is lost (the two are separate writ
   });
 });
 
+describe("two callers at once on one second charge (the compare-and-set guards)", () => {
+  /** One caller's deps: its own gates around the one payment store. */
+  const caller = (at?: Date) => {
+    const gate = gated(payments);
+    return { gate, deps: { ...pdeps(at), payments: gate.store } };
+  };
+  const failureWrite = (reason: string) =>
+    transitionOf<PaymentPatch>((patch) => patch.shortfallReason === reason);
+  const lateWrite = transitionOf<PaymentPatch>(
+    (patch) => patch.review === "rest_late_success",
+  );
+
+  /** The bank declined, and the payment's write of that was lost. */
+  async function refusedUnwritten() {
+    const g = await charging({ later: "declined" });
+    const lost = loseWrite((patch) => patch.shortfallReason === "rest_refused");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const p0 = await billed(g, 40);
+    expect(lost()).toBe(1);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "failed" });
+    expect(p0).toMatchObject({ shortfallReason: null, review: null });
+    return { g, p0 };
+  }
+
+  /** Stripe made the charge, its answer was lost: pending here, paid there. */
+  async function paidUnknown() {
+    const g = await charging();
+    noAnswer(CHARGE, 2, true);
+    const p = await billed(g, 90);
+    const [pi] = stripe.restIntents();
+    expect(pi).toMatchObject({ status: "succeeded", amount_received: 5000 });
+    return { g, p, pi, past: new Date(Date.parse(p.restDeadline!) + 1000) };
+  }
+
+  it("writeFailure: two passes that both read the payment before either writes; one writes, audits and blocks", async () => {
+    const { g, p0 } = await refusedUnwritten();
+    const blocking = vi.spyOn(guests, "block");
+    const a = caller();
+    const b = caller();
+    const stopA = a.gate.stopBefore(failureWrite("rest_refused"));
+    const stopB = b.gate.stopBefore(failureWrite("rest_refused"));
+    const both = Promise.all([finishRest(p0, a.deps), finishRest(p0, b.deps)]);
+    // Both have read the payment as it was, and are about to write the same thing.
+    await Promise.all([stopA.reached, stopB.reached]);
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallReason: null,
+    });
+    stopA.release();
+    stopB.release();
+    await both;
+
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+    });
+    expect(audited("payment.rest_failed")).toHaveLength(1);
+    expect(blocking).toHaveBeenCalledTimes(1);
+    expect(guests.blocks).toHaveLength(1);
+    expect(audited("guest.card_blocked")).toHaveLength(1);
+    // And the rest of the two passes, once each: the cancel, the card, the receipt.
+    expect(audited("payment.rest_cancelled")).toHaveLength(1);
+    expect(audited("payment.card_deleted")).toHaveLength(1);
+    expect(outbox.sent.filter((m) => /receipt/i.test(m.subject))).toHaveLength(
+      1,
+    );
+    expect(restCalls()).toHaveLength(1);
+  });
+
+  it("writeFailure: the caller that ended the row stops before the payment's write, a whole pass runs, and it then writes nothing (the OPEN guard)", async () => {
+    const g = await charging({ later: "declined" });
+    noAnswer(CHARGE);
+    const p0 = await billed(g, 40);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "pending" });
+    const blocking = vi.spyOn(guests, "block");
+    // A sends the charge, the bank declines, A sets the row failed, and stops there.
+    const a = caller();
+    const stop = a.gate.stopAfter(
+      (method, args) =>
+        method === "updateRest" &&
+        (args[2] as { status?: string }).status === "failed",
+    );
+    const first = finishRest(p0, a.deps);
+    await stop.reached;
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallReason: null,
+    });
+    // B is a whole pass: it finds the row failed and the payment's write missing.
+    const p = await finishRest(p0, pdeps());
+    expect(p).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+    });
+    expect(audited("payment.rest_failed")).toHaveLength(1);
+    expect(blocking).toHaveBeenCalledTimes(1);
+    // A person closes the review before A goes on: A must not open it again.
+    const reviewed = new Date().toISOString();
+    await payments.transition(
+      p.id,
+      ["captured"],
+      { reviewedAt: reviewed },
+      reviewed,
+    );
+    stop.release();
+    await first;
+
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+      reviewedAt: reviewed,
+    });
+    expect(audited("payment.rest_failed")).toHaveLength(1);
+    expect(blocking).toHaveBeenCalledTimes(1);
+    expect(guests.blocks).toHaveLength(1);
+    // One second charge on Stripe: the one the bank declined.
+    expect(stripe.restIntents()).toHaveLength(1);
+  });
+
+  it("writeLateSuccess: two passes that both read the unpaid shortfall before either takes it back; one writes and audits", async () => {
+    const { g, pi, past } = await paidUnknown();
+    noAnswer(CHARGE);
+    await sweepPayments(pdeps(past));
+    const lost = loseWrite((patch) => patch.review === "rest_late_success");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const late = new Date(past.getTime() + 3_600_000);
+    await expect(
+      webhook("payment_intent.succeeded", { ...pi }, late),
+    ).rejects.toThrow("the database did not answer");
+    expect(lost()).toBe(1);
+    // The row says paid; the payment still has the shortfall of a charge that was not.
+    expect(await restOf(g.commandId)).toMatchObject({ status: "succeeded" });
+    const p0 = await paymentOf(g.commandId);
+    expect(p0).toMatchObject({ shortfallReason: "rest_too_late" });
+
+    const a = caller(late);
+    const b = caller(late);
+    const stopA = a.gate.stopBefore(lateWrite);
+    const stopB = b.gate.stopBefore(lateWrite);
+    const both = Promise.all([finishRest(p0, a.deps), finishRest(p0, b.deps)]);
+    await Promise.all([stopA.reached, stopB.reached]);
+    stopA.release();
+    stopB.release();
+    await both;
+
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: "rest_late_success",
+      reviewedAt: null,
+    });
+    expect(audited("payment.rest_late_success")).toHaveLength(1);
+    expect(guests.blocks).toEqual([]);
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(stripe.state.refunds.size).toBe(0);
+  });
+
+  /** A row failed at the deadline whose payment write was lost, paid on Stripe. */
+  async function tooLateUnwritten() {
+    const { g, pi, past } = await paidUnknown();
+    noAnswer(CHARGE);
+    const lost = loseWrite(
+      (patch) => patch.shortfallReason === "rest_too_late",
+    );
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    await sweepPayments(pdeps(past));
+    expect(lost()).toBe(1);
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "failed",
+      failureCode: "rest_too_late",
+    });
+    const p0 = await paymentOf(g.commandId);
+    expect(p0).toMatchObject({ shortfallReason: "above_limit", review: null });
+    return { g, pi, p0, late: new Date(past.getTime() + 3_600_000) };
+  }
+
+  it("writeFailure reads the row again: a late success that lands after the payment was read leaves no failure to write", async () => {
+    const { g, pi, p0, late } = await tooLateUnwritten();
+    // The repair's pass stops inside writeFailure, between its read of the payment and
+    // its read of the row: the third read of the row in a pass over a failed charge.
+    const a = caller(late);
+    let rowReads = 0;
+    const stop = a.gate.stopBefore(
+      (method) => method === "getRest" && ++rowReads === 3,
+    );
+    const pass = finishRest(p0, a.deps);
+    await stop.reached;
+    await webhook("payment_intent.succeeded", { ...pi }, late);
+    expect(await restOf(g.commandId)).toMatchObject({ status: "succeeded" });
+    stop.release();
+    await pass;
+
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: "rest_late_success",
+      reviewedAt: null,
+    });
+    // The failure was never written to the payment, so there is none in the log.
+    expect(audited("payment.rest_failed")).toEqual([]);
+    expect(audited("payment.rest_late_success")).toHaveLength(1);
+    expect(guests.blocks).toEqual([]);
+  });
+
+  it("writeFailure reads the row once more after its write: a late success that lands just before the write is put right in the same pass", async () => {
+    const { g, pi, p0, late } = await tooLateUnwritten();
+    const a = caller(late);
+    const stop = a.gate.stopBefore(failureWrite("rest_too_late"));
+    const pass = finishRest(p0, a.deps);
+    await stop.reached;
+    // The row and the payment were both read as not paid. Now the money arrives.
+    await webhook("payment_intent.succeeded", { ...pi }, late);
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallReason: "above_limit",
+      review: "rest_late_success",
+    });
+    stop.release();
+    const after = await pass;
+
+    // Not left as paid with the shortfall of a charge that was not, for a later pass.
+    expect(await restOf(g.commandId)).toMatchObject({ status: "succeeded" });
+    expect(after).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: "rest_late_success",
+      reviewedAt: null,
+    });
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "above_limit",
+      review: "rest_late_success",
+    });
+    expect(guests.blocks).toEqual([]);
+    expect(stripe.restIntents()).toHaveLength(1);
+    expect(stripe.state.refunds.size).toBe(0);
+  });
+});
+
+describe("the card block of a refused second charge is a write of its own", () => {
+  const SUBJECT = () => fingerprintHash("fpSampleCard0001");
+
+  /** The store does not take the next `times` card blocks. */
+  function loseBlocks(times: number) {
+    const real = guests.block.bind(guests);
+    let lost = 0;
+    const spy = vi.spyOn(guests, "block").mockImplementation(async (input) => {
+      if (lost < times) {
+        lost++;
+        throw new Error("the database did not answer");
+      }
+      return real(input);
+    });
+    return { spy, lost: () => lost };
+  }
+
+  it("a block that failed is made by a later pass, once, and never again after an admin lifts it", async () => {
+    const g = await charging({ later: "declined" });
+    // Lost when the failure is written, and again when the same pass looks for it.
+    const { spy, lost } = loseBlocks(2);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const p = await billed(g, 40);
+    expect(lost()).toBe(2);
+    expect(p).toMatchObject({
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+    });
+    expect(p.cardDeletedAt).not.toBeNull();
+    expect(audited("payment.rest_failed")).toHaveLength(1);
+    expect(await blockedCard()).toBe(false);
+    expect(audited("guest.card_blocked")).toEqual([]);
+
+    // The next pass over the payment finds the block missing and makes it.
+    await finishRest(p, pdeps());
+    expect(guests.blocks).toEqual([
+      expect.objectContaining({
+        kind: "card",
+        subject: SUBJECT(),
+        reason: "rest_refused",
+        paymentId: p.id,
+      }),
+    ]);
+    expect(audited("guest.card_blocked")).toEqual([
+      expect.objectContaining({
+        subjectId: p.id,
+        details: expect.objectContaining({ reason: "rest_refused" }),
+      }),
+    ]);
+    expect(spy).toHaveBeenCalledTimes(3);
+
+    // Later passes ask nothing more of the block, and change nothing else.
+    await finishRest(p, pdeps());
+    await sweepPayments(pdeps());
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(audited("payment.rest_failed")).toHaveLength(1);
+
+    // An admin lifts it: it stays lifted.
+    await guests.liftBlock(
+      guests.blocks[0].id,
+      "admin:test",
+      new Date().toISOString(),
+    );
+    await finishRest(p, pdeps());
+    expect(await blockedCard()).toBe(false);
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(restCalls()).toHaveLength(1);
+  });
+
+  it("a card that was blocked already is recorded once, and later passes do not ask again", async () => {
+    const g = await charging({ later: "declined" });
+    await guests.block({
+      kind: "card",
+      subject: SUBJECT(),
+      reason: "admin",
+      paymentId: null,
+      actor: "admin:test",
+    });
+    const spy = vi.spyOn(guests, "block");
+    const p = await billed(g, 40);
+    expect(p).toMatchObject({ shortfallReason: "rest_refused" });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(guests.blocks).toEqual([
+      expect.objectContaining({ reason: "admin" }),
+    ]);
+    expect(audited("guest.card_blocked")).toEqual([
+      expect.objectContaining({
+        details: expect.objectContaining({
+          reason: "rest_refused",
+          in_force: true,
+        }),
+      }),
+    ]);
+    await finishRest(p, pdeps());
+    await finishRest(p, pdeps());
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(audited("guest.card_blocked")).toHaveLength(1);
+  });
+
+  it("the log of blocks cannot be read: the pass goes on, and a later one makes the block", async () => {
+    const g = await charging({ later: "declined" });
+    const { lost } = loseBlocks(2);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const p = await billed(g, 40);
+    expect(lost()).toBe(2);
+    const real = peers.listAudit.bind(peers);
+    let unread = 0;
+    vi.spyOn(peers, "listAudit").mockImplementation(
+      async (id, limit, action) => {
+        if (!unread && action === "guest.card_blocked") {
+          unread++;
+          throw new Error("the database did not answer");
+        }
+        return real(id, limit, action);
+      },
+    );
+    // Not read: nothing is blocked on a guess, and the pass does not fail.
+    await finishRest(p, pdeps());
+    expect(unread).toBe(1);
+    expect(await blockedCard()).toBe(false);
+    expect(
+      errors.mock.calls.some((c) => String(c[0]).includes("was not finished")),
+    ).toBe(true);
+    await finishRest(p, pdeps());
+    expect(await blockedCard()).toBe(true);
+    expect(guests.blocks).toHaveLength(1);
+  });
+});
+
 describe("disputes of either charge (section 6, N5)", () => {
   const dispute = (
     type: string,
@@ -2091,6 +2460,179 @@ describe("disputes of either charge (section 6, N5)", () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     await dispute("charge.dispute.created", hold, "needs_response", "dp_d");
     expect((await paymentOf(g.commandId)).holdDisputedAt).toBeNull();
+  });
+
+  describe("an open event and the end of the same dispute, handled at once", () => {
+    /** A dispute event handled by a caller with its own gates around the audit log. */
+    const disputeBy = (
+      gate: ReturnType<typeof gated<MemoryPeerStore>>,
+      type: string,
+      pi: string | null,
+      status: string,
+      id: string,
+    ) =>
+      handleEvent(
+        {
+          id: `evt_${++evt}race`,
+          type,
+          data: {
+            object: { object: "dispute", id, payment_intent: pi, status },
+          },
+        },
+        { ...pdeps(undefined, "webhook"), peers: gate.store },
+      );
+    const ends = (method: string, args: unknown[]) =>
+      method === "listAudit" && args[2] === "payment.dispute_closed";
+
+    /** Both charges made; which one is disputed, and how to read its mark. */
+    async function twoCharges(charge: "hold" | "rest") {
+      const g = await charging();
+      const p0 = await billed(g, 40);
+      const rest = (await restOf(g.commandId))!;
+      expect(rest).toMatchObject({ status: "succeeded" });
+      const intent =
+        charge === "hold" ? p0.paymentIntentId : rest.paymentIntentId;
+      const mark = async () =>
+        charge === "hold"
+          ? (await paymentOf(g.commandId)).holdDisputedAt
+          : (await restOf(g.commandId))!.disputedAt;
+      const refundable = async () =>
+        refundableOf(
+          await paymentOf(g.commandId),
+          await restOf(g.commandId),
+          [],
+        );
+      return { g, intent, mark, refundable };
+    }
+
+    for (const charge of ["hold", "rest"] as const) {
+      it(`the ${charge}'s charge: an open event that read the log before the end was recorded takes its own mark back`, async () => {
+        const { g, intent, mark, refundable } = await twoCharges(charge);
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        // The open event has read that the dispute has not ended, and stops there.
+        const open = gated(peers);
+        const stop = open.stopAfter(ends);
+        const opening = disputeBy(
+          open,
+          "charge.dispute.created",
+          intent,
+          "needs_response",
+          "dp_race1",
+        );
+        await stop.reached;
+        expect(await mark()).toBeNull();
+        // The end is handled whole: nothing to clear yet, and its record is written.
+        await dispute("charge.dispute.closed", intent, "won", "dp_race1");
+        expect(audited("payment.dispute_closed")).toHaveLength(1);
+        const reviewed = new Date().toISOString();
+        await payments.transition(
+          (await paymentOf(g.commandId)).id,
+          ["captured"],
+          { reviewedAt: reviewed },
+          reviewed,
+        );
+        // The open event goes on: it marks the charge, then finds the dispute ended.
+        const marks = vi.spyOn(
+          payments,
+          charge === "hold" ? "transition" : "updateRest",
+        );
+        stop.release();
+        await opening;
+
+        expect(marks).toHaveBeenCalledTimes(2);
+        expect(await mark()).toBeNull();
+        expect(await refundable()).toMatchObject({
+          hold: 2500,
+          rest: 1500,
+          disputed: [],
+        });
+        // As any older event: it changed nothing more, and says so.
+        expect(await paymentOf(g.commandId)).toMatchObject({
+          review: "dispute",
+          reviewedAt: reviewed,
+        });
+        expect(
+          warn.mock.calls.some((c) => String(c[0]).includes("older event")),
+        ).toBe(true);
+        expect(audited("payment.dispute_closed")).toHaveLength(1);
+      });
+
+      it(`the ${charge}'s charge: an open event that marks between the end's clear and its record is cleared by the end`, async () => {
+        const { intent, mark, refundable } = await twoCharges(charge);
+        await dispute(
+          "charge.dispute.created",
+          intent,
+          "needs_response",
+          "dp_race2",
+        );
+        expect(await mark()).not.toBeNull();
+        // The end has cleared the mark, and stops before it writes its record.
+        const close = gated(peers);
+        const stop = close.stopBefore(
+          (method, args) =>
+            method === "audit" &&
+            (args[0] as { action: string }).action === "payment.dispute_closed",
+        );
+        const closing = disputeBy(
+          close,
+          "charge.dispute.closed",
+          intent,
+          "lost",
+          "dp_race2",
+        );
+        await stop.reached;
+        expect(await mark()).toBeNull();
+        // An open event of the same dispute is handled whole: no record of the end is
+        // there for it to see, so it marks the charge and keeps the mark.
+        await dispute(
+          "charge.dispute.updated",
+          intent,
+          "under_review",
+          "dp_race2",
+        );
+        expect(await mark()).not.toBeNull();
+        stop.release();
+        await closing;
+
+        expect(audited("payment.dispute_closed")).toHaveLength(1);
+        expect(await mark()).toBeNull();
+        expect(await refundable()).toMatchObject({
+          hold: 2500,
+          rest: 1500,
+          disputed: [],
+        });
+      });
+    }
+
+    it("an open event takes back only its own mark: another dispute's mark on the charge stays", async () => {
+      const { intent, mark } = await twoCharges("rest");
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      // dp_one's open event has read the log, and stops before it marks.
+      const open = gated(peers);
+      const stop = open.stopAfter(ends);
+      const opening = disputeBy(
+        open,
+        "charge.dispute.created",
+        intent,
+        "needs_response",
+        "dp_one",
+      );
+      await stop.reached;
+      // dp_one ends, and another dispute of the same charge opens and marks it.
+      await dispute("charge.dispute.closed", intent, "won", "dp_one");
+      await dispute(
+        "charge.dispute.created",
+        intent,
+        "needs_response",
+        "dp_two",
+      );
+      const theirs = await mark();
+      expect(theirs).not.toBeNull();
+      stop.release();
+      await opening;
+      // dp_one's event found the charge marked, wrote no mark, and cleared none.
+      expect(await mark()).toBe(theirs);
+    });
   });
 });
 

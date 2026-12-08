@@ -260,20 +260,27 @@ export async function sessionReportedCost(
 }
 
 /**
+ * How a card block ended: `made` by this call, `in_force` already (nothing was added),
+ * `none` to make (not a guest payment, or no card fingerprint on its charge), or
+ * `failed` (the store did not take it: logged, and it can be tried again).
+ */
+export type CardBlockOutcome = "made" | "in_force" | "none" | "failed";
+
+/**
  * Blocks the card of a guest payment from guest charging (decision 12, Amendment 1
  * section 7), by the keyed hash of its fingerprint kept on the charge. Accounts are not
  * affected. A failure is logged: an admin can still block it by hand.
  */
-export async function blockGuestCard(
+export async function tryBlockGuestCard(
   p: Payment,
   reason: "above_hold" | "dispute" | "rest_refused",
   deps: PaymentDeps,
-): Promise<boolean> {
+): Promise<CardBlockOutcome> {
   if (!p.settlementMode || !isGuestRef(p.driverRef) || !deps.guests)
-    return false;
+    return "none";
   try {
     const charge = await deps.guests.getChargeById(p.commandId);
-    if (!charge?.fingerprintHash) return false;
+    if (!charge?.fingerprintHash) return "none";
     const made = await deps.guests.block({
       kind: "card",
       subject: charge.fingerprintHash,
@@ -282,11 +289,20 @@ export async function blockGuestCard(
       actor: deps.actor ?? "system",
     });
     if (made) await audit(deps, "guest.card_blocked", p, { reason });
-    return made;
+    return made ? "made" : "in_force";
   } catch (e) {
     console.error(`Blocking the card of payment ${p.id} failed: ${logText(e)}`);
-    return false;
+    return "failed";
   }
+}
+
+/** `tryBlockGuestCard`, for callers that only ask whether this call made the block. */
+export async function blockGuestCard(
+  p: Payment,
+  reason: "above_hold" | "dispute" | "rest_refused",
+  deps: PaymentDeps,
+): Promise<boolean> {
+  return (await tryBlockGuestCard(p, reason, deps)) === "made";
 }
 
 /** What Stripe holds for a payment whose write failed: captured, cancelled, or held. */

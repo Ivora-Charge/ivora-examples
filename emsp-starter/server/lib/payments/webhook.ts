@@ -20,7 +20,9 @@ import {
 } from "./settle";
 import {
   isHoldUnknown,
+  PAYMENT_STATUSES,
   refundStatusOf,
+  REST_STATUSES,
   type ChargeKind,
   type Payment,
   type RestCharge,
@@ -407,8 +409,24 @@ const DISPUTE_AUDIT_LIMIT = 50;
  * end of a dispute is its last word: it is kept in the audit log
  * (`payment.dispute_closed`, with the charge and Stripe's dispute ID), and an event
  * that shows the same dispute as still open and comes after that is older, and changes
- * nothing. Another dispute of the same charge (an inquiry that became a chargeback) has
- * an ID of its own and is taken as new.
+ * nothing. A dispute with another ID on the same charge is taken as new. Whether an
+ * inquiry that becomes a chargeback keeps its ID is not stated in Stripe's
+ * documentation, and is still to be checked in Stripe test mode: if it does, the
+ * chargeback's open events after the inquiry's end would be read as older ones.
+ *
+ * An open event and the end of the same dispute can also be handled at the same time,
+ * so the mark is a compare-and-set, checked against the record of the end on both
+ * sides:
+ *
+ * - the open event marks the charge only while it has no mark, then reads the record
+ *   again, and takes its own mark back (and only its own, by the time it wrote) when
+ *   the dispute has ended in between;
+ * - the end clears the mark, writes the record, then clears again whatever was marked
+ *   while the record was not there yet.
+ *
+ * Whichever way the two interleave, the charge is not left marked after the end. (One
+ * mark per charge: it does not say which dispute it is for, so the end of one clears
+ * the mark of another that is open on the same charge at that moment, as before.)
  */
 async function onDispute(
   type: string,
@@ -431,21 +449,43 @@ async function onDispute(
       DISPUTE_CLOSED.includes(dispute.status));
   // Read, not caught: without it an older event could not be told from a new one, so
   // the event fails and Stripe delivers it again.
-  const ended = (
-    await deps.peers.listAudit(
-      p.id,
-      DISPUTE_AUDIT_LIMIT,
-      "payment.dispute_closed",
-    )
-  ).some(
-    (e) =>
-      e.details?.charge === charge &&
-      (e.details?.dispute_id ?? null) === disputeId,
-  );
-  if (!closed && ended) {
+  const hasEnded = async () =>
+    (
+      await deps.peers.listAudit(
+        p.id,
+        DISPUTE_AUDIT_LIMIT,
+        "payment.dispute_closed",
+      )
+    ).some(
+      (e) =>
+        e.details?.charge === charge &&
+        (e.details?.dispute_id ?? null) === disputeId,
+    );
+  /** Sets or clears the charge's mark, only while it is `from`. True when written. */
+  const setMark = async (from: string | null, to: string | null) =>
+    charge === "rest"
+      ? !!rest &&
+        !!(await deps.payments.updateRest(
+          rest.id,
+          REST_STATUSES,
+          { disputedAt: to },
+          now,
+          { ifDisputedAt: from },
+        ))
+      : !!(await deps.payments.transition(
+          p.id,
+          PAYMENT_STATUSES,
+          { holdDisputedAt: to },
+          now,
+          { ifHoldDisputedAt: from },
+        ));
+  const ignoreOlder = () =>
     console.warn(
       `Stripe event for payment ${p.id}: a dispute that has ended was shown as open by an older event, which was ignored`,
     );
+  const ended = await hasEnded();
+  if (!closed && ended) {
+    ignoreOlder();
     return;
   }
   if (closed) {
@@ -453,20 +493,8 @@ async function onDispute(
     // would be another dispute's.
     if (!ended) {
       // Over: the charge can be refunded from here again.
-      if (charge === "rest" && rest?.disputedAt)
-        await deps.payments.updateRest(
-          rest.id,
-          [rest.status],
-          { disputedAt: null },
-          now,
-        );
-      else if (charge === "hold" && p.holdDisputedAt)
-        await deps.payments.transition(
-          p.id,
-          [p.status],
-          { holdDisputedAt: null },
-          now,
-        );
+      const marked = charge === "rest" ? rest?.disputedAt : p.holdDisputedAt;
+      if (marked) await setMark(marked, null);
       // Kept also when nothing was marked (the end came before the start): the event
       // that shows this dispute as open, when it comes, is then known to be older.
       // Not through `audit`, which only logs a failure: without this entry an older
@@ -488,26 +516,37 @@ async function onDispute(
               : null,
         },
       });
+      // An open event that read the log before that entry may have marked the charge
+      // since the clear above: it could not know. Marked later than this read, it sees
+      // the entry and takes its mark back itself.
+      const since =
+        charge === "rest"
+          ? (await deps.payments.getRest(p.id))?.disputedAt
+          : p.settlementMode
+            ? (await deps.payments.get(p.id))?.holdDisputedAt
+            : null;
+      if (since) await setMark(since, null);
     }
-  } else if (charge === "rest" && rest && !rest.disputedAt)
-    await deps.payments.updateRest(
-      rest.id,
-      [rest.status],
-      { disputedAt: now },
-      now,
-    );
+  } else if (
+    // The hold's mark is named only for a guest payment: the column comes with the
+    // guest migration.
+    (charge === "rest"
+      ? rest && !rest.disputedAt
+      : p.settlementMode && !p.holdDisputedAt) &&
+    (await setMark(null, now)) &&
+    (await hasEnded())
+  ) {
+    // The dispute ended while this event was handled: the mark just made is taken
+    // back, and no other (only while it is the one written here).
+    await setMark(now, null);
+    ignoreOlder();
+    return;
+  }
   // Every dispute event, its end included, is for a person to look at, as before.
   const done = await deps.payments.transition(
     p.id,
     [p.status],
-    {
-      review: "dispute",
-      reviewedAt: null,
-      // Named only for a guest payment: the column comes with the guest migration.
-      ...(!closed && charge === "hold" && p.settlementMode && !p.holdDisputedAt
-        ? { holdDisputedAt: now }
-        : {}),
-    },
+    { review: "dispute", reviewedAt: null },
     now,
   );
   if (done)
