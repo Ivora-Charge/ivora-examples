@@ -5,11 +5,11 @@ import { placeName } from "./card-step";
 import type { PaymentDeps } from "./registry";
 import {
   audit,
-  blockGuestCard,
   holdKey,
   nowOf,
   sendReceipt,
   sessionReportedCost,
+  tryBlockGuestCard,
 } from "./settle";
 import {
   PAYMENT_STATUSES,
@@ -66,7 +66,8 @@ import { StripeError, StripeUnknownError, type PaymentIntent } from "./stripe";
  * - **The row is written first, the payment after it**, in two writes. Should the
  *   second be lost, `finishRest` writes it on its next pass from what the row says
  *   (`repairEnded`): the shortfall and review of a charge that was not paid, or the
- *   correction of one paid late.
+ *   correction of one paid late. The card block of a charge the bank declined is a
+ *   third write: a later pass makes it where it is missing, once per payment.
  * - **A dispute before the second charge** skips it (`rest_skipped_dispute`) and the
  *   card is deleted at once (N5).
  * - The saved card and its Customer are deleted as soon as the payment can take no
@@ -547,13 +548,59 @@ export function failureOf(code: string | null): {
   }
 }
 
+/** The audit entries of a payment that are looked through for its card block. */
+const BLOCK_AUDIT_LIMIT = 50;
+
+/** True when the audit log has the card block of this payment's refused second charge. */
+async function blockRecorded(p: Payment, deps: PaymentDeps): Promise<boolean> {
+  return (
+    await deps.peers.listAudit(p.id, BLOCK_AUDIT_LIMIT, "guest.card_blocked")
+  ).some((e) => e.details?.reason === "rest_refused");
+}
+
+/**
+ * Blocks the card of a payment whose second charge the bank declined. The block is a
+ * write of its own after the payment's, and may fail: `repair` is a later pass that
+ * makes it where it is missing. It is made once per payment, by the audit log
+ * (`guest.card_blocked` with this reason): a block an admin has lifted since is not made
+ * again. A card that was blocked already (for another payment, or a dispute) gets the
+ * entry with `in_force`, so later passes ask nothing more. Never fails its caller: what
+ * could not be read or written is logged, and the next pass tries again.
+ */
+async function blockRefused(
+  p: Payment,
+  deps: PaymentDeps,
+  repair = false,
+): Promise<void> {
+  try {
+    if (repair && (await blockRecorded(p, deps))) return;
+    const outcome = await tryBlockGuestCard(p, "rest_refused", deps);
+    if (outcome === "in_force" && !(await blockRecorded(p, deps)))
+      await audit(deps, "guest.card_blocked", p, {
+        reason: "rest_refused",
+        in_force: true,
+      });
+  } catch (e) {
+    console.error(
+      `Blocking the card of payment ${p.id} was not finished: ${logText(e)}`,
+    );
+  }
+}
+
 /**
  * The payment's side of a second charge that ended as not paid, from its `failed` row:
  * the shortfall (the whole part of the bill above the hold) with its reason and
  * review, and the card block where the bank declined. Written only while the payment
  * still reads as it did before the charge ended, so of several callers (the one that
  * ended the row, and a later pass that finds the write missing) one writes, audits and
- * blocks. Returns the payment as it is afterwards.
+ * blocks.
+ *
+ * The row is read again with the payment, and once more after the write: a success that
+ * came late in between (the row is `succeeded` by then) is not left as paid with the
+ * shortfall of a charge that was not, until the next pass. Before the write, nothing
+ * is written here (the late success writes the payment itself); after it, the shortfall
+ * is taken back at once, as `repairEnded` would. Returns the payment as it is
+ * afterwards.
  */
 async function writeFailure(
   p: Payment,
@@ -564,7 +611,9 @@ async function writeFailure(
   const current = await fresh(p, deps);
   if (current.cdrAmount === null || !OPEN.includes(current.shortfallReason))
     return current;
-  const f = failureOf(rest.failureCode);
+  const row = (await deps.payments.getRest(current.id)) ?? rest;
+  if (row.status !== "failed") return current;
+  const f = failureOf(row.failureCode);
   // A dispute stays the payment's review: it is the more urgent thing to look at.
   const keepReview = current.review === "dispute" && !current.reviewedAt;
   const written = await deps.payments.transition(
@@ -582,14 +631,20 @@ async function writeFailure(
   );
   if (!written) return fresh(current, deps);
   await audit(deps, "payment.rest_failed", written, {
-    rest_id: rest.id,
-    amount: rest.amount,
-    failure_code: rest.failureCode,
+    rest_id: row.id,
+    amount: row.amount,
+    failure_code: row.failureCode,
     shortfall_reason: f.shortfallReason,
     above_limit: aboveLimit(written),
     ...details,
   });
-  if (f.block) await blockGuestCard(written, "rest_refused", deps);
+  const after = await deps.payments.getRest(written.id);
+  if (after?.status === "succeeded")
+    return (
+      (await writeLateSuccess(written, after, deps, { source: "repair" })) ??
+      fresh(written, deps)
+    );
+  if (f.block) await blockRefused(written, deps);
   return written;
 }
 
@@ -633,6 +688,8 @@ async function failRest(
  *
  * - `failed`, and the payment has no shortfall for it: the shortfall, its reason and
  *   the review are written, and the card blocked where the bank declined.
+ * - `failed` because the bank declined, and the payment says so: the card block is
+ *   made where it is missing (`blockRefused`).
  * - `succeeded`, and the payment still has the shortfall of a charge that was not
  *   paid: it was paid late (N3); the shortfall is taken back and the payment reviewed
  *   as `rest_late_success`.
@@ -646,6 +703,14 @@ async function repairEnded(
 ): Promise<Payment> {
   if (rest.status === "failed" && OPEN.includes(p.shortfallReason))
     return writeFailure(p, rest, deps, { source: "repair" });
+  if (
+    rest.status === "failed" &&
+    p.shortfallReason === "rest_refused" &&
+    failureOf(rest.failureCode).block
+  ) {
+    await blockRefused(p, deps, true);
+    return p;
+  }
   if (rest.status === "succeeded" && UNPAID.includes(p.shortfallReason))
     return (
       (await writeLateSuccess(p, rest, deps, { source: "repair" })) ??

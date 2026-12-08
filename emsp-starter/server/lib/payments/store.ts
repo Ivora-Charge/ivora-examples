@@ -355,6 +355,11 @@ export type PaymentReconciliationRow = {
   amountMismatchIds: string[];
 };
 
+export type RestUpdateOptions = {
+  ifUncanceled?: boolean;
+  ifDisputedAt?: string | null;
+};
+
 export type TransitionOptions = {
   ifIncrements?: number;
   /** Only while the payment has no CDR and no `releaseAfter`, in the same step. */
@@ -369,6 +374,12 @@ export type TransitionOptions = {
   ifShortfallReason?: ShortfallReason | null;
   /** Only while the saved card is not recorded as deleted. */
   ifCardKept?: boolean;
+  /**
+   * Only while the hold's charge is marked as disputed at this time (null: while it is
+   * not marked). Named only for a guest payment: the column comes with the guest
+   * migration.
+   */
+  ifHoldDisputedAt?: string | null;
 };
 
 export interface PaymentStore {
@@ -381,8 +392,8 @@ export interface PaymentStore {
    * Changes a payment only while its status is one of `from` (and, with
    * `ifIncrements`, it has had that many raises; with `ifUnsettled`, it has no CDR and
    * is not queued for release; with `ifQueued` or `ifUnqueued`, it is or is not queued
-   * for release; with `ifReview`, its review is that one). Null otherwise: read it
-   * again.
+   * for release; with `ifReview`, its review is that one; and so on for the other
+   * options). Null otherwise: read it again.
    */
   transition(
     id: string,
@@ -472,14 +483,16 @@ export interface PaymentStore {
   listRests(paymentIds: readonly string[]): Promise<RestCharge[]>;
   /**
    * Changes a second charge only while its status is one of `from` (with
-   * `ifUncanceled`, only while its cancel is not confirmed). Null otherwise.
+   * `ifUncanceled`, only while its cancel is not confirmed; with `ifDisputedAt`, only
+   * while it is marked as disputed at that time, or with null, while it is not
+   * marked). Null otherwise.
    */
   updateRest(
     id: string,
     from: readonly RestStatus[],
     patch: RestPatch,
     now: string,
-    options?: { ifUncanceled?: boolean },
+    options?: RestUpdateOptions,
   ): Promise<RestCharge | null>;
   /**
    * Second charges with something still to do: `pending`, or `failed` with a
@@ -610,6 +623,11 @@ export class MemoryPaymentStore implements PaymentStore {
     )
       return null;
     if (options.ifCardKept && p.cardDeletedAt !== null) return null;
+    if (
+      options.ifHoldDisputedAt !== undefined &&
+      p.holdDisputedAt !== options.ifHoldDisputedAt
+    )
+      return null;
     const before = p.status;
     Object.assign(p, structuredClone(patch), { updatedAt: now });
     // As the database's trigger (emsp_payments_settled_at).
@@ -870,11 +888,16 @@ export class MemoryPaymentStore implements PaymentStore {
     from: readonly RestStatus[],
     patch: RestPatch,
     now: string,
-    options: { ifUncanceled?: boolean } = {},
+    options: RestUpdateOptions = {},
   ) {
     const r = [...this.rests.values()].find((x) => x.id === id);
     if (!r || !from.includes(r.status)) return null;
     if (options.ifUncanceled && r.canceledAt !== null) return null;
+    if (
+      options.ifDisputedAt !== undefined &&
+      r.disputedAt !== options.ifDisputedAt
+    )
+      return null;
     if (patch.paymentIntentId)
       for (const x of this.rests.values())
         if (x !== r && x.paymentIntentId === patch.paymentIntentId)

@@ -6,6 +6,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from "vitest";
 import type { PGlite } from "@electric-sql/pglite";
 import {
@@ -14,17 +15,22 @@ import {
   sampleLocations,
   sampleSessions,
 } from "@/lib/mock-cpo/sample-data";
+import { SupabaseGuestStore } from "@/lib/guests/store-supabase";
 import type { PaymentDeps } from "@/lib/payments/registry";
+import { finishRest } from "@/lib/payments/rest";
 import { PaymentError, refundCharges } from "@/lib/payments/settle";
+import { handleEvent } from "@/lib/payments/webhook";
 import {
   MemoryPaymentStore,
   type Payment,
+  type PaymentPatch,
   type PaymentStore,
 } from "@/lib/payments/store";
 import { SupabasePaymentStore } from "@/lib/payments/store-supabase";
 import { MemorySessionStore, type SessionStore } from "@/lib/sessions/store";
 import { SupabaseSessionStore } from "@/lib/sessions/store-supabase";
 import { MIGRATIONS } from "@/lib/setup/migrations";
+import { gated, transitionOf } from "./support/gate";
 import { applyMigrations, asRole, migratedDatabase } from "./support/pglite";
 import { pgliteRest } from "./support/pglite-rest";
 
@@ -809,4 +815,405 @@ describe("reconciliation with a second charge", () => {
       expect(mem1).toEqual(db1);
     },
   );
+});
+
+/**
+ * Two callers on one second charge, through the store the server uses and Postgres's
+ * own compare-and-set (the filters of one PATCH). PGlite has one connection, so two
+ * callers interleave between requests: the gates put them in the orders that matter.
+ */
+describe("two callers at once on one second charge (Postgres)", () => {
+  type Entry = {
+    action: string;
+    subjectId: string | null;
+    details?: Record<string, unknown>;
+  };
+
+  /** What both callers share: the audit log, and the card blocks in the database. */
+  function shared() {
+    const log: Entry[] = [];
+    const guestStore = new SupabaseGuestStore(URL_, KEY, pgliteRest(db));
+    // A card fingerprint hash of this test's own.
+    const subject = `fp${crypto.randomUUID().replaceAll("-", "")}`;
+    const block = vi.fn((input: Parameters<typeof guestStore.block>[0]) =>
+      guestStore.block(input),
+    );
+    const of = (store: PaymentStore): PaymentDeps =>
+      ({
+        payments: store,
+        peers: {
+          audit: async (e: Entry) => {
+            log.push(e);
+          },
+          listAudit: async (id: string, limit: number, action?: string) =>
+            log
+              .filter(
+                (e) =>
+                  e.subjectId === id &&
+                  (action === undefined || e.action === action),
+              )
+              .slice(0, limit),
+        },
+        guests: {
+          getChargeById: async () => ({ fingerprintHash: subject }),
+          block,
+        },
+        sessions: { findCdrsByCommand: async () => [] },
+        stripe: null,
+        mailer: null,
+        actor: "cron",
+        now: () => new Date(NOW),
+      }) as unknown as PaymentDeps;
+    const caller = () => {
+      const gate = gated<PaymentStore>(payments);
+      return { gate, deps: of(gate.store) };
+    };
+    const audited = (action: string) => log.filter((e) => e.action === action);
+    const blocksInForce = async () =>
+      Number(
+        (
+          await db.query<{ n: string }>(
+            `select count(*) as n from public.emsp_guest_blocks
+             where kind = 'card' and subject = $1 and lifted_at is null`,
+            [subject],
+          )
+        ).rows[0].n,
+      );
+    return { of, caller, audited, block, blocksInForce };
+  }
+
+  const failureWrite = (reason: string) =>
+    transitionOf<PaymentPatch>((patch) => patch.shortfallReason === reason);
+
+  /** A payment whose second charge the bank declined, with the payment's write lost. */
+  async function refusedUnwritten() {
+    const p = await captured();
+    const { rest } = await payments.reserveRest(
+      { paymentId: p.id, amount: 1500, currency: "EUR" },
+      NOW,
+    );
+    await payments.updateRest(
+      rest.id,
+      ["pending"],
+      { status: "failed", failureCode: "generic_decline" },
+      NOW,
+    );
+    return p;
+  }
+
+  it("writeFailure: both read before either writes; one writes, audits and blocks", async () => {
+    const p = await refusedUnwritten();
+    const s = shared();
+    const a = s.caller();
+    const b = s.caller();
+    const stopA = a.gate.stopBefore(failureWrite("rest_refused"));
+    const stopB = b.gate.stopBefore(failureWrite("rest_refused"));
+    const both = Promise.all([finishRest(p, a.deps), finishRest(p, b.deps)]);
+    await Promise.all([stopA.reached, stopB.reached]);
+    expect((await payments.get(p.id))!.shortfallReason).toBeNull();
+    stopA.release();
+    stopB.release();
+    await both;
+
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+    });
+    expect(s.audited("payment.rest_failed")).toHaveLength(1);
+    expect(s.block).toHaveBeenCalledTimes(1);
+    expect(await s.blocksInForce()).toBe(1);
+    expect(s.audited("guest.card_blocked")).toHaveLength(1);
+    expect(s.audited("payment.card_deleted")).toHaveLength(1);
+  });
+
+  it("writeFailure: five passes at once with no gates; one writes, audits and blocks", async () => {
+    const p = await refusedUnwritten();
+    const s = shared();
+    await Promise.all(
+      Array.from({ length: 5 }, () => finishRest(p, s.of(payments))),
+    );
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_refused",
+      review: "rest_not_charged",
+    });
+    expect(s.audited("payment.rest_failed")).toHaveLength(1);
+    expect(await s.blocksInForce()).toBe(1);
+    expect(s.audited("guest.card_blocked")).toHaveLength(1);
+    expect(s.audited("payment.card_deleted")).toHaveLength(1);
+  });
+
+  it("writeFailure: the caller that ended the row stops before the payment's write, a whole pass runs, and it then writes nothing (the OPEN guard)", async () => {
+    // Disputed before its second charge was sent: the pass ends the row unsent.
+    const p0 = await captured();
+    const p = (await payments.transition(
+      p0.id,
+      ["captured"],
+      { holdDisputedAt: NOW, review: "dispute" },
+      NOW,
+    ))!;
+    await payments.reserveRest(
+      { paymentId: p.id, amount: 1500, currency: "EUR" },
+      NOW,
+    );
+    const s = shared();
+    const a = s.caller();
+    const stop = a.gate.stopAfter(
+      (method, args) =>
+        method === "updateRest" &&
+        (args[2] as { status?: string }).status === "failed",
+    );
+    const first = finishRest(p, a.deps);
+    await stop.reached;
+    expect((await payments.get(p.id))!.shortfallReason).toBeNull();
+    const after = await finishRest(p, s.of(payments));
+    expect(after).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_skipped_dispute",
+      review: "dispute",
+    });
+    expect(s.audited("payment.rest_failed")).toHaveLength(1);
+    stop.release();
+    await first;
+
+    expect(s.audited("payment.rest_failed")).toHaveLength(1);
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallAmount: 1500,
+      shortfallReason: "rest_skipped_dispute",
+      review: "dispute",
+    });
+    // A dispute's own skip blocks nobody here (the dispute's event does that).
+    expect(s.block).not.toHaveBeenCalled();
+  });
+
+  it("writeLateSuccess: both read the unpaid shortfall before either takes it back; one writes and audits", async () => {
+    const { p } = await twoCharges();
+    const unpaid = (await payments.transition(
+      p.id,
+      ["captured"],
+      {
+        shortfallAmount: 1500,
+        shortfallReason: "rest_too_late",
+        review: "rest_not_charged",
+      },
+      NOW,
+    ))!;
+    const s = shared();
+    const a = s.caller();
+    const b = s.caller();
+    const lateWrite = transitionOf<PaymentPatch>(
+      (patch) => patch.review === "rest_late_success",
+    );
+    const stopA = a.gate.stopBefore(lateWrite);
+    const stopB = b.gate.stopBefore(lateWrite);
+    const both = Promise.all([
+      finishRest(unpaid, a.deps),
+      finishRest(unpaid, b.deps),
+    ]);
+    await Promise.all([stopA.reached, stopB.reached]);
+    stopA.release();
+    stopB.release();
+    await both;
+
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: "rest_late_success",
+      reviewedAt: null,
+    });
+    expect(s.audited("payment.rest_late_success")).toHaveLength(1);
+    expect(s.block).not.toHaveBeenCalled();
+  });
+
+  it("a dispute's mark is a compare-and-set on either charge: made once, and cleared only by the time it was made", async () => {
+    const LATER = "2026-12-07T11:00:00.000Z";
+    for (const store of [payments, new MemoryPaymentStore()]) {
+      const { p, rest } = await twoCharges(store);
+      const all = ["pending", "succeeded", "failed"] as const;
+
+      // The second charge.
+      const markRest = (at: string) =>
+        store.updateRest(rest.id, all, { disputedAt: at }, at, {
+          ifDisputedAt: null,
+        });
+      const made = await Promise.all([markRest(NOW), markRest(LATER)]);
+      expect(made.filter(Boolean)).toHaveLength(1);
+      const at = made.find(Boolean)!.disputedAt!;
+      const other = at === NOW ? LATER : NOW;
+      expect(
+        await store.updateRest(rest.id, all, { disputedAt: null }, LATER, {
+          ifDisputedAt: other,
+        }),
+      ).toBeNull();
+      expect((await store.getRest(p.id))!.disputedAt).toBe(at);
+      expect(
+        await store.updateRest(rest.id, all, { disputedAt: null }, LATER, {
+          ifDisputedAt: at,
+        }),
+      ).toMatchObject({ disputedAt: null });
+
+      // The hold's charge.
+      const markHold = (when: string) =>
+        store.transition(p.id, ["captured"], { holdDisputedAt: when }, when, {
+          ifHoldDisputedAt: null,
+        });
+      const held = await Promise.all([markHold(NOW), markHold(LATER)]);
+      expect(held.filter(Boolean)).toHaveLength(1);
+      const heldAt = held.find(Boolean)!.holdDisputedAt!;
+      expect(
+        await store.transition(
+          p.id,
+          ["captured"],
+          { holdDisputedAt: null },
+          LATER,
+          { ifHoldDisputedAt: heldAt === NOW ? LATER : NOW },
+        ),
+      ).toBeNull();
+      expect((await store.get(p.id))!.holdDisputedAt).toBe(heldAt);
+      expect(
+        await store.transition(
+          p.id,
+          ["captured"],
+          { holdDisputedAt: null },
+          LATER,
+          { ifHoldDisputedAt: heldAt },
+        ),
+      ).toMatchObject({ holdDisputedAt: null });
+    }
+  });
+
+  describe("an open event and the end of the same dispute, through the webhook", () => {
+    const LATER = "2026-12-07T11:00:00.000Z";
+    const ends = (method: string, args: unknown[]) =>
+      method === "listAudit" && args[2] === "payment.dispute_closed";
+    let evt = 0;
+
+    /** Both charges made, one of them disputed, with callers that share one log. */
+    async function disputedCharge(charge: "hold" | "rest") {
+      const { p, rest } = await twoCharges();
+      const s = shared();
+      const intent = (charge === "hold" ? p : rest).paymentIntentId!;
+      const mark = async () =>
+        charge === "hold"
+          ? (await payments.get(p.id))!.holdDisputedAt
+          : (await payments.getRest(p.id))!.disputedAt;
+      /** A caller, with gates around the audit log as it sees it. */
+      const caller = (at = NOW) => {
+        const base = s.of(payments);
+        const gate = gated(base.peers);
+        const deps = {
+          ...base,
+          peers: gate.store,
+          actor: "webhook",
+          now: () => new Date(at),
+        } as PaymentDeps;
+        const event = (type: string, status: string, id: string) =>
+          handleEvent(
+            {
+              id: `evt_${crypto.randomUUID().replaceAll("-", "")}${++evt}`,
+              type,
+              data: {
+                object: {
+                  object: "dispute",
+                  id,
+                  payment_intent: intent,
+                  status,
+                },
+              },
+            },
+            deps,
+          );
+        return { gate, event };
+      };
+      return { p, s, mark, caller };
+    }
+
+    for (const charge of ["hold", "rest"] as const) {
+      it(`the ${charge}'s charge: marked by the open event, cleared by the end, and not marked again by an older open event`, async () => {
+        const { s, mark, caller } = await disputedCharge(charge);
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await caller().event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_a",
+        );
+        expect(await mark()).toBe(NOW);
+        await caller(LATER).event("charge.dispute.closed", "won", "dp_a");
+        expect(await mark()).toBeNull();
+        expect(s.audited("payment.dispute_closed")).toHaveLength(1);
+        // The end came first for this one: its open event, when it comes, is older.
+        await caller(LATER).event(
+          "charge.dispute.updated",
+          "under_review",
+          "dp_a",
+        );
+        expect(await mark()).toBeNull();
+        expect(
+          warn.mock.calls.some((c) => String(c[0]).includes("older event")),
+        ).toBe(true);
+      });
+
+      it(`the ${charge}'s charge: an open event that read the log before the end writes no mark over another dispute's, and clears none`, async () => {
+        const { mark, caller } = await disputedCharge(charge);
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        // dp_one's open event has read the charge and the log, and stops before it
+        // marks.
+        const open = caller();
+        const stop = open.gate.stopAfter(ends);
+        const opening = open.event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_one",
+        );
+        await stop.reached;
+        expect(await mark()).toBeNull();
+        // dp_one ends, and another dispute of the same charge opens and marks it.
+        await caller().event("charge.dispute.closed", "won", "dp_one");
+        await caller(LATER).event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_two",
+        );
+        expect(await mark()).toBe(LATER);
+        stop.release();
+        await opening;
+        // dp_one's event found the charge marked, wrote no mark, and cleared none.
+        expect(await mark()).toBe(LATER);
+      });
+
+      it(`the ${charge}'s charge: an open event that marked, and then finds its dispute ended, does not clear a mark another dispute made since`, async () => {
+        const { mark, caller } = await disputedCharge(charge);
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        // dp_one's open event has marked the charge, and stops before it reads the
+        // log again.
+        const open = caller();
+        let reads = 0;
+        const stop = open.gate.stopBefore(
+          (method, args) => ends(method, args) && ++reads === 2,
+        );
+        const opening = open.event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_one",
+        );
+        await stop.reached;
+        expect(await mark()).toBe(NOW);
+        // dp_one ends (its mark is cleared), and later another dispute marks the
+        // charge.
+        await caller().event("charge.dispute.closed", "won", "dp_one");
+        expect(await mark()).toBeNull();
+        await caller(LATER).event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_two",
+        );
+        expect(await mark()).toBe(LATER);
+        stop.release();
+        await opening;
+        // dp_one's event takes back the mark it wrote, which is gone: dp_two's stays.
+        expect(await mark()).toBe(LATER);
+      });
+    }
+  });
 });

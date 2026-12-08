@@ -24,6 +24,7 @@ import {
   type RestCharge,
   type RestPatch,
   type RestStatus,
+  type RestUpdateOptions,
   type ReleaseReason,
   type ReserveOutcome,
   type ReviewReason,
@@ -322,6 +323,11 @@ export class SupabasePaymentStore implements PaymentStore {
           ? "&shortfall_reason=is.null"
           : `&shortfall_reason=${eq(options.ifShortfallReason)}`;
     if (options.ifCardKept) filter += "&card_deleted_at=is.null";
+    if (options.ifHoldDisputedAt !== undefined)
+      filter +=
+        options.ifHoldDisputedAt === null
+          ? "&hold_disputed_at=is.null"
+          : `&hold_disputed_at=${eq(options.ifHoldDisputedAt)}`;
     const [row] = await this.rest<PaymentRow[]>(
       "PATCH",
       `emsp_payments?${filter}&select=*`,
@@ -546,13 +552,18 @@ export class SupabasePaymentStore implements PaymentStore {
     from: readonly RestStatus[],
     patch: RestPatch,
     now: string,
-    options: { ifUncanceled?: boolean } = {},
+    options: RestUpdateOptions = {},
   ) {
     const body: Record<string, unknown> = { updated_at: now };
     for (const [k, v] of Object.entries(patch))
       if (v !== undefined) body[REST_COLUMNS[k as keyof RestPatch]] = v;
     let filter = `id=${eq(id)}&status=${inList([...from])}`;
     if (options.ifUncanceled) filter += "&canceled_at=is.null";
+    if (options.ifDisputedAt !== undefined)
+      filter +=
+        options.ifDisputedAt === null
+          ? "&disputed_at=is.null"
+          : `&disputed_at=${eq(options.ifDisputedAt)}`;
     const [row] = await this.rest<RestRow[]>(
       "PATCH",
       `emsp_payment_rest_charges?${filter}&select=*`,
