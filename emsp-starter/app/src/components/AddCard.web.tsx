@@ -2,6 +2,7 @@ import { useState } from "react";
 import { t } from "../i18n";
 import { ApiError, startCardCheckout } from "../lib/api";
 import { returnPath } from "../lib/card-step";
+import { checkoutPage } from "../lib/checkout-page";
 import { requestId } from "../lib/charging";
 import type { AddCardProps } from "./AddCard";
 import { Button } from "./Controls";
@@ -35,9 +36,11 @@ export function AddCard({
         setBusy(false);
         return onDone("demo");
       }
-      if (!checkout.url.startsWith("https://")) throw new Error("Not https");
+      // Only Stripe's Checkout (or your own Checkout domain), as https, no credentials.
+      const page = checkoutPage(checkout.url);
+      if (!page) throw new Error("Not a Checkout page");
       // Busy until the page is gone.
-      window.location.assign(checkout.url);
+      window.location.assign(page);
     } catch (e) {
       setBusy(false);
       onError(
