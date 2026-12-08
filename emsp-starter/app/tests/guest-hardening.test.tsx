@@ -83,6 +83,11 @@ describe("the card page the web build leaves for", () => {
     "https://checkout.stripe.com@example.com/c/pay/cs_test_1",
     "https://example.com\\@checkout.stripe.com/",
     "https://checkout.stripe.com:8443/c/pay/cs_test_1",
+    // A user name or password in the address, on Stripe's own host.
+    "https://user@checkout.stripe.com/c/pay/cs_test_1",
+    "https://:secret@checkout.stripe.com/c/pay/cs_test_1",
+    "https://user:secret@checkout.stripe.com/c/pay/cs_test_1",
+    "https://checkout.stripe.com.evil.test/c/pay/cs_test_1",
     "javascript:alert(1)",
     "//checkout.stripe.com/c/pay/cs_test_1",
     "/c/pay/cs_test_1",
@@ -107,6 +112,17 @@ describe("the card page the web build leaves for", () => {
     expect(
       (await open("https://checkout.stripe.com/c/pay/cs_test_1")).outcome,
     ).toBe("left");
+  });
+
+  it.each([
+    "http://pay.example.com/c/pay/cs_test_1",
+    "https://pay.example.com.evil.test/c/pay/cs_test_1",
+    "https://user@pay.example.com/c/pay/cs_test_1",
+    "https://:secret@pay.example.com/c/pay/cs_test_1",
+    "https://user:secret@pay.example.com/c/pay/cs_test_1",
+  ])("is never %j on the deployer's own Checkout domain", async (url) => {
+    vi.stubEnv("EXPO_PUBLIC_CHECKOUT_DOMAIN", "pay.example.com");
+    expect(await open(url)).toEqual({ outcome: "failed", went: [] });
   });
 });
 
