@@ -19,6 +19,7 @@ import { SupabaseGuestStore } from "@/lib/guests/store-supabase";
 import type { PaymentDeps } from "@/lib/payments/registry";
 import { finishRest } from "@/lib/payments/rest";
 import { PaymentError, refundCharges } from "@/lib/payments/settle";
+import { handleEvent } from "@/lib/payments/webhook";
 import {
   MemoryPaymentStore,
   type Payment,
@@ -1079,6 +1080,140 @@ describe("two callers at once on one second charge (Postgres)", () => {
           { ifHoldDisputedAt: heldAt },
         ),
       ).toMatchObject({ holdDisputedAt: null });
+    }
+  });
+
+  describe("an open event and the end of the same dispute, through the webhook", () => {
+    const LATER = "2026-12-07T11:00:00.000Z";
+    const ends = (method: string, args: unknown[]) =>
+      method === "listAudit" && args[2] === "payment.dispute_closed";
+    let evt = 0;
+
+    /** Both charges made, one of them disputed, with callers that share one log. */
+    async function disputedCharge(charge: "hold" | "rest") {
+      const { p, rest } = await twoCharges();
+      const s = shared();
+      const intent = (charge === "hold" ? p : rest).paymentIntentId!;
+      const mark = async () =>
+        charge === "hold"
+          ? (await payments.get(p.id))!.holdDisputedAt
+          : (await payments.getRest(p.id))!.disputedAt;
+      /** A caller, with gates around the audit log as it sees it. */
+      const caller = (at = NOW) => {
+        const base = s.of(payments);
+        const gate = gated(base.peers);
+        const deps = {
+          ...base,
+          peers: gate.store,
+          actor: "webhook",
+          now: () => new Date(at),
+        } as PaymentDeps;
+        const event = (type: string, status: string, id: string) =>
+          handleEvent(
+            {
+              id: `evt_${crypto.randomUUID().replaceAll("-", "")}${++evt}`,
+              type,
+              data: {
+                object: {
+                  object: "dispute",
+                  id,
+                  payment_intent: intent,
+                  status,
+                },
+              },
+            },
+            deps,
+          );
+        return { gate, event };
+      };
+      return { p, s, mark, caller };
+    }
+
+    for (const charge of ["hold", "rest"] as const) {
+      it(`the ${charge}'s charge: marked by the open event, cleared by the end, and not marked again by an older open event`, async () => {
+        const { s, mark, caller } = await disputedCharge(charge);
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        await caller().event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_a",
+        );
+        expect(await mark()).toBe(NOW);
+        await caller(LATER).event("charge.dispute.closed", "won", "dp_a");
+        expect(await mark()).toBeNull();
+        expect(s.audited("payment.dispute_closed")).toHaveLength(1);
+        // The end came first for this one: its open event, when it comes, is older.
+        await caller(LATER).event(
+          "charge.dispute.updated",
+          "under_review",
+          "dp_a",
+        );
+        expect(await mark()).toBeNull();
+        expect(
+          warn.mock.calls.some((c) => String(c[0]).includes("older event")),
+        ).toBe(true);
+      });
+
+      it(`the ${charge}'s charge: an open event that read the log before the end writes no mark over another dispute's, and clears none`, async () => {
+        const { mark, caller } = await disputedCharge(charge);
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        // dp_one's open event has read the charge and the log, and stops before it
+        // marks.
+        const open = caller();
+        const stop = open.gate.stopAfter(ends);
+        const opening = open.event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_one",
+        );
+        await stop.reached;
+        expect(await mark()).toBeNull();
+        // dp_one ends, and another dispute of the same charge opens and marks it.
+        await caller().event("charge.dispute.closed", "won", "dp_one");
+        await caller(LATER).event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_two",
+        );
+        expect(await mark()).toBe(LATER);
+        stop.release();
+        await opening;
+        // dp_one's event found the charge marked, wrote no mark, and cleared none.
+        expect(await mark()).toBe(LATER);
+      });
+
+      it(`the ${charge}'s charge: an open event that marked, and then finds its dispute ended, does not clear a mark another dispute made since`, async () => {
+        const { mark, caller } = await disputedCharge(charge);
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        // dp_one's open event has marked the charge, and stops before it reads the
+        // log again.
+        const open = caller();
+        let reads = 0;
+        const stop = open.gate.stopBefore(
+          (method, args) => ends(method, args) && ++reads === 2,
+        );
+        const opening = open.event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_one",
+        );
+        await stop.reached;
+        expect(await mark()).toBe(NOW);
+        // dp_one ends (its mark is cleared), and later another dispute marks the
+        // charge.
+        await caller().event("charge.dispute.closed", "won", "dp_one");
+        expect(await mark()).toBeNull();
+        await caller(LATER).event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_two",
+        );
+        expect(await mark()).toBe(LATER);
+        stop.release();
+        await opening;
+        // dp_one's event takes back the mark it wrote, which is gone: dp_two's stays.
+        expect(await mark()).toBe(LATER);
+      });
     }
   });
 });

@@ -2604,77 +2604,81 @@ describe("disputes of either charge (section 6, N5)", () => {
       });
     }
 
-    it("an open event takes back only its own mark: another dispute's mark on the charge stays", async () => {
-      const { intent, mark } = await twoCharges("rest");
-      vi.spyOn(console, "warn").mockImplementation(() => {});
-      // dp_one's open event has read the log, and stops before it marks.
-      const open = gated(peers);
-      const stop = open.stopAfter(ends);
-      const opening = disputeBy(
-        open,
-        "charge.dispute.created",
-        intent,
-        "needs_response",
-        "dp_one",
-      );
-      await stop.reached;
-      // dp_one ends, and another dispute of the same charge opens and marks it.
-      await dispute("charge.dispute.closed", intent, "won", "dp_one");
-      await dispute(
-        "charge.dispute.created",
-        intent,
-        "needs_response",
-        "dp_two",
-      );
-      const theirs = await mark();
-      expect(theirs).not.toBeNull();
-      stop.release();
-      await opening;
-      // dp_one's event found the charge marked, wrote no mark, and cleared none.
-      expect(await mark()).toBe(theirs);
-    });
+    // The mark of either charge is a compare-and-set: each of these fails when the
+    // write of that charge's mark is not checked against what the caller read.
+    for (const charge of ["hold", "rest"] as const) {
+      it(`the ${charge}'s charge: an open event takes back only its own mark: another dispute's mark on the charge stays`, async () => {
+        const { intent, mark } = await twoCharges(charge);
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        // dp_one's open event has read the log, and stops before it marks.
+        const open = gated(peers);
+        const stop = open.stopAfter(ends);
+        const opening = disputeBy(
+          open,
+          "charge.dispute.created",
+          intent,
+          "needs_response",
+          "dp_one",
+        );
+        await stop.reached;
+        // dp_one ends, and another dispute of the same charge opens and marks it.
+        await dispute("charge.dispute.closed", intent, "won", "dp_one");
+        await dispute(
+          "charge.dispute.created",
+          intent,
+          "needs_response",
+          "dp_two",
+        );
+        const theirs = await mark();
+        expect(theirs).not.toBeNull();
+        stop.release();
+        await opening;
+        // dp_one's event found the charge marked, wrote no mark, and cleared none.
+        expect(await mark()).toBe(theirs);
+      });
 
-    it("an open event that marked, and then finds its dispute ended, does not clear a mark another dispute made since", async () => {
-      const { intent, mark } = await twoCharges("rest");
-      vi.spyOn(console, "warn").mockImplementation(() => {});
-      // dp_one's open event has marked the charge, and stops before it reads the log
-      // again.
-      const open = gated(peers);
-      let reads = 0;
-      const stop = open.stopBefore(
-        (method, args) => ends(method, args) && ++reads === 2,
-      );
-      const opening = disputeBy(
-        open,
-        "charge.dispute.created",
-        intent,
-        "needs_response",
-        "dp_one",
-      );
-      await stop.reached;
-      const mine = await mark();
-      expect(mine).not.toBeNull();
-      // dp_one ends (its mark is cleared), and later another dispute marks the charge.
-      await dispute("charge.dispute.closed", intent, "won", "dp_one");
-      expect(await mark()).toBeNull();
-      await webhook(
-        "charge.dispute.created",
-        {
-          object: "dispute",
-          id: "dp_two",
-          payment_intent: intent,
-          status: "needs_response",
-        },
-        new Date(Date.parse(mine!) + 60_000),
-      );
-      const theirs = await mark();
-      expect(theirs).not.toBeNull();
-      expect(theirs).not.toBe(mine);
-      stop.release();
-      await opening;
-      // dp_one's event takes back the mark it wrote, which is gone: dp_two's stays.
-      expect(await mark()).toBe(theirs);
-    });
+      it(`the ${charge}'s charge: an open event that marked, and then finds its dispute ended, does not clear a mark another dispute made since`, async () => {
+        const { intent, mark } = await twoCharges(charge);
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        // dp_one's open event has marked the charge, and stops before it reads the log
+        // again.
+        const open = gated(peers);
+        let reads = 0;
+        const stop = open.stopBefore(
+          (method, args) => ends(method, args) && ++reads === 2,
+        );
+        const opening = disputeBy(
+          open,
+          "charge.dispute.created",
+          intent,
+          "needs_response",
+          "dp_one",
+        );
+        await stop.reached;
+        const mine = await mark();
+        expect(mine).not.toBeNull();
+        // dp_one ends (its mark is cleared), and later another dispute marks the charge.
+        await dispute("charge.dispute.closed", intent, "won", "dp_one");
+        expect(await mark()).toBeNull();
+        await webhook(
+          "charge.dispute.created",
+          {
+            object: "dispute",
+            id: "dp_two",
+            payment_intent: intent,
+            status: "needs_response",
+          },
+          new Date(Date.parse(mine!) + 60_000),
+        );
+        const theirs = await mark();
+        expect(theirs).not.toBeNull();
+        expect(theirs).not.toBe(mine);
+        stop.release();
+        await opening;
+        // dp_one's event takes back the mark it wrote, which is gone: dp_two's stays.
+        expect(await mark()).toBe(theirs);
+      });
+    }
   });
 });
 
