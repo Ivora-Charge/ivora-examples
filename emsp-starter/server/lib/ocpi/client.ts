@@ -11,6 +11,7 @@ import {
   OcpiTransportError,
   OcpiUnauthorizedError,
 } from "./errors";
+import { redactLastSegment, redactUid } from "./redact-uid";
 import { parseEnvelope } from "./schema";
 import { authorizationHeader } from "./tokens";
 import type { Party } from "./types";
@@ -26,6 +27,7 @@ import type { Party } from "./types";
  *   module would not be safe.
  * - Never follows redirects, so a token is never sent to a host nobody configured.
  * - Reads at most 1 MB of a response.
+ * - Keeps `tokenUid`, the driver token a request carries, out of its errors.
  * - The default transport, `peerFetch`, refuses hosts that are not public addresses.
  */
 
@@ -57,6 +59,11 @@ export type OcpiRequest = {
   correlationId?: string;
   /** Retry this non-GET request too. Only for requests that are safe to repeat. */
   retry?: boolean;
+  /**
+   * The driver token UID this request carries: replaced by "<uid>" in every error
+   * (the path's last segment, and the peer's message).
+   */
+  tokenUid?: string;
 };
 
 export type OcpiResult = {
@@ -73,14 +80,19 @@ const defaultSleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** `GET host/path`: for messages and logs, without query string or credentials. */
-function describe(method: string, url: URL): string {
-  return `${method} ${url.host}${url.pathname}`;
+function describe(method: string, url: URL, tokenUid?: string): string {
+  const path = tokenUid
+    ? redactLastSegment(url.pathname, tokenUid)
+    : url.pathname;
+  return `${method} ${url.host}${path}`;
 }
 
 /** A peer's status_message, shortened and stripped of control characters. */
-function peerMessage(m: string | undefined): string {
+function peerMessage(m: string | undefined, tokenUid?: string): string {
   if (!m) return "";
-  const clean = m.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+  let clean = m.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+  // Before shortening, which could otherwise leave part of the UID.
+  if (tokenUid) clean = redactUid(clean, tokenUid);
   return clean ? `: ${clean.slice(0, 200)}` : "";
 }
 
@@ -98,7 +110,7 @@ export async function ocpiRequest(
   const url = new URL(req.url);
   for (const [k, v] of Object.entries(req.query ?? {}))
     if (v !== undefined) url.searchParams.set(k, String(v));
-  const what = describe(method, url);
+  const what = describe(method, url, req.tokenUid);
   const correlationId = req.correlationId ?? randomUUID();
   const retries = method === "GET" || req.retry ? (opts.retries ?? 3) : 0;
   const sleep = opts.sleep ?? defaultSleep;
@@ -236,13 +248,13 @@ async function sendOnce(
   if (res.status === 401 || res.status === 403)
     throw fail(
       OcpiUnauthorizedError,
-      `${what} refused our token (HTTP ${res.status})${peerMessage(envelope?.status_message)}`,
+      `${what} refused our token (HTTP ${res.status})${peerMessage(envelope?.status_message, req.tokenUid)}`,
       envelope?.status_code,
     );
   if (res.status >= 500) {
     const err = fail(
       envelope ? errorClassFor(envelope.status_code) : OcpiTransportError,
-      `${what} failed with HTTP ${res.status}${envelope ? ` and OCPI status ${envelope.status_code}` : ""}${peerMessage(envelope?.status_message)}`,
+      `${what} failed with HTTP ${res.status}${envelope ? ` and OCPI status ${envelope.status_code}` : ""}${peerMessage(envelope?.status_message, req.tokenUid)}`,
       envelope?.status_code,
     );
     throw new Retryable(err);
@@ -258,7 +270,7 @@ async function sendOnce(
       isSuccess(envelope.status_code)
         ? OcpiClientError
         : errorClassFor(envelope.status_code),
-      `${what} failed with OCPI status ${envelope.status_code} (HTTP ${res.status})${peerMessage(envelope.status_message)}`,
+      `${what} failed with OCPI status ${envelope.status_code} (HTTP ${res.status})${peerMessage(envelope.status_message, req.tokenUid)}`,
       envelope.status_code,
     );
   return {

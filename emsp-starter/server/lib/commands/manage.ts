@@ -601,6 +601,8 @@ async function send(
         },
         // One correlation ID per command, so both sides' logs line up.
         correlationId: c.id,
+        // A CPO refusing a start may name the token in its message.
+        tokenUid: "token" in body ? body.token.uid : undefined,
       },
       deps.client ?? COMMAND_CLIENT,
     );

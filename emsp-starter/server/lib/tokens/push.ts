@@ -71,7 +71,10 @@ export type PushOutcome = {
   peerId: string;
   label: string;
   ok: boolean;
-  /** Safe to show: method, host and path, and the peer's status. Never a token. */
+  /**
+   * Safe to show and store: method, host and path, and the peer's status. Never a
+   * credential or the token's UID ("<uid>" stands for it).
+   */
   error?: string;
 };
 
@@ -193,6 +196,7 @@ async function send(
         routing: { from: ourParty(), to: party },
         // The same PUT or PATCH again changes nothing: safe to repeat.
         retry: true,
+        tokenUid: t.uid,
       },
       deps.client ?? PUSH_CLIENT,
     );
@@ -239,7 +243,7 @@ async function pushTo(
       error,
       now: now.toISOString(),
     });
-    // Name the error, not its details: they include the token's uid.
+    // Name the error, not its details: they include peer data.
     console.error(
       `Token push to peer ${peer.id} failed, queued for retry: ${logText(e)}`,
     );

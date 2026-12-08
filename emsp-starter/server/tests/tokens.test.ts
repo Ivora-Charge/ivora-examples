@@ -299,8 +299,10 @@ describe("issuing tokens and pushing them to every CPO", () => {
       expect.objectContaining({ peerId: one.id, ok: false }),
       expect.objectContaining({ peerId: two.id, ok: true }),
     ]);
-    expect(pushes[0].error).toMatch(/HTTP 503/);
-    expect(pushes[0].error).not.toContain(app.uid.toLowerCase());
+    expect(pushes[0].error).toMatch(
+      /^PATCH mock-cpo\.example\.test\/ocpi\/2\.2\.1\/tokens\/NL\/ABC\/<uid> failed with HTTP 503/,
+    );
+    expect(pushes[0].error).not.toContain(app.uid);
     expect(cpo.pushedToken(app.uid, "APP_USER")?.valid).toBe(true);
     expect(await tokens.countPendingPushes(10)).toBe(1);
 
@@ -324,6 +326,19 @@ describe("issuing tokens and pushing them to every CPO", () => {
     expect(tokenRequests(cpo).at(-1)?.method).toBe("PUT");
     expect(cpo.pushedToken(app.uid, "APP_USER")?.valid).toBe(false);
     expect(await tokens.countPendingPushes(10)).toBe(0);
+  });
+
+  it("keeps an all-digit UID out of a failed push's error", async () => {
+    await registerBoth();
+    await createAppToken({ driverRef: "driver-1" }, deps());
+    const uid = "65301522901597970891";
+    await addRfidCard({ driverRef: "driver-1", uid }, deps());
+    cpo.failNext(1, 503);
+    const { pushes } = await blockToken(uid, "RFID", deps());
+    expect(pushes[0].error).toMatch(/\/<uid> failed with HTTP 503/);
+    expect(pushes[0].error).not.toContain(uid);
+    const [queued] = await tokens.duePushes("9999-01-01T00:00:00Z", 10);
+    expect(queued.lastError).toBe(pushes[0].error);
   });
 
   it("keeps a change owed in the outbox when the server fails before recording a failed push", async () => {
@@ -670,6 +685,10 @@ describe("real-time authorization", () => {
       (e: unknown) => e,
     );
     expect(err).toMatchObject({ statusCode: 3000, httpStatus: 500 });
+    // Our log names the path without the UID in it.
+    const logged = vi.mocked(console.error).mock.calls.flat().join("\n");
+    expect(logged).toContain("OCPI POST /ocpi/2.2.1/tokens/<uid>/authorize");
+    expect(logged).not.toContain(app.uid);
     expect(
       peers.auditLog.some(
         (e) =>
