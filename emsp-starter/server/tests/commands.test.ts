@@ -736,6 +736,28 @@ describe("an unknown outcome", () => {
   });
 });
 
+describe("a refusal that names the driver's token", () => {
+  it("stores and logs the error without the token UID", async () => {
+    const [{ uid }] = await tokens.listByDriver(DRIVER);
+    vi.spyOn(cpo, "handle").mockImplementationOnce(async () =>
+      Response.json(
+        {
+          status_code: 2004,
+          status_message: `Unknown token ${uid}`,
+          timestamp: "2026-10-21T10:00:00Z",
+        },
+        { status: 404 },
+      ),
+    );
+    const { command } = await start();
+    const c = await stored(command.id);
+    expect(c.error).toMatch(
+      /^POST mock-cpo\.example\.test\/ocpi\/2\.2\.1\/commands\/START_SESSION failed with OCPI status 2004 \(HTTP 404\): Unknown token <uid>$/,
+    );
+    expect(String(vi.mocked(console.error).mock.calls)).not.toContain(uid);
+  });
+});
+
 describe("the pre-authorization hook", () => {
   it("sends nothing when the hold is refused", async () => {
     nextHold = {

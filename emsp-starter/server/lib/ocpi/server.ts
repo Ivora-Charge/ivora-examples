@@ -6,6 +6,7 @@ import { ourParty } from "./identity";
 import { isPartyOfPeer } from "./parties";
 import { noteRefused, pathParty, RefusedPartyProblem } from "./refusals";
 import { peerStore } from "./registry";
+import { redactTokensPath } from "./redact-uid";
 import { ocpiRequestIds } from "./request-ids";
 import type { IssuedToken, Peer, PeerStore } from "./store";
 import { hashToken, tokensFromHeader } from "./tokens";
@@ -222,7 +223,7 @@ export function withOcpi(handler: OcpiHandler, options: OcpiRouteOptions) {
       if (e instanceof OcpiProblem) return problem(e);
       // Name the error, not its details: they may include peer data.
       console.error(
-        `OCPI ${request.method} ${new URL(request.url).pathname} failed (request ${requestId}): ${logText(e)}`,
+        `OCPI ${request.method} ${redactTokensPath(new URL(request.url).pathname)} failed (request ${requestId}): ${logText(e)}`,
       );
       return problem(
         new OcpiProblem(500, STATUS.SERVER_ERROR, "Internal server error"),
