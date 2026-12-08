@@ -1,24 +1,8 @@
-import { config } from "./config";
+import { checkoutPage } from "./checkout-page";
 import type { CardOutcome } from "./guest-card";
 import type { CardStepOpen } from "./guest";
 
 export type { CardOutcome };
-
-/**
- * The address to leave for, or null unless it is https on Stripe's Checkout host (or the
- * deployer's own Checkout domain, set up in Stripe). The parsed form is returned, so the
- * browser goes exactly where the check looked.
- */
-function checkoutPage(address: string): string | null {
-  try {
-    const url = new URL(address);
-    const ours =
-      url.host === "checkout.stripe.com" || url.host === config.checkoutDomain;
-    return url.protocol === "https:" && ours ? url.href : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Opens the card step on the web: Stripe's hosted page (Checkout), a redirect, so the
