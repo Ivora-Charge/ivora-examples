@@ -3000,6 +3000,63 @@ describe("network mode: hosts", () => {
     expect(all.rows[0].t.checkouts).toBe(3);
   });
 
+  it("refuses report start times that are not parallel to the chargers", async () => {
+    const range = "'2025-09-01','2025-10-01',null,'all'";
+    for (const since of [
+      ["2025-09-10T00:00:00Z"],
+      ["2025-09-10T00:00:00Z", null, null],
+      [],
+    ]) {
+      await fail(
+        svc(
+          `select * from cpo_report_checkouts_at($1,$2,${range},50,0,null,null,$3)`,
+          [operatorA, [7010, 7020], since],
+        ),
+        /cpo_invalid_station_since/,
+      );
+      await fail(
+        svc(`select cpo_report_totals_at($1,$2,${range},$3)`, [
+          operatorA,
+          [7010, 7020],
+          since,
+        ]),
+        /cpo_invalid_station_since/,
+      );
+    }
+    // No chargers and no start times is a valid, empty report.
+    const empty = await svc<{ t: { checkouts: number } }>(
+      `select cpo_report_totals_at($1,'{}',${range},'{}') as t`,
+      [operatorA],
+    );
+    expect(empty.rows[0].t.checkouts).toBe(0);
+  });
+
+  it("keeps a site's assignment time when the same host is saved again", async () => {
+    const at = () =>
+      pg
+        .query<{ assigned_at: Date; assigned_by: string }>(
+          "select assigned_at, assigned_by from cpo_host_sites where operator_id=$1 and location_id=798",
+          [operatorA],
+        )
+        .then((r) => r.rows[0]);
+    await assign(798, hostA);
+    await pg.query(
+      "update cpo_host_sites set assigned_at='2025-01-02T03:04:05Z' where operator_id=$1 and location_id=798",
+      [operatorA],
+    );
+    const first = await at();
+    // Saved again with the same host: the assignment time stays.
+    await assign(798, hostA);
+    expect(await at()).toEqual(first);
+    // A different host starts a new assignment.
+    await assign(798, hostB);
+    const moved = await at();
+    expect(moved.assigned_at.getTime()).toBeGreaterThan(
+      first.assigned_at.getTime(),
+    );
+    await assign(798, null);
+  });
+
   it("ends a removed host user's access at once", async () => {
     await svc("select cpo_remove_staff($1,$2,'owner',$3,'host')", [
       operatorA,

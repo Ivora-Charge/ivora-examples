@@ -177,14 +177,15 @@ export function createSupabaseHostStore(): HostStore {
       );
     },
     async faultRecipients(locationId, stationId) {
-      // The operators the charger belongs to (the kit's charger records); a station the
-      // kit did not register falls back to every operator of the deployment. Each
-      // operator is asked only for its own hosts.
+      // The operators the charger belongs to (the kit's charger records, removed ones
+      // left out); a station the kit did not register falls back to every operator of
+      // the deployment. Each operator is asked only for its own hosts.
       const { data: owners } = check(
         await svc()
           .from("cpo_chargers")
           .select("operator_id")
-          .eq("station_id", stationId),
+          .eq("station_id", stationId)
+          .is("removed_at", null),
       );
       let operatorIds = [...new Set((owners ?? []).map((o) => o.operator_id))];
       if (!operatorIds.length) {

@@ -217,6 +217,7 @@ describe("reports: sessions and bills of the period from Ivora", () => {
       { ...query, stationId: 70 },
       ctx,
       TX_4,
+      null,
     );
     expect(listSessions).toHaveBeenCalledWith({
       started_from: new Date(query.fromMs).toISOString(),
@@ -248,6 +249,7 @@ describe("reports: sessions and bills of the period from Ivora", () => {
       { ivora: { listBills } as never },
       query,
       BILL_A,
+      null,
     );
     expect(listBills).toHaveBeenCalledWith({
       created_from: new Date(query.fromMs).toISOString(),
@@ -268,6 +270,7 @@ describe("reports: sessions and bills of the period from Ivora", () => {
       { ivora: { listSessions } as never },
       query,
       ctx,
+      null,
       null,
     );
     expect(r.ok).toBe(false);
