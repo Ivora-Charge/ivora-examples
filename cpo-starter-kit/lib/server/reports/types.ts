@@ -92,6 +92,11 @@ export interface ReportFilter {
    * server from the sites the user may see; null or absent for every charger.
    */
   stationIds?: number[] | null;
+  /**
+   * For a host user: the earliest time (ms) each charger's sessions count from, which
+   * is when its site was assigned to their host. A charger not listed has no limit.
+   */
+  stationSince?: Record<number, number> | null;
   fromMs: number;
   toMs: number;
   stationId: number | null;

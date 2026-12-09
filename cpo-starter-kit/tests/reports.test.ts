@@ -1262,3 +1262,33 @@ describe("reports in demo mode", () => {
     expect(ivora.listBillPage).toBeUndefined();
   });
 });
+
+describe("a host user's report history starts at the site's assignment", () => {
+  const base = {
+    operatorId: "op",
+    fromMs: Date.parse("2026-10-01T00:00:00Z"),
+    toMs: Date.parse("2026-11-01T00:00:00Z"),
+    stationId: null,
+    status: "all" as const,
+  };
+  const before = checkout({ stationId: 7, createdAt: "2026-10-05T10:00:00Z" });
+  const after = checkout({ stationId: 7, createdAt: "2026-10-15T10:00:00Z" });
+  const other = checkout({ stationId: 8, createdAt: "2026-10-05T10:00:00Z" });
+
+  it("hides sessions made before the charger's site was assigned", () => {
+    const f = {
+      ...base,
+      stationIds: [7, 8],
+      stationSince: { 7: Date.parse("2026-10-10T00:00:00Z") },
+    };
+    expect(matchesFilter(before, f)).toBe(false);
+    expect(matchesFilter(after, f)).toBe(true);
+    // A charger with no start has no limit.
+    expect(matchesFilter(other, f)).toBe(true);
+  });
+
+  it("limits nothing without a start", () => {
+    const f = { ...base, stationIds: [7] };
+    expect(matchesFilter(before, f)).toBe(true);
+  });
+});

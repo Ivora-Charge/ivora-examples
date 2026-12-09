@@ -300,10 +300,12 @@ export function stationContext(
  */
 export const reportFilter = (
   staff: Staff,
-  context: Pick<ReportsContext, "query" | "stationIds">,
+  context: Pick<ReportsContext, "query" | "stationIds"> &
+    Partial<Pick<ReportsContext, "stationSince">>,
 ): ReportFilter => ({
   operatorId: staff.operatorId,
   stationIds: context.stationIds ?? (staff.role === HOST_ROLE ? [] : null),
+  stationSince: context.stationSince ?? null,
   ...queryFilter(context.query),
 });
 
@@ -525,6 +527,11 @@ export interface ReportsContext {
    * sites the user may see, never from the URL.
    */
   stationIds: number[] | null;
+  /**
+   * A host user's start time (ms) per charger: when its site was assigned to their
+   * host. Null for operator staff.
+   */
+  stationSince: Record<number, number> | null;
   /** The URL named a charger that is not in view (another host's, or none): 404. */
   unknownStation: boolean;
   /** A host user's view: no project-wide figures (GET /stats has no site filter). */
@@ -536,6 +543,24 @@ export interface ReportsContext {
   /** More stations or sites than the client pages through. */
   truncated: boolean;
   places: StationContext;
+}
+
+/** A host user's per-charger start (ms): the assignment time of the charger's site. */
+function sinceOf(
+  staff: Staff,
+  stations: { id: number; location_id?: number | null }[],
+): Record<number, number> | null {
+  const since = staff.role === HOST_ROLE ? staff.host?.siteSince : null;
+  if (!since) return null;
+  const out: Record<number, number> = {};
+  for (const s of stations) {
+    const at =
+      typeof s.location_id === "number"
+        ? Date.parse(since[s.location_id])
+        : NaN;
+    if (Number.isFinite(at)) out[s.id] = at;
+  }
+  return out;
 }
 
 /**
@@ -566,6 +591,7 @@ export async function loadReportsContext(
         mode: d.ivora.mode,
         query,
         stationIds: scope ? stations.data.map((s) => s.id) : null,
+        stationSince: sinceOf(staff, stations.data),
         unknownStation:
           query.stationId !== null &&
           !stations.data.some((s) => s.id === query.stationId),
