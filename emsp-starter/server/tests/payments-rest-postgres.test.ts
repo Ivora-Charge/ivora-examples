@@ -17,8 +17,9 @@ import {
 } from "@/lib/mock-cpo/sample-data";
 import { SupabaseGuestStore } from "@/lib/guests/store-supabase";
 import type { PaymentDeps } from "@/lib/payments/registry";
-import { finishRest } from "@/lib/payments/rest";
+import { finishRest, recordLateSuccess } from "@/lib/payments/rest";
 import { PaymentError, refundCharges } from "@/lib/payments/settle";
+import type { PaymentIntent } from "@/lib/payments/stripe";
 import { handleEvent } from "@/lib/payments/webhook";
 import {
   MemoryPaymentStore,
@@ -857,6 +858,10 @@ describe("two callers at once on one second charge (Postgres)", () => {
         guests: {
           getChargeById: async () => ({ fingerprintHash: subject }),
           block,
+          listBlocksOfPayment: (id: string) =>
+            guestStore.listBlocksOfPayment(id),
+          liftBlock: (id: string, actor: string, now: string) =>
+            guestStore.liftBlock(id, actor, now),
         },
         sessions: { findCdrsByCommand: async () => [] },
         stripe: null,
@@ -879,7 +884,25 @@ describe("two callers at once on one second charge (Postgres)", () => {
           )
         ).rows[0].n,
       );
-    return { of, caller, audited, block, blocksInForce };
+    return { of, caller, audited, block, blocksInForce, guestStore, subject };
+  }
+
+  /**
+   * Stripe's word that a second charge this server had ended as not paid was paid
+   * after all, taken whole by another caller: the row, then a pass over the payment.
+   */
+  async function paidLate(p: Payment, deps: PaymentDeps) {
+    const row = (await payments.getRest(p.id))!;
+    expect(
+      await recordLateSuccess(
+        p,
+        row,
+        { id: `pi_Late${++n}` } as PaymentIntent,
+        deps,
+        "webhook",
+      ),
+    ).toBe(true);
+    await finishRest(p, deps);
   }
 
   const failureWrite = (reason: string) =>
@@ -1026,6 +1049,122 @@ describe("two callers at once on one second charge (Postgres)", () => {
     expect(s.block).not.toHaveBeenCalled();
   });
 
+  it("SQD-202: a late success between writeFailure's two reads of the row is in the audit log once", async () => {
+    // Ended at the deadline as not paid, with the payment's write of that lost.
+    const p = await captured();
+    const { rest } = await payments.reserveRest(
+      { paymentId: p.id, amount: 1500, currency: "EUR" },
+      NOW,
+    );
+    await payments.updateRest(
+      rest.id,
+      ["pending"],
+      { status: "failed", failureCode: "rest_too_late" },
+      NOW,
+    );
+    const s = shared();
+    const a = s.caller();
+    // The row was read as failed; the pass stops before it writes the failure.
+    const stop = a.gate.stopBefore(failureWrite("rest_too_late"));
+    const pass = finishRest(p, a.deps);
+    await stop.reached;
+    await paidLate(p, s.of(payments));
+    expect(s.audited("payment.rest_late_success")).toHaveLength(1);
+    stop.release();
+    await pass;
+
+    // The pass wrote its failure over the late success, and took it back.
+    expect(s.audited("payment.rest_failed")).toHaveLength(1);
+    expect(await payments.getRest(p.id)).toMatchObject({ status: "succeeded" });
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: "rest_late_success",
+      reviewedAt: null,
+    });
+    expect(s.audited("payment.rest_late_success")).toHaveLength(1);
+    expect(s.block).not.toHaveBeenCalled();
+  });
+
+  it("SQD-202: a late success just before the block: the block is made and lifted by the same pass", async () => {
+    const p = await refusedUnwritten();
+    const s = shared();
+    const base = s.of(payments);
+    const gate = gated(base.guests!);
+    const stop = gate.stopBefore((method) => method === "block");
+    const pass = finishRest(p, { ...base, guests: gate.store });
+    await stop.reached;
+    expect(await s.blocksInForce()).toBe(0);
+    // The money arrives, and is recorded whole. No block is there for it to lift.
+    await paidLate(p, s.of(payments));
+    stop.release();
+    await pass;
+
+    expect(s.block).toHaveBeenCalledTimes(1);
+    expect(await s.blocksInForce()).toBe(0);
+    const { rows } = await db.query<{ reason: string; lifted_by: string }>(
+      `select reason, lifted_by from public.emsp_guest_blocks
+       where payment_id = $1`,
+      [p.id],
+    );
+    expect(rows).toEqual([{ reason: "rest_refused", lifted_by: "cron" }]);
+    expect(
+      s
+        .audited("guest.unblocked")
+        .filter((e) => e.details?.reason === "rest_late_success"),
+    ).toHaveLength(1);
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: "rest_late_success",
+    });
+  });
+
+  it("SQD-202: a late success after the card was blocked lifts that payment's block, and no other", async () => {
+    const p = await refusedUnwritten();
+    const s = shared();
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(1);
+    // Blocks that are not this refusal's: an admin's with this payment named, and
+    // another payment's refused second charge.
+    const other = await refusedUnwritten();
+    const admin = `fp${crypto.randomUUID().replaceAll("-", "")}`;
+    const theirs = `fp${crypto.randomUUID().replaceAll("-", "")}`;
+    await s.guestStore.block({
+      kind: "card",
+      subject: admin,
+      reason: "admin",
+      paymentId: p.id,
+      actor: "admin:test",
+    });
+    await s.guestStore.block({
+      kind: "card",
+      subject: theirs,
+      reason: "rest_refused",
+      paymentId: other.id,
+      actor: "cron",
+    });
+    expect(
+      (await s.guestStore.listBlocksOfPayment(p.id)).map((b) => b.subject),
+    ).toEqual([s.subject, admin]);
+
+    await paidLate(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(0);
+    expect(
+      (await s.guestStore.listBlocksOfPayment(p.id)).map((b) => b.subject),
+    ).toEqual([admin]);
+    expect(await s.guestStore.listBlocksOfPayment(other.id)).toMatchObject([
+      { subject: theirs, reason: "rest_refused", liftedAt: null },
+    ]);
+    expect(await s.guestStore.blocked([{ kind: "card", subject: admin }])).toBe(
+      true,
+    );
+    // A later pass lifts nothing more and blocks nobody again.
+    await finishRest(p, s.of(payments));
+    expect(s.block).toHaveBeenCalledTimes(1);
+    expect(s.audited("guest.unblocked")).toHaveLength(1);
+  });
+
   it("a dispute's mark is a compare-and-set on either charge: made once, and cleared only by the time it was made", async () => {
     const LATER = "2026-12-07T11:00:00.000Z";
     for (const store of [payments, new MemoryPaymentStore()]) {
@@ -1108,6 +1247,18 @@ describe("two callers at once on one second charge (Postgres)", () => {
           actor: "webhook",
           now: () => new Date(at),
         } as PaymentDeps;
+        /** The log does not answer this caller's next read of a dispute's end. */
+        const loseRead = () => {
+          const real = base.peers.listAudit.bind(base.peers);
+          let lost = false;
+          base.peers.listAudit = async (id, limit, action) => {
+            if (!lost && action === "payment.dispute_closed") {
+              lost = true;
+              throw new Error("the database did not answer");
+            }
+            return real(id, limit, action);
+          };
+        };
         const event = (type: string, status: string, id: string) =>
           handleEvent(
             {
@@ -1124,7 +1275,7 @@ describe("two callers at once on one second charge (Postgres)", () => {
             },
             deps,
           );
-        return { gate, event };
+        return { gate, event, loseRead };
       };
       return { p, s, mark, caller };
     }
@@ -1152,6 +1303,48 @@ describe("two callers at once on one second charge (Postgres)", () => {
         expect(
           warn.mock.calls.some((c) => String(c[0]).includes("older event")),
         ).toBe(true);
+      });
+
+      it(`SQD-202: the ${charge}'s charge: an open event that marked and then failed takes its own mark back when it is delivered again`, async () => {
+        const { s, mark, caller } = await disputedCharge(charge);
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        vi.spyOn(console, "error").mockImplementation(() => {});
+        // Another dispute of the same charge ended earlier, before it was seen open.
+        await caller().event("charge.dispute.closed", "lost", "dp_else");
+        // The open event has read that the dispute has not ended, and stops there.
+        const open = caller();
+        const stop = open.gate.stopAfter(ends);
+        const opening = open.event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_again",
+        );
+        await stop.reached;
+        // The end is handled whole; then the open event marks the charge, and its
+        // second read of the record gets no answer.
+        await caller(LATER).event("charge.dispute.closed", "won", "dp_again");
+        expect(await mark()).toBeNull();
+        open.loseRead();
+        stop.release();
+        await expect(opening).rejects.toThrow("the database did not answer");
+        expect(await mark()).toBe(NOW);
+
+        // An older event of the other dispute finds a mark that is not its own.
+        await caller(LATER).event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_else",
+        );
+        expect(await mark()).toBe(NOW);
+        // Stripe delivers the failed event again, later: an older one by now, which
+        // finds the mark it made (by the time in its record) and takes it back.
+        await caller(LATER).event(
+          "charge.dispute.created",
+          "needs_response",
+          "dp_again",
+        );
+        expect(await mark()).toBeNull();
+        expect(s.audited("payment.dispute_closed")).toHaveLength(2);
       });
 
       it(`the ${charge}'s charge: an open event that read the log before the end writes no mark over another dispute's, and clears none`, async () => {

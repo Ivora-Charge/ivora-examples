@@ -433,6 +433,14 @@ export class SupabaseGuestStore implements GuestStore {
     return rows.map(block);
   }
 
+  async listBlocksOfPayment(paymentId: string) {
+    const rows = await this.rest<BlockRow[]>(
+      "GET",
+      `emsp_guest_blocks?payment_id=${eq(paymentId)}&lifted_at=is.null&select=*&order=created_at.asc`,
+    );
+    return rows.map(block);
+  }
+
   async liftBlock(id: string, actor: string, now: string) {
     const [row] = await this.rest<BlockRow[]>(
       "PATCH",

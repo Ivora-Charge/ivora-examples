@@ -286,6 +286,8 @@ export interface GuestStore {
   }): Promise<boolean>;
   /** The blocks in force, oldest first. */
   listBlocks(limit: number): Promise<GuestBlock[]>;
+  /** The blocks in force that were made for this payment, oldest first. */
+  listBlocksOfPayment(paymentId: string): Promise<GuestBlock[]>;
   /** Lifts a block in force; null when there is none with this ID. */
   liftBlock(id: string, actor: string, now: string): Promise<GuestBlock | null>;
   /** Saves the charge's email address (typed by its guest); null for no such charge. */
@@ -602,6 +604,12 @@ export class MemoryGuestStore implements GuestStore {
     return this.blocks
       .filter((b) => b.liftedAt === null)
       .slice(0, limit)
+      .map(({ liftedBy: _by, ...b }) => ({ ...b }));
+  }
+
+  async listBlocksOfPayment(paymentId: string) {
+    return this.blocks
+      .filter((b) => b.liftedAt === null && b.paymentId === paymentId)
       .map(({ liftedBy: _by, ...b }) => ({ ...b }));
   }
 
