@@ -313,6 +313,14 @@ export class SupabaseGuestStore implements GuestStore {
     return rows.map(charge);
   }
 
+  async listChargesOfCard(fingerprintHash: string, limit: number) {
+    const rows = await this.rest<ChargeRow[]>(
+      "GET",
+      `emsp_guest_charges?fingerprint_hash=${eq(fingerprintHash)}&select=*&order=created_at.desc&limit=${limit}`,
+    );
+    return rows.map(charge);
+  }
+
   async updateCharge(
     commandId: string,
     patch: GuestChargePatch,

@@ -15,6 +15,7 @@ import {
   sampleLocations,
   sampleSessions,
 } from "@/lib/mock-cpo/sample-data";
+import { hashGuestSecret, newGuestSecret } from "@/lib/guests/secret";
 import { SupabaseGuestStore } from "@/lib/guests/store-supabase";
 import type { PaymentDeps } from "@/lib/payments/registry";
 import { finishRest, recordLateSuccess } from "@/lib/payments/rest";
@@ -31,6 +32,7 @@ import { SupabasePaymentStore } from "@/lib/payments/store-supabase";
 import { MemorySessionStore, type SessionStore } from "@/lib/sessions/store";
 import { SupabaseSessionStore } from "@/lib/sessions/store-supabase";
 import { MIGRATIONS } from "@/lib/setup/migrations";
+import { SupabaseTokenStore } from "@/lib/tokens/store-supabase";
 import { gated, transitionOf } from "./support/gate";
 import { applyMigrations, asRole, migratedDatabase } from "./support/pglite";
 import { pgliteRest } from "./support/pglite-rest";
@@ -860,6 +862,8 @@ describe("two callers at once on one second charge (Postgres)", () => {
           block,
           listBlocksOfPayment: (id: string) =>
             guestStore.listBlocksOfPayment(id),
+          listChargesOfCard: (hash: string, limit: number) =>
+            guestStore.listChargesOfCard(hash, limit),
           liftBlock: (id: string, actor: string, now: string) =>
             guestStore.liftBlock(id, actor, now),
         },
@@ -1163,6 +1167,126 @@ describe("two callers at once on one second charge (Postgres)", () => {
     await finishRest(p, s.of(payments));
     expect(s.block).toHaveBeenCalledTimes(1);
     expect(s.audited("guest.unblocked")).toHaveLength(1);
+  });
+
+  /** The guest charge of a payment's command, made with the card `subject`. */
+  async function chargeOnCard(
+    p: Payment,
+    subject: string,
+    guestStore: SupabaseGuestStore,
+  ) {
+    const guestId = p.driverRef.slice("guest:".length);
+    await db.query(
+      "insert into public.emsp_guests (id, secret_hash) values ($1, $2)",
+      [guestId, hashGuestSecret(newGuestSecret())],
+    );
+    const hex = crypto.randomUUID().replaceAll("-", "").toUpperCase();
+    const token = await new SupabaseTokenStore(
+      URL_,
+      KEY,
+      pgliteRest(db),
+    ).insertToken({
+      countryCode: "NL",
+      partyId: "ABC",
+      uid: hex,
+      type: "AD_HOC_USER",
+      contractId: `NLABCC${hex.slice(0, 8)}`,
+      driverRef: p.driverRef,
+      visualNumber: null,
+      groupId: "NLABCC12345678",
+      issuer: "Sample network",
+      whitelist: "NEVER",
+      language: null,
+      expiresAt: null,
+      lastUpdated: NOW,
+    });
+    await guestStore.insertCharge(
+      {
+        commandId: p.commandId,
+        guestId,
+        tokenId: token!.id,
+        tokenType: "AD_HOC_USER",
+        tokenPushRequired: false,
+        tokenPushRoute: null,
+      },
+      NOW,
+    );
+    expect(
+      await guestStore.updateCharge(
+        p.commandId,
+        { fingerprintHash: subject },
+        NOW,
+      ),
+    ).toMatchObject({ fingerprintHash: subject });
+  }
+
+  it("SQD-202: a late success does not lift the card's only block while another payment of the card has a refused second charge that is not paid", async () => {
+    const p = await refusedUnwritten();
+    const s = shared();
+    await chargeOnCard(p, s.subject, s.guestStore);
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(1);
+    // Another payment of the same card is refused while that block is in force: the
+    // card is blocked already, so it adds no block of its own.
+    const q = await refusedUnwritten();
+    await chargeOnCard(q, s.subject, s.guestStore);
+    await finishRest(q, s.of(payments));
+    expect(await payments.get(q.id)).toMatchObject({
+      shortfallReason: "rest_refused",
+    });
+    expect(await s.blocksInForce()).toBe(1);
+    expect(await s.guestStore.listBlocksOfPayment(q.id)).toEqual([]);
+    expect(
+      (await s.guestStore.listChargesOfCard(s.subject, 10)).map(
+        (c) => c.commandId,
+      ),
+    ).toEqual(expect.arrayContaining([p.commandId, q.commandId]));
+
+    await paidLate(p, s.of(payments));
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallReason: null,
+      review: "rest_late_success",
+    });
+    // The block stays, and the log says why, once.
+    expect(await s.blocksInForce()).toBe(1);
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(1);
+    expect(s.audited("guest.unblocked")).toEqual([]);
+    expect(s.audited("guest.block_kept")).toMatchObject([
+      {
+        subjectId: p.id,
+        details: { why: "other_refusal", other_payment_id: q.id },
+      },
+    ]);
+
+    // Once the other charge is paid as well, nothing asks for the block any more.
+    await paidLate(q, s.of(payments));
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(0);
+    expect(s.audited("guest.unblocked")).toHaveLength(1);
+  });
+
+  it("SQD-202: a dispute mark on the second charge with no entry in the audit log keeps the block", async () => {
+    const p = await refusedUnwritten();
+    const s = shared();
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(1);
+    const rest = (await payments.getRest(p.id))!;
+    expect(
+      await payments.updateRest(rest.id, ["failed"], { disputedAt: NOW }, NOW),
+    ).toMatchObject({ disputedAt: NOW });
+    expect(s.audited("payment.dispute_marked")).toEqual([]);
+
+    await paidLate(p, s.of(payments));
+    expect(await payments.getRest(p.id)).toMatchObject({
+      status: "succeeded",
+      disputedAt: expect.any(String),
+    });
+    expect(await s.blocksInForce()).toBe(1);
+    expect(s.audited("guest.unblocked")).toEqual([]);
+    expect(s.audited("guest.block_kept")).toMatchObject([
+      { subjectId: p.id, details: { why: "dispute" } },
+    ]);
   });
 
   it("a dispute's mark is a compare-and-set on either charge: made once, and cleared only by the time it was made", async () => {

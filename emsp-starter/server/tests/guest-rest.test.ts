@@ -2316,6 +2316,171 @@ describe("the card block of a refused second charge is a write of its own", () =
     expect(unblocked()).toEqual([]);
   });
 
+  const kept = () => audited("guest.block_kept");
+
+  /**
+   * Another payment made with the same card, captured at its hold: a charge with the
+   * card's fingerprint hash, and its payment. Written to the stores as they would be
+   * left, since the blocked card can make no new start.
+   */
+  async function otherOnCard() {
+    const now = new Date().toISOString();
+    const guest = await newGuest();
+    const commandId = crypto.randomUUID();
+    await guests.insertCharge(
+      {
+        commandId,
+        guestId: guest.id,
+        tokenId: crypto.randomUUID(),
+        tokenType: "AD_HOC_USER",
+        tokenPushRequired: false,
+        tokenPushRoute: null,
+      },
+      now,
+    );
+    await guests.updateCharge(commandId, { fingerprintHash: SUBJECT() }, now);
+    const q = (await payments.insert(
+      {
+        commandId,
+        driverRef: `guest:${guest.id}`,
+        currency: "EUR",
+        holdAmount: 2500,
+        paymentMethodId: null,
+        settlementMode: "charge_rest",
+        limitAmount: 7500,
+      },
+      now,
+    ))!;
+    return (await payments.transition(
+      q.id,
+      ["pending"],
+      {
+        status: "captured",
+        authorizedAmount: 2500,
+        capturedAmount: 2500,
+        paymentIntentId: `pi_OtherHold${++seq}`,
+        cdrCurrency: "EUR",
+        cdrAmount: 4000,
+      },
+      now,
+    ))!;
+  }
+
+  it("SQD-202: a late success does not lift the card's only block while another payment of the card has a refused second charge that is not paid", async () => {
+    const g = await charging({ later: "declined" });
+    const p = await billed(g, 40);
+    expect(await blockedCard()).toBe(true);
+    // Another payment of the same card is refused while that block is in force: the
+    // card is blocked already, so it adds no block of its own.
+    const q = await otherOnCard();
+    const { rest } = await payments.reserveRest(
+      { paymentId: q.id, amount: 1500, currency: "EUR" },
+      new Date().toISOString(),
+    );
+    await payments.updateRest(
+      rest.id,
+      ["pending"],
+      { status: "failed", failureCode: "generic_decline" },
+      new Date().toISOString(),
+    );
+    expect(await finishRest(q, pdeps())).toMatchObject({
+      shortfallReason: "rest_refused",
+    });
+    expect(guests.blocks).toHaveLength(1);
+    expect(guests.blocks[0]).toMatchObject({ paymentId: p.id });
+
+    await paidAfterAll();
+    expect(await paymentOf(g.commandId)).toMatchObject({
+      shortfallReason: null,
+      review: "rest_late_success",
+    });
+    // The block stays, and the log says why, once.
+    expect(await blockedCard()).toBe(true);
+    expect(unblocked()).toEqual([]);
+    await finishRest(await paymentOf(g.commandId), pdeps());
+    expect(await blockedCard()).toBe(true);
+    expect(kept()).toEqual([
+      expect.objectContaining({
+        subjectId: p.id,
+        details: expect.objectContaining({
+          block_id: guests.blocks[0].id,
+          why: "other_refusal",
+          other_payment_id: q.id,
+        }),
+      }),
+    ]);
+
+    // Once the other charge is paid as well, nothing asks for the block any more.
+    await payments.updateRest(
+      rest.id,
+      ["failed"],
+      { status: "succeeded" },
+      new Date().toISOString(),
+    );
+    await finishRest((await payments.get(q.id))!, pdeps());
+    await finishRest(await paymentOf(g.commandId), pdeps());
+    expect(await blockedCard()).toBe(false);
+    expect(unblocked()).toHaveLength(1);
+  });
+
+  it("SQD-202: a late success does not lift the card's only block when another payment of the card was disputed", async () => {
+    const g = await charging({ later: "declined" });
+    const p = await billed(g, 40);
+    expect(await blockedCard()).toBe(true);
+    const q = await otherOnCard();
+    await webhook("charge.dispute.created", {
+      object: "dispute",
+      id: "dp_other",
+      payment_intent: q.paymentIntentId,
+      status: "needs_response",
+    });
+    expect((await payments.get(q.id))!.holdDisputedAt).not.toBeNull();
+    expect(guests.blocks).toHaveLength(1);
+
+    await paidAfterAll();
+    expect(await restOf(g.commandId)).toMatchObject({ status: "succeeded" });
+    expect(await blockedCard()).toBe(true);
+    expect(unblocked()).toEqual([]);
+    expect(kept()).toEqual([
+      expect.objectContaining({
+        subjectId: p.id,
+        details: expect.objectContaining({
+          why: "other_dispute",
+          other_payment_id: q.id,
+        }),
+      }),
+    ]);
+  });
+
+  it("SQD-202: a dispute mark on the second charge with no entry in the audit log (made before the entry was written) keeps the block", async () => {
+    const g = await charging({ later: "declined" });
+    const p = await billed(g, 40);
+    expect(await blockedCard()).toBe(true);
+    const rest = (await restOf(g.commandId))!;
+    await payments.updateRest(
+      rest.id,
+      ["failed"],
+      { disputedAt: new Date().toISOString() },
+      new Date().toISOString(),
+    );
+    expect(audited("payment.dispute_marked")).toEqual([]);
+    expect(audited("payment.dispute_closed")).toEqual([]);
+
+    await paidAfterAll();
+    expect(await restOf(g.commandId)).toMatchObject({
+      status: "succeeded",
+      disputedAt: expect.any(String),
+    });
+    expect(await blockedCard()).toBe(true);
+    expect(unblocked()).toEqual([]);
+    expect(kept()).toEqual([
+      expect.objectContaining({
+        subjectId: p.id,
+        details: expect.objectContaining({ why: "dispute" }),
+      }),
+    ]);
+  });
+
   /** The store does not take the next `times` card blocks. */
   function loseBlocks(times: number) {
     const real = guests.block.bind(guests);

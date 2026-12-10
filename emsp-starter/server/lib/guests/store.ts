@@ -249,6 +249,14 @@ export interface GuestStore {
   /** The guest's charges, newest first. */
   listCharges(guestId: string, limit: number): Promise<GuestCharge[]>;
   /**
+   * The charges made with one card (by the keyed hash of its fingerprint), newest
+   * first. A charge whose hash the retention pass has cleared is not among them.
+   */
+  listChargesOfCard(
+    fingerprintHash: string,
+    limit: number,
+  ): Promise<GuestCharge[]>;
+  /**
    * Changes a charge's card step fields. With `ifCardStepOpen`, only while its card step
    * has not ended. Null when nothing changed.
    */
@@ -496,6 +504,14 @@ export class MemoryGuestStore implements GuestStore {
   async listCharges(guestId: string, limit: number) {
     return [...this.charges.values()]
       .filter((c) => c.guestId === guestId)
+      .sort((a, b) => ms(b.createdAt) - ms(a.createdAt))
+      .slice(0, limit)
+      .map((c) => structuredClone(c));
+  }
+
+  async listChargesOfCard(fingerprintHash: string, limit: number) {
+    return [...this.charges.values()]
+      .filter((c) => c.fingerprintHash === fingerprintHash)
       .sort((a, b) => ms(b.createdAt) - ms(a.createdAt))
       .slice(0, limit)
       .map((c) => structuredClone(c));
