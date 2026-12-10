@@ -84,7 +84,7 @@ export async function loadHostAccess(
   const { data: sites } = check(
     await svc
       .from("cpo_host_sites")
-      .select("location_id")
+      .select("location_id, assigned_at")
       .eq("operator_id", operatorId)
       .eq("host_id", hostId),
   );
@@ -92,6 +92,12 @@ export async function loadHostAccess(
     id: host.id,
     name: host.name,
     siteIds: (sites ?? []).map((s) => Number(s.location_id)),
+    siteSince: Object.fromEntries(
+      (sites ?? []).map((s) => [
+        Number(s.location_id),
+        s.assigned_at as string,
+      ]),
+    ),
     permissions: permissionsOf(host as Row),
   };
 }
@@ -170,13 +176,35 @@ export function createSupabaseHostStore(): HostStore {
         }),
       );
     },
-    async faultRecipients(locationId) {
-      const { data } = check(
-        await svc().rpc("cpo_host_fault_recipients", {
-          p_location_id: locationId,
-        }),
+    async faultRecipients(locationId, stationId) {
+      // The operators the charger belongs to (the kit's charger records, removed ones
+      // left out); a station the kit did not register falls back to every operator of
+      // the deployment. Each operator is asked only for its own hosts.
+      const { data: owners } = check(
+        await svc()
+          .from("cpo_chargers")
+          .select("operator_id")
+          .eq("station_id", stationId)
+          .is("removed_at", null),
       );
-      return (data ?? []).map((r) => ({
+      let operatorIds = [...new Set((owners ?? []).map((o) => o.operator_id))];
+      if (!operatorIds.length) {
+        const { data: all } = check(
+          await svc().from("cpo_operators").select("id"),
+        );
+        operatorIds = (all ?? []).map((o) => o.id);
+      }
+      const rows = [];
+      for (const operatorId of operatorIds) {
+        const { data } = check(
+          await svc().rpc("cpo_host_fault_recipients", {
+            p_operator_id: operatorId,
+            p_location_id: locationId,
+          }),
+        );
+        rows.push(...(data ?? []));
+      }
+      return rows.map((r) => ({
         operatorId: r.operator_id,
         hostId: r.host_id,
         hostName: r.host_name,

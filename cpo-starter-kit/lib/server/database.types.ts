@@ -673,6 +673,7 @@ export type Database = {
           p_offset: number;
           p_after_created_at: Timestamp | null;
           p_after_id: string | null;
+          p_station_since?: (Timestamp | null)[] | null;
         };
         Returns: Database["public"]["Tables"]["cpo_checkouts"]["Row"][];
       };
@@ -684,11 +685,12 @@ export type Database = {
           p_to: Timestamp;
           p_station_id: number | null;
           p_status: string;
+          p_station_since?: (Timestamp | null)[] | null;
         };
         Returns: Json;
       };
       cpo_host_fault_recipients: {
-        Args: { p_location_id: number };
+        Args: { p_operator_id: string; p_location_id: number };
         Returns: {
           operator_id: string;
           host_id: string;

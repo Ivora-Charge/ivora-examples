@@ -64,8 +64,14 @@ export interface HostStore {
     locationId: number,
     hostId: string | null,
   ): Promise<void>;
-  /** Users to email about a fault at this site (live mode, webhook). */
-  faultRecipients(locationId: number): Promise<FaultRecipient[]>;
+  /**
+   * Users to email about a fault at this site (live mode, webhook), from the hosts of
+   * the operator(s) the charger belongs to.
+   */
+  faultRecipients(
+    locationId: number,
+    stationId: number,
+  ): Promise<FaultRecipient[]>;
 }
 
 export type HostErrorCode = "invalid" | "not_allowed" | "not_found";

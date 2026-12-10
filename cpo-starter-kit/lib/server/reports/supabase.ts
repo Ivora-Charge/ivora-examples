@@ -92,6 +92,17 @@ export function toReportTotals(j: unknown): ReportTotals {
   };
 }
 
+/** p_station_since, parallel to the station IDs (null entry: no limit). */
+const sinceArgs = (f: ReportFilter) =>
+  f.stationIds && f.stationSince
+    ? {
+        p_station_since: f.stationIds.map((id) => {
+          const ms = f.stationSince?.[id];
+          return ms === undefined ? null : new Date(ms).toISOString();
+        }),
+      }
+    : {};
+
 const range = (f: ReportFilter) => ({
   p_operator_id: f.operatorId,
   p_from: new Date(f.fromMs).toISOString(),
@@ -119,6 +130,7 @@ export function createSupabaseReportsStore(
         f.stationIds
           ? await svc().rpc("cpo_report_checkouts_at", {
               ...args,
+              ...sinceArgs(f),
               p_station_ids: f.stationIds,
             })
           : await svc().rpc("cpo_report_checkouts", args),
@@ -130,6 +142,7 @@ export function createSupabaseReportsStore(
         f.stationIds
           ? await svc().rpc("cpo_report_totals_at", {
               ...range(f),
+              ...sinceArgs(f),
               p_station_ids: f.stationIds,
             })
           : await svc().rpc("cpo_report_totals", range(f)),

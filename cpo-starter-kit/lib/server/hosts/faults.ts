@@ -41,7 +41,10 @@ export async function notifyFault(
   if (!stationId) return 0;
   const station = await d.ivora.getStation(stationId);
   if (station.location_id == null) return 0;
-  const recipients = await d.store.faultRecipients(station.location_id);
+  const recipients = await d.store.faultRecipients(
+    station.location_id,
+    station.id,
+  );
   let sent = 0;
   for (const r of recipients) {
     try {

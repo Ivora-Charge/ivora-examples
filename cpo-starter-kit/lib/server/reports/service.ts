@@ -300,10 +300,12 @@ export function stationContext(
  */
 export const reportFilter = (
   staff: Staff,
-  context: Pick<ReportsContext, "query" | "stationIds">,
+  context: Pick<ReportsContext, "query" | "stationIds"> &
+    Partial<Pick<ReportsContext, "stationSince">>,
 ): ReportFilter => ({
   operatorId: staff.operatorId,
   stationIds: context.stationIds ?? (staff.role === HOST_ROLE ? [] : null),
+  stationSince: context.stationSince ?? null,
   ...queryFilter(context.query),
 });
 
@@ -441,16 +443,57 @@ export type IvoraSessionsResult =
   | { ok: true; rows: IvoraSessionRow[]; next: string | null }
   | { ok: false; error: string };
 
-/** One page of the period's sessions, newest first, from Ivora's filtered list. */
+/**
+ * A host user's start per charger (ReportsContext.stationSince) on Ivora's own lists:
+ * true when the row, made at `at` on this charger, is from after the charger's site
+ * was assigned to their host. No start map (operator staff): every row. A charger
+ * without an entry has no limit, as in the kit's own report functions; a row without
+ * a readable time is left out.
+ */
+export function afterSince(
+  since: Record<number, number> | null,
+  stationId: number | null | undefined,
+  at: string | null | undefined,
+): boolean {
+  if (!since) return true;
+  const start = typeof stationId === "number" ? since[stationId] : undefined;
+  if (start === undefined) return true;
+  const t = Date.parse(at ?? "");
+  return Number.isFinite(t) && t >= start;
+}
+
+/**
+ * Where a host user's Ivora list starts: the period's start, moved up to the earliest
+ * start of the chargers in view (rows before it are all left out anyway), so pages
+ * are not spent on them.
+ */
+function listFrom(q: ReportQuery, since: Record<number, number> | null) {
+  if (!since) return q.fromMs;
+  // Every charger in a host user's view has a start (sinceOf reads them from the same
+  // site rows as the scope), so the earliest one bounds the whole list.
+  const starts = (
+    q.stationId !== null ? [since[q.stationId]] : Object.values(since)
+  ).filter((v): v is number => typeof v === "number");
+  return starts.length ? Math.max(q.fromMs, Math.min(...starts)) : q.fromMs;
+}
+
+/**
+ * One page of the period's sessions, newest first, from Ivora's filtered list. For a
+ * host user (`since`), only sessions started after each charger's site was assigned
+ * to their host.
+ */
 export async function loadIvoraSessions(
   d: Pick<ReportsDeps, "ivora">,
   q: ReportQuery,
   ctx: StationContext,
   cursor: string | null,
+  since: Record<number, number> | null,
 ): Promise<IvoraSessionsResult> {
   try {
+    const fromMs = listFrom(q, since);
+    if (fromMs >= q.toMs) return { ok: true, rows: [], next: null };
     const page = await d.ivora.listSessions({
-      started_from: new Date(q.fromMs).toISOString(),
+      started_from: new Date(fromMs).toISOString(),
       started_to: new Date(q.toMs).toISOString(),
       station_id: q.stationId ?? undefined,
       cursor,
@@ -458,29 +501,31 @@ export async function loadIvoraSessions(
     });
     return {
       ok: true,
-      rows: page.data.map((t: SessionListItem) => {
-        const st =
-          t.station_id == null ? undefined : ctx.stations.get(t.station_id);
-        return {
-          id: t.id,
-          stationId: t.station_id,
-          stationName:
-            st?.name ?? t.station_name ?? `Charger ${t.station_id ?? "?"}`,
-          siteName: st?.siteName ?? null,
-          timeZone: st?.timeZone ?? ctx.timeZone,
-          connectorNumber:
-            safeInt(t.connector_number) !== null && t.connector_number! > 0
-              ? t.connector_number!
-              : null,
-          idToken: t.id_token ?? null,
-          startedAt: t.started_at,
-          endedAt: t.active === true ? null : t.ended_at,
-          active: t.active === true,
-          energyWh: safeInt(t.energy_wh),
-          stopReason: t.stop_reason ? t.stop_reason.slice(0, 60) : null,
-          billId: t.bill_id ?? null,
-        };
-      }),
+      rows: page.data
+        .filter((t) => afterSince(since, t.station_id, t.started_at))
+        .map((t: SessionListItem) => {
+          const st =
+            t.station_id == null ? undefined : ctx.stations.get(t.station_id);
+          return {
+            id: t.id,
+            stationId: t.station_id,
+            stationName:
+              st?.name ?? t.station_name ?? `Charger ${t.station_id ?? "?"}`,
+            siteName: st?.siteName ?? null,
+            timeZone: st?.timeZone ?? ctx.timeZone,
+            connectorNumber:
+              safeInt(t.connector_number) !== null && t.connector_number! > 0
+                ? t.connector_number!
+                : null,
+            idToken: t.id_token ?? null,
+            startedAt: t.started_at,
+            endedAt: t.active === true ? null : t.ended_at,
+            active: t.active === true,
+            energyWh: safeInt(t.energy_wh),
+            stopReason: t.stop_reason ? t.stop_reason.slice(0, 60) : null,
+            billId: t.bill_id ?? null,
+          };
+        }),
       next: page.next_cursor,
     };
   } catch (e) {
@@ -493,21 +538,34 @@ export type IvoraBillsResult =
   | { ok: true; bills: Bill[]; next: string | null }
   | { ok: false; error: string };
 
-/** One page of bills created in the period, newest first, from Ivora's filtered list. */
+/**
+ * One page of bills created in the period, newest first, from Ivora's filtered list.
+ * For a host user (`since`), only bills created after each charger's site was
+ * assigned to their host.
+ */
 export async function loadIvoraBills(
   d: Pick<ReportsDeps, "ivora">,
   q: ReportQuery,
   cursor: string | null,
+  since: Record<number, number> | null,
 ): Promise<IvoraBillsResult> {
   try {
+    const fromMs = listFrom(q, since);
+    if (fromMs >= q.toMs) return { ok: true, bills: [], next: null };
     const page = await d.ivora.listBills({
-      created_from: new Date(q.fromMs).toISOString(),
+      created_from: new Date(fromMs).toISOString(),
       created_to: new Date(q.toMs).toISOString(),
       station_id: q.stationId ?? undefined,
       cursor,
       limit: IVORA_PAGE_ROWS,
     });
-    return { ok: true, bills: page.data, next: page.next_cursor };
+    return {
+      ok: true,
+      bills: page.data.filter((b) =>
+        afterSince(since, b.station_id, b.created_at),
+      ),
+      next: page.next_cursor,
+    };
   } catch (e) {
     logFailure("ivora bills", e);
     return { ok: false, error: describeError(e) };
@@ -525,6 +583,11 @@ export interface ReportsContext {
    * sites the user may see, never from the URL.
    */
   stationIds: number[] | null;
+  /**
+   * A host user's start time (ms) per charger: when its site was assigned to their
+   * host. Null for operator staff.
+   */
+  stationSince: Record<number, number> | null;
   /** The URL named a charger that is not in view (another host's, or none): 404. */
   unknownStation: boolean;
   /** A host user's view: no project-wide figures (GET /stats has no site filter). */
@@ -536,6 +599,24 @@ export interface ReportsContext {
   /** More stations or sites than the client pages through. */
   truncated: boolean;
   places: StationContext;
+}
+
+/** A host user's per-charger start (ms): the assignment time of the charger's site. */
+function sinceOf(
+  staff: Staff,
+  stations: { id: number; location_id?: number | null }[],
+): Record<number, number> | null {
+  const since = staff.role === HOST_ROLE ? staff.host?.siteSince : null;
+  if (!since) return null;
+  const out: Record<number, number> = {};
+  for (const s of stations) {
+    const at =
+      typeof s.location_id === "number"
+        ? Date.parse(since[s.location_id])
+        : NaN;
+    if (Number.isFinite(at)) out[s.id] = at;
+  }
+  return out;
 }
 
 /**
@@ -566,6 +647,7 @@ export async function loadReportsContext(
         mode: d.ivora.mode,
         query,
         stationIds: scope ? stations.data.map((s) => s.id) : null,
+        stationSince: sinceOf(staff, stations.data),
         unknownStation:
           query.stationId !== null &&
           !stations.data.some((s) => s.id === query.stationId),

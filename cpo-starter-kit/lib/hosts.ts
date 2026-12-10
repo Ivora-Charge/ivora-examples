@@ -55,6 +55,12 @@ export interface HostAccess {
   name: string;
   /** The host's sites (Ivora location IDs), read from the kit's database. */
   siteIds: number[];
+  /**
+   * When each site (by location ID) was assigned to the host, as ISO time. A host
+   * user's reports start there, so they do not see sessions from before the site was
+   * theirs. A site missing here has no start limit (demo mode).
+   */
+  siteSince?: Record<number, string>;
   permissions: HostPermissions;
 }
 

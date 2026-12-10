@@ -122,8 +122,9 @@ async function Content({ searchParams }: { searchParams: SearchParams }) {
       loadSessions(d, reportFilter(me, c), q.page, c.places, (rows) =>
         rowFees(getNetwork(), me, rows),
       ),
-      loadIvoraSessions(d, q, c.places, cursors.s),
-      loadIvoraBills(d, q, cursors.b),
+      // A host user's lists start at each charger's assignment, like the rest.
+      loadIvoraSessions(d, q, c.places, cursors.s, c.stationSince),
+      loadIvoraBills(d, q, cursors.b, c.stationSince),
       // Payouts are the operator's.
       me.host ? null : loadStripe(getOnboarding()),
     ]);
@@ -987,6 +988,21 @@ function IvoraSessions({
         {result.error} Payments are not affected.
       </EmptyState>
     );
+  // A page whose rows were all left out (another host's chargers, or sessions from
+  // before a site was assigned) still links to the older ones.
+  if (result.rows.length === 0 && result.next)
+    return (
+      <>
+        <p className="muted">No sessions on this page for your view.</p>
+        <ListPager
+          q={q}
+          cursors={cursors}
+          which="s"
+          next={result.next}
+          label="Started sessions pages"
+        />
+      </>
+    );
   if (result.rows.length === 0)
     return (
       <PeriodEmpty q={q} title="No sessions in this period">
@@ -1078,6 +1094,19 @@ function IvoraBills({
       >
         {result.error} Payments are not affected.
       </EmptyState>
+    );
+  if (result.bills.length === 0 && result.next)
+    return (
+      <>
+        <p className="muted">No bills on this page for your view.</p>
+        <ListPager
+          q={q}
+          cursors={cursors}
+          which="b"
+          next={result.next}
+          label="Bills pages"
+        />
+      </>
     );
   if (result.bills.length === 0)
     return (

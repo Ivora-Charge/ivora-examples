@@ -2668,7 +2668,7 @@ describe("network mode: hosts", () => {
           `select cpo_put_station_pricing('${operatorA}','${HOST_A1}',7010,0,null,true,'[]')`,
           `select * from cpo_report_checkouts_at('${operatorA}','{7010}',now()-interval '1 day',now(),null,'all',50,0,null,null)`,
           `select cpo_report_totals_at('${operatorA}','{7010}',now()-interval '1 day',now(),null,'all')`,
-          "select * from cpo_host_fault_recipients(701)",
+          `select * from cpo_host_fault_recipients('${operatorA}',701)`,
         ])
           await expect(pg.query(q)).rejects.toThrow(/permission denied/);
       });
@@ -2903,10 +2903,10 @@ describe("network mode: hosts", () => {
   });
 
   it("emails fault news only to users of a site's host with fault emails on", async () => {
-    const recipients = (site: number) =>
+    const recipients = (site: number, operator = operatorA) =>
       svc<{ email: string }>(
-        "select email from cpo_host_fault_recipients($1)",
-        [site],
+        "select email from cpo_host_fault_recipients($1,$2)",
+        [operator, site],
       ).then((r) => r.rows.map((x) => x.email));
     expect(await recipients(701)).toEqual([]);
     await saveHost(hostA, "Sample Host A", { faults: true });
@@ -2916,6 +2916,145 @@ describe("network mode: hosts", () => {
     ]);
     expect(await recipients(702)).toEqual([]);
     expect(await recipients(703)).toEqual([]);
+  });
+
+  it("lists fault recipients only for the asked operator, even when a location ID repeats", async () => {
+    // Another operator's host at a site with the same location ID, fault emails on.
+    await pg.query("update cpo_hosts set fault_emails=true where id=$1", [
+      hostOtherOp,
+    ]);
+    await pg.query(
+      "insert into cpo_host_sites(operator_id,location_id,host_id) values ($1,701,$2)",
+      [operatorB, hostOtherOp],
+    );
+    await pg.query(
+      "insert into auth.users(id,email) values ('10000000-0000-4000-8000-0000000000b1','other-op@example.com')",
+    );
+    await pg.query(
+      "insert into cpo_staff(operator_id,user_id,email,role,host_id) values ($1,'10000000-0000-4000-8000-0000000000b1','other-op@example.com','host',$2)",
+      [operatorB, hostOtherOp],
+    );
+    const recipients = (operator: string) =>
+      svc<{ email: string }>(
+        "select email from cpo_host_fault_recipients($1,701)",
+        [operator],
+      ).then((r) => r.rows.map((x) => x.email));
+    expect(await recipients(operatorB)).toEqual(["other-op@example.com"]);
+    expect(await recipients(operatorA)).not.toContain("other-op@example.com");
+    await pg.query("delete from cpo_staff where email='other-op@example.com'");
+    await pg.query("delete from cpo_host_sites where operator_id=$1", [
+      operatorB,
+    ]);
+  });
+
+  it("trims a host invite's email as well as lowercasing it", async () => {
+    await svc(
+      `select cpo_create_host_invite($1,$2,$3,'  Padded@Example.com ','${H("7")}',now()+interval '1 day')`,
+      [operatorA, OWNER_A, hostA],
+    );
+    const { rows } = await pg.query<{ email: string }>(
+      "select email from cpo_invites where token_hash=$1",
+      [H("7")],
+    );
+    expect(rows).toEqual([{ email: "padded@example.com" }]);
+    // A second invite with different padding replaces it rather than duplicating.
+    await svc(
+      `select cpo_create_host_invite($1,$2,$3,'PADDED@example.com ','${H("8")}',now()+interval '1 day')`,
+      [operatorA, OWNER_A, hostA],
+    );
+    const live = await pg.query(
+      "select 1 from cpo_invites where email='padded@example.com' and revoked_at is null",
+    );
+    expect(live.rows).toHaveLength(1);
+  });
+
+  it("starts a host user's report history at the site's assignment, per charger", async () => {
+    const rows: [number, string][] = [
+      [7010, "2025-09-05T12:00:00Z"],
+      [7010, "2025-09-20T12:00:00Z"],
+      [7020, "2025-09-05T12:00:00Z"],
+    ];
+    for (const [station, at] of rows)
+      await pg.query(
+        `insert into cpo_checkouts(operator_id,request_id,kind,sticker_code,station_id,connector_id,tariff_id,hold_minor,currency,phase,created_at,captured_minor,final_minor)
+         values ($1,$2,'paid','ABCD2345',$3,$4,9401,2500,'USD','settled',$5,500,500)`,
+        [operatorA, rid(), station, station * 10 + 1, at],
+      );
+    const since = ["2025-09-10T00:00:00Z", null];
+    const list = await svc<{ station_id: string; created_at: Date }>(
+      "select station_id, created_at from cpo_report_checkouts_at($1,$2,'2025-09-01','2025-10-01',null,'all',50,0,null,null,$3) order by created_at",
+      [operatorA, [7010, 7020], since],
+    );
+    // 7010 starts at Sep 10 (the Sep 5 one is hidden); 7020 has no limit.
+    expect(list.rows.map((r) => Number(r.station_id))).toEqual([7020, 7010]);
+    const totals = await svc<{ t: { checkouts: number } }>(
+      "select cpo_report_totals_at($1,$2,'2025-09-01','2025-10-01',null,'all',$3) as t",
+      [operatorA, [7010, 7020], since],
+    );
+    expect(totals.rows[0].t.checkouts).toBe(2);
+    // Without the argument nothing is limited.
+    const all = await svc<{ t: { checkouts: number } }>(
+      "select cpo_report_totals_at($1,$2,'2025-09-01','2025-10-01',null,'all') as t",
+      [operatorA, [7010, 7020]],
+    );
+    expect(all.rows[0].t.checkouts).toBe(3);
+  });
+
+  it("refuses report start times that are not parallel to the chargers", async () => {
+    const range = "'2025-09-01','2025-10-01',null,'all'";
+    for (const since of [
+      ["2025-09-10T00:00:00Z"],
+      ["2025-09-10T00:00:00Z", null, null],
+      [],
+    ]) {
+      await fail(
+        svc(
+          `select * from cpo_report_checkouts_at($1,$2,${range},50,0,null,null,$3)`,
+          [operatorA, [7010, 7020], since],
+        ),
+        /cpo_invalid_station_since/,
+      );
+      await fail(
+        svc(`select cpo_report_totals_at($1,$2,${range},$3)`, [
+          operatorA,
+          [7010, 7020],
+          since,
+        ]),
+        /cpo_invalid_station_since/,
+      );
+    }
+    // No chargers and no start times is a valid, empty report.
+    const empty = await svc<{ t: { checkouts: number } }>(
+      `select cpo_report_totals_at($1,'{}',${range},'{}') as t`,
+      [operatorA],
+    );
+    expect(empty.rows[0].t.checkouts).toBe(0);
+  });
+
+  it("keeps a site's assignment time when the same host is saved again", async () => {
+    const at = () =>
+      pg
+        .query<{ assigned_at: Date; assigned_by: string }>(
+          "select assigned_at, assigned_by from cpo_host_sites where operator_id=$1 and location_id=798",
+          [operatorA],
+        )
+        .then((r) => r.rows[0]);
+    await assign(798, hostA);
+    await pg.query(
+      "update cpo_host_sites set assigned_at='2025-01-02T03:04:05Z' where operator_id=$1 and location_id=798",
+      [operatorA],
+    );
+    const first = await at();
+    // Saved again with the same host: the assignment time stays.
+    await assign(798, hostA);
+    expect(await at()).toEqual(first);
+    // A different host starts a new assignment.
+    await assign(798, hostB);
+    const moved = await at();
+    expect(moved.assigned_at.getTime()).toBeGreaterThan(
+      first.assigned_at.getTime(),
+    );
+    await assign(798, null);
   });
 
   it("ends a removed host user's access at once", async () => {
