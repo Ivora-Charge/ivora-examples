@@ -50,17 +50,25 @@ import {
   createSupabaseHostStore,
   loadHostAccess,
 } from "@/lib/server/hosts/supabase";
-import type { Bill, IvoraClient, SessionListItem } from "@/lib/server/ivora";
+import {
+  IvoraError,
+  type Bill,
+  type IvoraClient,
+  type SessionListItem,
+} from "@/lib/server/ivora";
 import {
   afterSince,
+  BILL_LEAD_MS,
   loadIvoraBills,
   loadIvoraSessions,
   loadReportsContext,
   loadSessions,
   reportFilter,
   sessionsCsv,
+  type ReportQuery,
   type ReportsDeps,
 } from "@/lib/server/reports";
+import { loadStation, type LiveDeps } from "@/lib/server/live/service";
 import { createSupabaseReportsStore } from "@/lib/server/reports/supabase";
 import { narrow } from "@/lib/server/scope";
 import type { Staff } from "@/lib/server/team/types";
@@ -260,7 +268,9 @@ describe("a host user's report history starts at each site's assignment", () => 
     );
     const bills = await loadIvoraBills(d, c.query, null, c.stationSince);
     expect(bills.ok && bills.bills.map((x) => x.id)).toEqual(["b1", "b3"]);
-    expect(calls.bills[0].created_from).toBe(new Date(SINCE_8).toISOString());
+    expect(calls.bills[0].created_from).toBe(
+      new Date(SINCE_8 - BILL_LEAD_MS).toISOString(),
+    );
   });
 
   it("starts a one-charger list at that charger's assignment, and skips Ivora when it is after the period", async () => {
@@ -279,7 +289,7 @@ describe("a host user's report history starts at each site's assignment", () => 
       new Date(SINCE_7).toISOString(),
     );
     // A period that ended before the charger's site was the host's: nothing, no read.
-    const early = { ...c.query, toMs: SINCE_7 - 1 };
+    const early = { ...c.query, toMs: SINCE_7 - BILL_LEAD_MS };
     const none = await loadIvoraBills(d, early, null, c.stationSince);
     expect(none).toEqual({ ok: true, bills: [], next: null });
     expect(calls.bills).toHaveLength(0);
@@ -321,8 +331,191 @@ describe("a host user's report history starts at each site's assignment", () => 
     expect(afterSince(since, 7, "2026-10-09T23:59:59Z")).toBe(false);
     expect(afterSince(since, 7, "2026-10-10T00:00:00Z")).toBe(true);
     expect(afterSince(since, 7, null)).toBe(false);
-    // A charger without a start has no limit, as in the report functions.
-    expect(afterSince(since, 8, "2000-01-01T00:00:00Z")).toBe(true);
+    // A charger without a start shows nothing.
+    expect(afterSince(since, 8, "2026-10-12T00:00:00Z")).toBe(false);
+  });
+});
+
+describe("what a charger without an assignment time shows a host user", () => {
+  const filter = {
+    operatorId: OP,
+    stationIds: [7, 8],
+    stationSince: { 7: SINCE_7 },
+    fromMs: 0,
+    toMs: NOW,
+    stationId: null,
+    status: "all" as const,
+  };
+
+  it("asks the report functions for none of its checkouts", async () => {
+    db.rpc = (name) =>
+      name === "cpo_report_totals_at" ? { checkouts: 0 } : [];
+    const store = createSupabaseReportsStore(() => NOW);
+    await store.totals(filter);
+    await store.list(filter, { limit: 10 });
+    expect(db.rpcs.map((x) => x.args.p_station_since)).toEqual([
+      [new Date(SINCE_7).toISOString(), "infinity"],
+      [new Date(SINCE_7).toISOString(), "infinity"],
+    ]);
+  });
+
+  it("limits a host user's filter even when no start times were passed", () => {
+    const staff = { role: HOST_ROLE, operatorId: OP } as Staff;
+    const query = { fromMs: 0, toMs: NOW, stationId: null, status: "all" };
+    const context = { query, stationIds: [7] } as unknown as Parameters<
+      typeof reportFilter
+    >[1];
+    expect(reportFilter(staff, context).stationSince).toEqual({});
+    expect(
+      reportFilter({ ...staff, role: "owner" }, context).stationSince,
+    ).toBeNull();
+  });
+});
+
+describe("bills are dated by their session's start", () => {
+  it("leaves out a bill of a session that spans the reassignment", async () => {
+    const reads: number[] = [];
+    // Bill ID, bill created, session started. The assignment is Oct 10 00:00.
+    const made: [string, string, string | null][] = [
+      ["spans", "2026-10-10T01:00:00Z", "2026-10-09T23:00:00Z"],
+      ["after", "2026-10-10T02:00:00Z", "2026-10-10T02:01:00Z"],
+      ["tapped-before", "2026-10-09T23:59:00Z", "2026-10-10T00:01:00Z"],
+      ["no-session", "2026-10-10T03:00:00Z", null],
+      ["no-session-before", "2026-10-09T03:00:00Z", null],
+      ["session-gone", "2026-10-11T00:00:00Z", "gone"],
+    ];
+    const asked: Row[] = [];
+    const ivora = {
+      listBills: async (q: Row) => {
+        asked.push(q);
+        return {
+          data: made.map(([id, at, started], n) => ({
+            ...bill(id, 7, at),
+            transaction_id: started === null ? null : n,
+          })),
+          next_cursor: null,
+        };
+      },
+      getTransaction: async (id: number) => {
+        reads.push(id);
+        if (made[id][2] === "gone")
+          throw new IvoraError(404, "not_found", "Not found.");
+        return { started_at: made[id][2] };
+      },
+    } as unknown as IvoraClient;
+    const q = { fromMs: 0, toMs: NOW, stationId: null } as ReportQuery;
+    const r = await loadIvoraBills({ ivora }, q, null, { 7: SINCE_7 });
+    expect(r.ok && r.bills.map((b) => b.id)).toEqual([
+      "after",
+      "tapped-before",
+      "no-session",
+    ]);
+    expect(asked[0].created_from).toBe(
+      new Date(SINCE_7 - BILL_LEAD_MS).toISOString(),
+    );
+    // Operator staff: every bill, with no session read.
+    reads.length = 0;
+    const all = await loadIvoraBills({ ivora }, q, null, null);
+    expect(all.ok && all.bills).toHaveLength(made.length);
+    expect(reads).toEqual([]);
+  });
+});
+
+describe("a charger's Live page for a newly assigned host", () => {
+  const tx = (id: number, started: string, active = false) => ({
+    id,
+    station_id: 7,
+    connector_id: 71,
+    active,
+    started_at: started,
+    ended_at: active ? null : started,
+  });
+  const fault = (id: string, openedAt: string, open: boolean) => ({
+    id,
+    station_id: 7,
+    connector_id: null,
+    open,
+    error_code: "OtherError",
+    opened_at: openedAt,
+    cleared_at: open ? null : openedAt,
+  });
+  const ivora = {
+    mode: "demo",
+    getStation: async () => ({
+      id: 7,
+      name: "Charger 7",
+      location_id: 10,
+      online: true,
+      connectors: [{ id: 71, number: 1, status: "Charging" }],
+    }),
+    listAllStations: async () => ({
+      data: [{ id: 7, location_id: 10 }],
+      truncated: false,
+    }),
+    listAllLocations: async () => ({
+      data: [{ id: 10, name: "Site 10" }],
+      truncated: false,
+    }),
+    listFaults: async () => [
+      fault("new", "2026-10-11T00:00:00Z", false),
+      fault("old-open", "2026-10-09T00:00:00Z", true),
+      fault("old", "2026-10-09T00:00:00Z", false),
+    ],
+    listTransactions: async () => [
+      tx(3, "2026-10-12T00:00:00Z"),
+      tx(2, "2026-10-09T00:00:00Z"),
+      tx(1, "2026-10-09T00:00:00Z", true),
+    ],
+  } as unknown as IvoraClient;
+  const d: LiveDeps = {
+    ivora,
+    store: {
+      listCommands: async () => [],
+      getStaffToken: async () => null,
+      getFreeToken: async () => null,
+    } as unknown as LiveDeps["store"],
+    now: () => NOW,
+  };
+  const view = async (staff: Staff) => {
+    const r = await loadStation(d, staff, 7);
+    if (!r.ok || !r.detail) throw new Error("no detail");
+    return {
+      sessions: r.detail.recent.map((x) => x.id).sort(),
+      faults: r.detail.faults.map((f) => f.id),
+    };
+  };
+  const base = {
+    userId: "00000000-0000-4000-8000-0000000000h1",
+    email: "someone@example.com",
+    operatorId: OP,
+    operatorName: "Sample Operator",
+    demo: false,
+  };
+  const host: Staff = {
+    ...base,
+    role: HOST_ROLE,
+    host: {
+      id: HOST,
+      name: "Sample Host",
+      siteIds: [10],
+      siteSince: { 10: new Date(SINCE_7).toISOString() },
+      permissions: NO_PERMISSIONS,
+    },
+  };
+
+  it("leaves out ended sessions and cleared faults from before the assignment", async () => {
+    // The running session and the open fault are the charger's state now.
+    expect(await view(host)).toEqual({
+      sessions: [1, 3],
+      faults: ["new", "old-open"],
+    });
+  });
+
+  it("keeps operator staff's history whole", async () => {
+    expect(await view({ ...base, role: "owner" })).toEqual({
+      sessions: [1, 2, 3],
+      faults: ["new", "old-open", "old"],
+    });
   });
 });
 

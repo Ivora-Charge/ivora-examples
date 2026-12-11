@@ -1283,8 +1283,8 @@ describe("a host user's report history starts at the site's assignment", () => {
     };
     expect(matchesFilter(before, f)).toBe(false);
     expect(matchesFilter(after, f)).toBe(true);
-    // A charger with no start has no limit.
-    expect(matchesFilter(other, f)).toBe(true);
+    // A charger with no start shows nothing.
+    expect(matchesFilter(other, f)).toBe(false);
   });
 
   it("limits nothing without a start", () => {

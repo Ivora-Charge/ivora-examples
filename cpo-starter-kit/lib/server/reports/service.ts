@@ -16,7 +16,7 @@ import {
 import type { OnboardingStore } from "../onboarding/types";
 import { hostFilterParam, parseHostFilter } from "../../hosts";
 import { HOST_ROLE } from "../../roles";
-import { narrow, type SiteScope } from "../scope";
+import { afterSince, narrow, stationSinceOf, type SiteScope } from "../scope";
 import type { Staff } from "../team/types";
 import { reportStatus } from "./records";
 import {
@@ -305,7 +305,7 @@ export const reportFilter = (
 ): ReportFilter => ({
   operatorId: staff.operatorId,
   stationIds: context.stationIds ?? (staff.role === HOST_ROLE ? [] : null),
-  stationSince: context.stationSince ?? null,
+  stationSince: context.stationSince ?? (staff.role === HOST_ROLE ? {} : null),
   ...queryFilter(context.query),
 });
 
@@ -444,33 +444,14 @@ export type IvoraSessionsResult =
   | { ok: false; error: string };
 
 /**
- * A host user's start per charger (ReportsContext.stationSince) on Ivora's own lists:
- * true when the row, made at `at` on this charger, is from after the charger's site
- * was assigned to their host. No start map (operator staff): every row. A charger
- * without an entry has no limit, as in the kit's own report functions; a row without
- * a readable time is left out.
- */
-export function afterSince(
-  since: Record<number, number> | null,
-  stationId: number | null | undefined,
-  at: string | null | undefined,
-): boolean {
-  if (!since) return true;
-  const start = typeof stationId === "number" ? since[stationId] : undefined;
-  if (start === undefined) return true;
-  const t = Date.parse(at ?? "");
-  return Number.isFinite(t) && t >= start;
-}
-
-/**
  * Where a host user's Ivora list starts: the period's start, moved up to the earliest
  * start of the chargers in view (rows before it are all left out anyway), so pages
  * are not spent on them.
  */
 function listFrom(q: ReportQuery, since: Record<number, number> | null) {
   if (!since) return q.fromMs;
-  // Every charger in a host user's view has a start (sinceOf reads them from the same
-  // site rows as the scope), so the earliest one bounds the whole list.
+  // A charger without a start shows nothing (afterSince), so the earliest start bounds
+  // the whole list.
   const starts = (
     q.stationId !== null ? [since[q.stationId]] : Object.values(since)
   ).filter((v): v is number => typeof v === "number");
@@ -539,9 +520,67 @@ export type IvoraBillsResult =
   | { ok: false; error: string };
 
 /**
+ * How long before its session a bill may have been created and still be listed for a
+ * host user: a driver's bill is made when they tap, minutes before the session starts.
+ */
+export const BILL_LEAD_MS = 24 * HOUR_MS;
+/** Session start reads at a time (one per bill with a session). */
+const BILL_READS = 5;
+
+/** When a bill's session started; null when Ivora no longer has the session. */
+async function sessionStart(
+  ivora: IvoraClient,
+  transactionId: number,
+): Promise<string | null> {
+  try {
+    return (await ivora.getTransaction(transactionId)).started_at;
+  } catch (e) {
+    if (e instanceof IvoraError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+/**
+ * The bills of a host user's page that are in their history. The date that counts is
+ * the session's start, as in the session lists, so a session that began before the
+ * site was theirs does not show them its bill, whenever the bill was made. A bill
+ * without a session counts from its creation. Ivora's bill list does not carry the
+ * session's start, so it is read per bill (GET /transactions/{id}).
+ */
+async function billsSince(
+  ivora: IvoraClient,
+  bills: Bill[],
+  since: Record<number, number>,
+): Promise<Bill[]> {
+  // Made too long before the charger's start to be theirs: no read needed.
+  const near = bills.filter((b) => {
+    const start = since[b.station_id];
+    return (
+      start !== undefined && Date.parse(b.created_at) >= start - BILL_LEAD_MS
+    );
+  });
+  const out: Bill[] = [];
+  for (let i = 0; i < near.length; i += BILL_READS) {
+    const batch = near.slice(i, i + BILL_READS);
+    const dates = await Promise.all(
+      batch.map(async (b) =>
+        b.transaction_id == null
+          ? b.created_at
+          : (b.usage?.started_at ??
+            (await sessionStart(ivora, b.transaction_id))),
+      ),
+    );
+    out.push(
+      ...batch.filter((b, n) => afterSince(since, b.station_id, dates[n])),
+    );
+  }
+  return out;
+}
+
+/**
  * One page of bills created in the period, newest first, from Ivora's filtered list.
- * For a host user (`since`), only bills created after each charger's site was
- * assigned to their host.
+ * For a host user (`since`), only bills of sessions started after each charger's site
+ * was assigned to their host (billsSince).
  */
 export async function loadIvoraBills(
   d: Pick<ReportsDeps, "ivora">,
@@ -550,7 +589,10 @@ export async function loadIvoraBills(
   since: Record<number, number> | null,
 ): Promise<IvoraBillsResult> {
   try {
-    const fromMs = listFrom(q, since);
+    // From a little before the earliest start: a bill is made before its session.
+    const fromMs = since
+      ? Math.max(q.fromMs, listFrom(q, since) - BILL_LEAD_MS)
+      : q.fromMs;
     if (fromMs >= q.toMs) return { ok: true, bills: [], next: null };
     const page = await d.ivora.listBills({
       created_from: new Date(fromMs).toISOString(),
@@ -561,9 +603,7 @@ export async function loadIvoraBills(
     });
     return {
       ok: true,
-      bills: page.data.filter((b) =>
-        afterSince(since, b.station_id, b.created_at),
-      ),
+      bills: since ? await billsSince(d.ivora, page.data, since) : page.data,
       next: page.next_cursor,
     };
   } catch (e) {
@@ -601,24 +641,6 @@ export interface ReportsContext {
   places: StationContext;
 }
 
-/** A host user's per-charger start (ms): the assignment time of the charger's site. */
-function sinceOf(
-  staff: Staff,
-  stations: { id: number; location_id?: number | null }[],
-): Record<number, number> | null {
-  const since = staff.role === HOST_ROLE ? staff.host?.siteSince : null;
-  if (!since) return null;
-  const out: Record<number, number> = {};
-  for (const s of stations) {
-    const at =
-      typeof s.location_id === "number"
-        ? Date.parse(since[s.location_id])
-        : NaN;
-    if (Number.isFinite(at)) out[s.id] = at;
-  }
-  return out;
-}
-
 /**
  * What the page and the export need before reading sessions: the time zone, the
  * period and the stations (names, sites, the station filter).
@@ -647,7 +669,7 @@ export async function loadReportsContext(
         mode: d.ivora.mode,
         query,
         stationIds: scope ? stations.data.map((s) => s.id) : null,
-        stationSince: sinceOf(staff, stations.data),
+        stationSince: stationSinceOf(staff, stations.data),
         unknownStation:
           query.stationId !== null &&
           !stations.data.some((s) => s.id === query.stationId),

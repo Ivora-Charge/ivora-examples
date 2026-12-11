@@ -94,7 +94,8 @@ export interface ReportFilter {
   stationIds?: number[] | null;
   /**
    * For a host user: the earliest time (ms) each charger's sessions count from, which
-   * is when its site was assigned to their host. A charger not listed has no limit.
+   * is when its site was assigned to their host. A charger not listed shows nothing.
+   * Null or absent (operator staff): no limit.
    */
   stationSince?: Record<number, number> | null;
   fromMs: number;

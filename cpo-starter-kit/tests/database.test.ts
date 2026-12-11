@@ -2992,6 +2992,12 @@ describe("network mode: hosts", () => {
       [operatorA, [7010, 7020], since],
     );
     expect(totals.rows[0].t.checkouts).toBe(2);
+    // "infinity" (what the app sends for a charger with no start) matches nothing.
+    const none = await svc<{ t: { checkouts: number } }>(
+      "select cpo_report_totals_at($1,$2,'2025-09-01','2025-10-01',null,'all',$3) as t",
+      [operatorA, [7010, 7020], ["2025-09-10T00:00:00Z", "infinity"]],
+    );
+    expect(none.rows[0].t.checkouts).toBe(1);
     // Without the argument nothing is limited.
     const all = await svc<{ t: { checkouts: number } }>(
       "select cpo_report_totals_at($1,$2,'2025-09-01','2025-10-01',null,'all') as t",

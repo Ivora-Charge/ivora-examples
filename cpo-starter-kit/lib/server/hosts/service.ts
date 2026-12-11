@@ -236,6 +236,12 @@ export function hostAccessOf(
     id: h.id,
     name: h.name,
     siteIds: sites.filter((s) => s.hostId === h.id).map((s) => s.locationId),
+    // Demo assignments carry no time: a demo host sees its sites' whole history.
+    siteSince: Object.fromEntries(
+      sites
+        .filter((s) => s.hostId === h.id)
+        .map((s) => [s.locationId, new Date(0).toISOString()]),
+    ),
     permissions: { ...h.permissions },
   };
 }

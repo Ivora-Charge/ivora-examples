@@ -52,6 +52,45 @@ export function staffScope(staff: Staff): SiteScope | null {
   return sitesScope(staff.host?.siteIds ?? []);
 }
 
+/**
+ * A host user's start time (ms) per charger: when the charger's site was assigned to
+ * their host. Null for operator staff only: a host user always gets a map, and a
+ * charger it has no entry for shows no history (see afterSince).
+ */
+export function stationSinceOf(
+  staff: Staff,
+  stations: { id: number; location_id?: number | null }[],
+): Record<number, number> | null {
+  if (staff.role !== HOST_ROLE) return null;
+  const since = staff.host?.siteSince ?? {};
+  const out: Record<number, number> = {};
+  for (const s of stations) {
+    const at =
+      typeof s.location_id === "number"
+        ? Date.parse(since[s.location_id])
+        : NaN;
+    if (Number.isFinite(at)) out[s.id] = at;
+  }
+  return out;
+}
+
+/**
+ * Whether something dated `at` on this charger is in a host user's history: from its
+ * start in `since` on. No map (operator staff): everything. A charger without an
+ * entry, or a time that can't be read, is left out.
+ */
+export function afterSince(
+  since: Record<number, number> | null,
+  stationId: number | null | undefined,
+  at: string | null | undefined,
+): boolean {
+  if (!since) return true;
+  const start = typeof stationId === "number" ? since[stationId] : undefined;
+  if (start === undefined) return false;
+  const t = Date.parse(at ?? "");
+  return Number.isFinite(t) && t >= start;
+}
+
 const outOfScope = () =>
   new IvoraError(404, "not_found", "Not found.", undefined, undefined, {
     scope: "site",
