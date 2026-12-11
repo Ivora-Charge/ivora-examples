@@ -17,7 +17,7 @@ import {
   type TokenRecord,
   type Transaction,
 } from "../ivora";
-import { narrow, type SiteScope } from "../scope";
+import { afterSince, narrow, stationSinceOf, type SiteScope } from "../scope";
 import type { Staff } from "../team/types";
 import {
   asTransaction,
@@ -712,6 +712,13 @@ export async function loadStation(
   const freeToken = free?.idToken ?? null;
   const stalledIds = stalledOf(sync.sessions);
   const txs = [...sync.sessions, ...ended].map(asTransaction);
+  // A host user's history on this charger starts when its site became theirs: ended
+  // sessions by their start, cleared faults by when they opened. Running sessions and
+  // open faults are the charger's state now, which they need to operate it.
+  const since = stationSinceOf(staff, [s]);
+  const shown = txs.filter(
+    (t) => running(t) || afterSince(since, s.id, t.started_at),
+  );
   const active = txs
     .filter(running)
     .map((t) => sessionView(t, s, staffToken, freeToken, stalledIds));
@@ -726,16 +733,20 @@ export async function loadStation(
       station: stationView(s, active),
       siteName:
         locations.data.find((l) => l.id === s.location_id)?.name ?? null,
-      recent: txs.map((t) => ({
+      recent: shown.map((t) => ({
         ...sessionView(t, s, staffToken, freeToken, stalledIds),
         active: running(t),
         endedAt: t.ended_at,
       })),
+      // No older page once this one reaches back past a host user's start.
       endedBefore:
-        ended.length === ENDED_PAGE
+        ended.length === ENDED_PAGE &&
+        afterSince(since, s.id, ended[ended.length - 1].startedAt)
           ? ended[ended.length - 1].transactionId
           : null,
-      faults: faults.map((f) => faultView(f, s)),
+      faults: faults
+        .filter((f) => f.open || afterSince(since, s.id, f.opened_at))
+        .map((f) => faultView(f, s)),
       commands: views,
       sessionsComplete: sync.complete,
       retryAfter: sync.retryAfter,
