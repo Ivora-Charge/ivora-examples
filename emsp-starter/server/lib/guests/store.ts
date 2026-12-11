@@ -249,6 +249,14 @@ export interface GuestStore {
   /** The guest's charges, newest first. */
   listCharges(guestId: string, limit: number): Promise<GuestCharge[]>;
   /**
+   * The charges made with one card (by the keyed hash of its fingerprint), newest
+   * first. A charge whose hash the retention pass has cleared is not among them.
+   */
+  listChargesOfCard(
+    fingerprintHash: string,
+    limit: number,
+  ): Promise<GuestCharge[]>;
+  /**
    * Changes a charge's card step fields. With `ifCardStepOpen`, only while its card step
    * has not ended. Null when nothing changed.
    */
@@ -286,6 +294,8 @@ export interface GuestStore {
   }): Promise<boolean>;
   /** The blocks in force, oldest first. */
   listBlocks(limit: number): Promise<GuestBlock[]>;
+  /** The blocks in force that were made for this payment, oldest first. */
+  listBlocksOfPayment(paymentId: string): Promise<GuestBlock[]>;
   /** Lifts a block in force; null when there is none with this ID. */
   liftBlock(id: string, actor: string, now: string): Promise<GuestBlock | null>;
   /** Saves the charge's email address (typed by its guest); null for no such charge. */
@@ -499,6 +509,14 @@ export class MemoryGuestStore implements GuestStore {
       .map((c) => structuredClone(c));
   }
 
+  async listChargesOfCard(fingerprintHash: string, limit: number) {
+    return [...this.charges.values()]
+      .filter((c) => c.fingerprintHash === fingerprintHash)
+      .sort((a, b) => ms(b.createdAt) - ms(a.createdAt))
+      .slice(0, limit)
+      .map((c) => structuredClone(c));
+  }
+
   async updateCharge(
     commandId: string,
     patch: GuestChargePatch,
@@ -602,6 +620,12 @@ export class MemoryGuestStore implements GuestStore {
     return this.blocks
       .filter((b) => b.liftedAt === null)
       .slice(0, limit)
+      .map(({ liftedBy: _by, ...b }) => ({ ...b }));
+  }
+
+  async listBlocksOfPayment(paymentId: string) {
+    return this.blocks
+      .filter((b) => b.liftedAt === null && b.paymentId === paymentId)
       .map(({ liftedBy: _by, ...b }) => ({ ...b }));
   }
 

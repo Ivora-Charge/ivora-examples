@@ -427,6 +427,15 @@ const DISPUTE_AUDIT_LIMIT = 50;
  * Whichever way the two interleave, the charge is not left marked after the end. (One
  * mark per charge: it does not say which dispute it is for, so the end of one clears
  * the mark of another that is open on the same charge at that moment, as before.)
+ *
+ * The open event's second read of the record can fail, or the server can stop before
+ * it: the mark is made by then, and the event, delivered again, is an older one if the
+ * dispute has ended. So that it can still take its own mark back, the open event writes
+ * which dispute is about to mark the charge, and with what time, before it marks
+ * (`payment.dispute_marked`): an older event that finds the charge marked clears the
+ * mark when that record says this dispute made it, and no other mark. (The time is the
+ * only tie between a mark and its dispute: another dispute's mark made in the very same
+ * millisecond would be taken for this one's.)
  */
 async function onDispute(
   type: string,
@@ -479,12 +488,32 @@ async function onDispute(
           now,
           { ifHoldDisputedAt: from },
         ));
+  /** True when the record says an open event of this dispute made the mark `at`. */
+  const madeMark = async (at: string) =>
+    (
+      await deps.peers.listAudit(
+        p.id,
+        DISPUTE_AUDIT_LIMIT,
+        "payment.dispute_marked",
+      )
+    ).some(
+      (e) =>
+        e.details?.charge === charge &&
+        (e.details?.dispute_id ?? null) === disputeId &&
+        typeof e.details?.marked_at === "string" &&
+        Date.parse(e.details.marked_at) === Date.parse(at),
+    );
   const ignoreOlder = () =>
     console.warn(
       `Stripe event for payment ${p.id}: a dispute that has ended was shown as open by an older event, which was ignored`,
     );
   const ended = await hasEnded();
   if (!closed && ended) {
+    // A mark this dispute made and could not take back (its event failed after the
+    // mark, and this is the event again) is taken back now. Read, not caught, as the
+    // record of the end is: a failure here fails the event, and it comes again.
+    const stale = charge === "rest" ? rest?.disputedAt : p.holdDisputedAt;
+    if (stale && (await madeMark(stale))) await setMark(stale, null);
     ignoreOlder();
     return;
   }
@@ -530,17 +559,34 @@ async function onDispute(
   } else if (
     // The hold's mark is named only for a guest payment: the column comes with the
     // guest migration.
-    (charge === "rest"
+    charge === "rest"
       ? rest && !rest.disputedAt
-      : p.settlementMode && !p.holdDisputedAt) &&
-    (await setMark(null, now)) &&
-    (await hasEnded())
+      : p.settlementMode && !p.holdDisputedAt
   ) {
-    // The dispute ended while this event was handled: the mark just made is taken
-    // back, and no other (only while it is the one written here).
-    await setMark(now, null);
-    ignoreOlder();
-    return;
+    // Whose mark it is, before the mark: should this event fail between the mark and
+    // the read below, the event delivered again knows the mark as its own. Not through
+    // `audit`, which only logs a failure: without this entry the mark is not made.
+    await deps.peers.audit({
+      actor: deps.actor ?? "system",
+      action: "payment.dispute_marked",
+      subjectId: p.id,
+      details: {
+        command_id: p.commandId,
+        status: p.status,
+        currency: p.currency,
+        review: p.review,
+        charge,
+        dispute_id: disputeId,
+        marked_at: now,
+      },
+    });
+    if ((await setMark(null, now)) && (await hasEnded())) {
+      // The dispute ended while this event was handled: the mark just made is taken
+      // back, and no other (only while it is the one written here).
+      await setMark(now, null);
+      ignoreOlder();
+      return;
+    }
   }
   // Every dispute event, its end included, is for a person to look at, as before.
   const done = await deps.payments.transition(
