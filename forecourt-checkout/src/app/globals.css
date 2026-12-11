@@ -120,6 +120,18 @@ button.theme {
   font-size: 0.9rem;
   text-align: center;
 }
+/* Sample-app strip (DEMO_STRIP_URL only): a canopy band at the end of the page,
+   in the normal flow so it never covers content on a phone. */
+.sample-strip {
+  background: var(--surface);
+  border-top: var(--stripe) solid var(--accent);
+  padding: 0.75rem 1rem calc(0.75rem + env(safe-area-inset-bottom, 0px));
+  font-size: 0.95rem;
+  text-align: center;
+}
+.sample-strip a {
+  font-weight: 700;
+}
 /* Price-sign panel: a flat sign face under a yellow canopy band. */
 .card {
   background: var(--surface);

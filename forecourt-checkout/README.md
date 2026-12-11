@@ -112,6 +112,7 @@ npm run test:e2e    # Playwright, demo end to end: card flow on a phone; in-stor
 | `IVORA_API_URL`               | No       | Default `https://api.ivoracharge.com`.                                                                                               |
 | `DEMO_MODE`                   | No       | `true`, `1`, `yes` or `on` forces demo mode.                                                                                         |
 | `TRUSTED_PROXY_HEADER`        | No       | Off Vercel: the header your proxy sets to the client address, for every rate limit. See [Security](#security).                       |
+| `DEMO_STRIP_URL`              | No       | Leave unset. Hosted demo only: an `https:` or `mailto:` link that shows a sample-app strip on every page.                            |
 
 `.env.example` lists them all. Never commit a real `.env` file.
 

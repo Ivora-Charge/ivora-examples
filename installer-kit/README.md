@@ -65,6 +65,7 @@ Copy `.env.example` to `.env.local` and fill it in. Use a separate Ivora project
 | `IVORA_WEBHOOK_SECRET` | Recommended       | Signing secret of the webhook endpoint `https://<your domain>/api/webhooks/ivora`. Without it the wizard relies on polling. |
 | `IVORA_API_URL`        | No                | Defaults to `https://api.ivoracharge.com`.                                                                                  |
 | `DEMO_MODE`            | No                | `true`, `1`, `yes` or `on` forces demo mode.                                                                                |
+| `DEMO_STRIP_URL`       | No                | Leave unset. Hosted demo only: an `https:` or `mailto:` link that shows a sample-app strip on every page. Read at build.    |
 
 ### Operator access
 
