@@ -212,7 +212,10 @@ dd {
   margin: 0;
   min-width: 0;
 }
-/* A copyable value: one line, ellipsis when it does not fit (title has it all). */
+/*
+ * A copyable value: one line, ellipsis when it does not fit (title has it all).
+ * The connection URL is the exception below: it wraps.
+ */
 .value {
   display: flex;
   gap: 0.5rem;
@@ -248,6 +251,12 @@ dd {
 .value code.password span {
   white-space: nowrap;
 }
+/* The installer types the connection URL into a charger, so all of it shows. */
+.value code.url {
+  white-space: normal;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
 @media (max-width: 30rem) {
   /* Stack labels above values so the copy buttons fit. */
   dl {
@@ -258,8 +267,12 @@ dd {
     text-transform: uppercase;
     color: var(--muted);
   }
-  /* The password gets the full width; its buttons line up below it. */
-  .value code.password {
+  /* The password and URL get the full width; their buttons line up below. */
+  .value:has(> code.url) {
+    flex-wrap: wrap;
+  }
+  .value code.password,
+  .value code.url {
     flex-basis: 100%;
   }
 }
