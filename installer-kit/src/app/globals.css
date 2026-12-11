@@ -455,6 +455,21 @@ figure {
   color: var(--muted);
   font-size: 0.9rem;
 }
+/* Sample-app strip (DEMO_STRIP_URL only): a ruled bar like the header, at the
+   end of the page in the normal flow so it never covers content on a phone. */
+.sample-strip {
+  background: var(--surface);
+  border-top: 3px solid var(--ink);
+  padding: 0.75rem var(--space) calc(0.75rem + env(safe-area-inset-bottom, 0px));
+  font-weight: 600;
+  text-align: center;
+}
+.sample-strip a {
+  font-family: var(--font-head);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
 /* Landing */
 .hero {
   border-width: 3px;
@@ -641,6 +656,7 @@ div.result {
   .top,
   .foot,
   .banner,
+  .sample-strip,
   .steps,
   .skip,
   button,
