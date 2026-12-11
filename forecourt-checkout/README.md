@@ -72,7 +72,7 @@ npm run format:check
 npm run typecheck
 npm test            # unit tests, no network or credentials
 npm run build
-npm run test:e2e    # Playwright, demo end to end: card flow on a phone; in-store flows and the simulated POS on desktop and tablet
+npm run test:e2e    # Playwright, demo end to end: card flow and the cashier console on a phone; in-store flows and the simulated POS on desktop and tablet
 ```
 
 ## Connect real services
