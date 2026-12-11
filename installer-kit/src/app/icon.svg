@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <!-- Lugline mark from brand/logo.svg on a garage-black tile, so it reads on light and dark
+       browser tabs alike. Colours are the dark-theme bg, ink and accent tokens. -->
+  <rect width="48" height="48" rx="10" fill="#0F1214"/>
+  <g transform="translate(4.8 4.8) scale(0.8)">
+    <path d="M5 4h9v29h12v9H5z" fill="#F2EFE6"/>
+    <path d="M25 35h7v5h-7z" fill="#FFA62B"/>
+    <circle cx="37.5" cy="37.5" r="6.5" fill="none" stroke="#FFA62B" stroke-width="4"/>
+  </g>
+</svg>

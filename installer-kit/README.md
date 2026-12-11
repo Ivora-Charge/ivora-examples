@@ -26,6 +26,7 @@ The whole brand lives in [`brand/`](brand); components use only its tokens.
 1. **Name and copy:** `brand/brand.ts` (product name, tagline, lead, support line, connect hint). A rename is the one `name` line.
 2. **Colours, type scale, radius, spacing:** `brand/tokens.css`. Each colour is `light-dark(<light>, <dark>)`. Run `npm test`: `tests/contrast.test.ts` fails if a text pair drops below WCAG AA (4.5:1) in either mode.
 3. **Logo:** `brand/logo.svg` (standalone file) and `brand/Logo.tsx` (the same paths inline, so it follows `currentColor` and `--accent`). Keep both in step.
+   The browser tab icon is `src/app/icon.svg` (the mark on a dark tile, colours written out) and `src/app/favicon.ico` (16, 32 and 48 px renders of it); replace both with your mark.
 4. **Fonts:** put woff2 files in `brand/fonts/` and point `brand/fonts.ts` at them. Use open-licensed fonts and keep their license files next to them.
 
 Light and dark follow the system setting; the header button switches and remembers the choice in the browser.
