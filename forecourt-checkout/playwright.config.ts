@@ -19,7 +19,7 @@ export default defineConfig({
     // Pay in store: the cashier console on a desktop and a tablet.
     {
       name: "desktop",
-      testMatch: ["store.spec.ts", "a11y.spec.ts"],
+      testMatch: ["store.spec.ts", "a11y.spec.ts", "no-404.spec.ts"],
       use: { ...devices["Desktop Chrome"] },
     },
     // README screenshots (npm run screenshots); skipped otherwise.
