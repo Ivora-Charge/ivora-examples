@@ -4,7 +4,9 @@ import { fontVariables } from "../../brand/fonts";
 import { Logo } from "../../brand/Logo";
 import "../../brand/tokens.css";
 import "./globals.css";
+import { sampleStripUrl } from "@/lib/sample-strip";
 import { THEME_KEY } from "@/lib/theme";
+import SampleStrip from "./sample-strip";
 import ThemeToggle from "./theme-toggle";
 
 export const metadata = {
@@ -34,6 +36,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         </header>
         {children}
         <footer className="foot">{brand.tagline}</footer>
+        <SampleStrip url={sampleStripUrl()} />
       </body>
     </html>
   );
