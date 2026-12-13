@@ -12,6 +12,7 @@ import { newStickerCode } from "../codes";
 import { firstDisplay, generatePassword, maskSecret } from "../credentials";
 import { mapEvent } from "../status";
 import { isCurrencyCode } from "../money";
+import { MAX_MINOR_PER_KWH } from "../tariff";
 import type { Charger, ConfigKey, Site, TestRun } from "../types";
 
 let override: Backend | null = null;
@@ -462,7 +463,7 @@ export async function changeConfig(id: string, raw: unknown) {
 export async function setTariff(id: string, raw: unknown) {
   const { minorPerKwh, currency } = z
     .object({
-      minorPerKwh: z.coerce.number().int().min(0).max(10_000),
+      minorPerKwh: z.coerce.number().int().min(0).max(MAX_MINOR_PER_KWH),
       currency: z
         .string()
         .transform((v) => v.toUpperCase())

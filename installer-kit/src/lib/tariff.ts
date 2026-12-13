@@ -1,5 +1,8 @@
 import { formatMinor } from "./money";
 
+/** Highest per-kWh price the kit records, in minor units. */
+export const MAX_MINOR_PER_KWH = 10_000;
+
 /**
  * Quote in integer minor units of the tariff's currency (cents for USD) from energy in
  * Wh and a price in minor units per kWh. Rounds once, half up, at the end.

@@ -6,6 +6,7 @@ import {
   type PDFFont,
 } from "pdf-lib";
 import { qrPng } from "./qr";
+import { formatDate, formatDateTime, timeZoneOr } from "./dates";
 import { currencyOr, DISPLAY_LOCALE, formatMinor } from "./money";
 import { TEST_SESSION_LABEL, type Charger, type Site } from "./types";
 import { formatKwh } from "./units";
@@ -96,8 +97,12 @@ export async function reportPdf(opts: {
   site: Site;
   stickerBase: string | null;
   date?: Date;
+  /** The reader's IANA time zone; UTC when unknown. */
+  timeZone?: string | null;
 }): Promise<Uint8Array> {
   const { charger: c, site } = opts;
+  const zone = timeZoneOr(opts.timeZone);
+  const when = (iso: string) => formatDateTime(iso, zone);
   const doc = await PDFDocument.create();
   doc.setTitle(`Commissioning report ${c.name}`);
   const page = doc.addPage(A4);
@@ -126,7 +131,7 @@ export async function reportPdf(opts: {
     });
     y -= 24;
   }
-  line("Date", (opts.date ?? new Date()).toISOString().slice(0, 10));
+  line("Date", formatDate(opts.date ?? new Date(), zone));
 
   heading("Site");
   line("Name", site.name);
@@ -145,7 +150,7 @@ export async function reportPdf(opts: {
   line("Model", c.boot?.model ?? "-");
   line("Firmware", c.boot?.firmware ?? "-");
   line("Status", c.state);
-  line("In service", c.inServiceAt ?? "Not yet");
+  line("In service", c.inServiceAt ? when(c.inServiceAt) : "Not yet");
   line("Password", c.passwordSet ? "Set (not shown)" : "Not confirmed");
 
   heading("Connectors and stickers");
@@ -172,14 +177,14 @@ export async function reportPdf(opts: {
   );
   if (t) {
     line("Energy delivered", `${formatKwh(t.energyWh)} (test)`);
-    line("Started", t.startedAt ?? "-");
-    line("Finished", t.finishedAt ?? "-");
+    line("Started", t.startedAt ? when(t.startedAt) : "-");
+    line("Finished", t.finishedAt ? when(t.finishedAt) : "-");
   }
 
   heading("Configuration read back");
   line("Heartbeat interval", seconds(c.config?.values.HeartbeatInterval));
   line("Meter interval", seconds(c.config?.values.MeterValueSampleInterval));
-  if (c.config) line("Read at", c.config.readAt);
+  if (c.config) line("Read at", when(c.config.readAt));
 
   heading("Price");
   line(

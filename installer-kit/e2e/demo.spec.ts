@@ -51,7 +51,7 @@ test("demo: site, charger, connection, test, config, price and hand-over", async
   await expect(page.getByText("120 s")).toBeVisible();
 
   // 5. Price
-  await page.getByLabel("Price per kWh (USD minor units)").fill("40");
+  await page.getByLabel("Price per kWh (USD)").fill("0.40");
   await expect(page.getByText("$8.00")).toBeVisible();
   await page.getByRole("button", { name: "Add to report" }).click();
 
@@ -66,7 +66,9 @@ test("demo: site, charger, connection, test, config, price and hand-over", async
 
   // Mark in service: recorded with its time; a stale test start is refused.
   await page.getByRole("button", { name: "Mark in service" }).click();
-  await expect(page.getByText(/In service since 20/)).toBeVisible();
+  await expect(
+    page.getByText(/In service since [A-Z][a-z]{2} \d{1,2}, 20\d\d, /),
+  ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Start test session" }),
   ).toBeDisabled();
@@ -106,9 +108,9 @@ test("demo: a CAD site prices in CA$ with the currency next to the field", async
   await page.getByRole("button", { name: "Stop test session" }).click();
   await expect(page.getByText(/^Passed/)).toBeVisible();
   await expect(page.getByLabel("Currency")).toHaveValue("CAD");
-  await page.getByLabel("Price per kWh (CAD minor units)").fill("40");
+  await page.getByLabel("Price per kWh (CAD)").fill("0.40");
   await expect(page.getByText("CA$8.00")).toBeVisible();
-  await expect(page.getByText("40 = CA$0.40 per kWh")).toBeVisible();
+  await expect(page.getByText("CA$0.40 per kWh")).toBeVisible();
   await page.getByRole("button", { name: "Add to report" }).click();
   await expect(page.getByText("CA$0.40 / kWh")).toBeVisible();
 });

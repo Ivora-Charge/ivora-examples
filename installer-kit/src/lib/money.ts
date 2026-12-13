@@ -46,6 +46,21 @@ export function minorToMajorString(minor: number, currency: string): string {
     : `${sign}${digits.slice(0, -exp)}.${digits.slice(-exp)}`;
 }
 
+/**
+ * Typed major amount ("0.35") to integer minor units (35), digits from the currency.
+ * Works on the digits of the string, so no float rounding. Null for anything else:
+ * signs, exponents, commas, symbols or more decimals than the currency has.
+ */
+export function majorToMinor(text: string, currency: string): number | null {
+  const match = /^(\d*)(?:\.(\d*))?$/.exec(text.trim());
+  if (!match) return null;
+  const [, whole, fraction = ""] = match;
+  const exp = currencyExponent(currency);
+  if (!(whole || fraction) || fraction.length > exp) return null;
+  const minor = Number(whole + fraction.padEnd(exp, "0"));
+  return Number.isSafeInteger(minor) ? minor : null;
+}
+
 /** Integer minor units for display: "$13.50", "CA$13.50", "¥1,350". */
 export function formatMinor(
   minor: number,

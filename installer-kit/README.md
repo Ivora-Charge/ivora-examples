@@ -6,8 +6,8 @@ For installers and hardware sellers: connect a site's OCPP 1.6J charger to Ivora
 2. **Add charger:** registers the station, sets its connection password, and shows the connection URL, charge point ID and password with copy buttons and QR codes to scan from your phone. The password is shown **once**: afterwards the app only has a mask, and you can set a new password but never see the old one. Setup notes are an editable Markdown list per brand, starting with generic OCPP 1.6J steps (saved in your browser).
 3. **Wait for connection:** live status from webhooks (`station.connected`, `station.booted`, `station.disconnected`) and polling every 2 seconds. Shows vendor, model, firmware and connectors once the charger boots, with troubleshooting hints for a wrong URL, a wrong password or no network.
 4. **Test:** remote start and stop of a short session on a chosen connector, with energy delivered (kWh). Reads the heartbeat and meter value intervals back from the charger, and can change either and read it back again.
-5. **Price (optional):** a per-kWh price in the minor units of a currency shown next to the field (the site's, else USD), with a quote preview, recorded on the report.
-6. **Hand-over:** a printable QR sticker PDF per connector and a commissioning report PDF (charger details, test result, configuration, date, in-service time). **Mark in service** records the time on the charger; after that the kit refuses to start a test on it (`409 in_service`).
+5. **Price (optional):** a per-kWh price, typed in dollars (or the major unit of the currency shown next to the field: the site's, else USD) and stored as integer minor units, with a quote preview, recorded on the report.
+6. **Hand-over:** a printable QR sticker PDF per connector and a commissioning report PDF (charger details, test result, configuration, date, in-service time, with times in the browser's time zone). **Mark in service** records the time on the charger; after that the kit refuses to start a test on it (`409 in_service`).
 
 This template collects no payments. For paid charging, see [forecourt-checkout](../forecourt-checkout) and [Squid](https://github.com/Ivora-Charge/squid).
 

@@ -81,3 +81,52 @@ for (const width of WIDTHS) {
     await expectNoHorizontalScroll(page, "Sticker page");
   });
 }
+
+test("phone 390px: the whole connection URL is visible and copies; 0.35 is 35 minor units", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/commission");
+  await page.getByLabel("Existing location").selectOption({ index: 1 });
+  await page.getByRole("button", { name: "Use this location" }).click();
+  // The longest connection name the form takes.
+  await page
+    .getByLabel("Connection name (charge point ID)")
+    .fill(`ik-${"a".repeat(33)}`);
+  const created = page.waitForResponse("**/api/chargers");
+  await page.getByRole("button", { name: "Add charger" }).click();
+  const { charger } = await (await created).json();
+
+  const url = page.locator("code.url");
+  await expect(url).toHaveText(charger.connectionUrl);
+  const box = await url.evaluate((el) => ({
+    right: el.getBoundingClientRect().right,
+    hiddenX: el.scrollWidth - el.clientWidth,
+    hiddenY: el.scrollHeight - el.clientHeight,
+  }));
+  expect(box.hiddenX).toBeLessThanOrEqual(0);
+  expect(box.hiddenY).toBeLessThanOrEqual(0);
+  expect(box.right).toBeLessThanOrEqual(390);
+  await page.getByRole("button", { name: "Copy connection URL" }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    charger.connectionUrl,
+  );
+
+  await expect(page.getByText("Charger connected and booted")).toBeVisible({
+    timeout: 15_000,
+  });
+  await page.getByRole("button", { name: "Start test session" }).click();
+  await expect(page.getByText(/Test charging/)).toBeVisible();
+  await page.getByRole("button", { name: "Stop test session" }).click();
+  await expect(page.getByText(/^Passed/)).toBeVisible();
+  const price = page.getByLabel(/^Price per kWh/);
+  const add = page.getByRole("button", { name: "Add to report" });
+  await price.fill("0.355");
+  await expect(add).toBeDisabled();
+  await price.fill("0.35");
+  const saved = page.waitForResponse("**/tariff");
+  await add.click();
+  expect((await (await saved).json()).tariffMinorPerKwh).toBe(35);
+});

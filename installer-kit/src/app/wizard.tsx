@@ -6,9 +6,12 @@ import {
   currencyExponent,
   currencyOr,
   formatMinor,
+  majorToMinor,
+  minorToMajorString,
   PRICE_CURRENCIES,
 } from "@/lib/money";
-import { quoteMinor } from "@/lib/tariff";
+import { MAX_MINOR_PER_KWH, quoteMinor } from "@/lib/tariff";
+import { formatDateTime } from "@/lib/dates";
 import {
   TEST_SESSION_LABEL,
   type Charger,
@@ -183,10 +186,16 @@ export default function Wizard({
   const [configKey, setConfigKey] = useState<ConfigKey>("HeartbeatInterval");
   const [configValue, setConfigValue] = useState("300");
   const [configAnswer, setConfigAnswer] = useState<string>();
-  const [tariff, setTariff] = useState(35);
+  // The price as typed, in major units; unset until the installer edits it.
+  const [typedPrice, setTypedPrice] = useState<string>();
   // Chosen by the installer; until then the site's currency, else the default.
   const [pickedCurrency, setPickedCurrency] = useState<string>();
   const currency = pickedCurrency ?? currencyOr(site?.currency);
+  const decimals = currencyExponent(currency);
+  const price = typedPrice ?? minorToMajorString(35, currency);
+  const parsed = majorToMinor(price, currency);
+  // Integer minor units, or null while the text is not a usable price.
+  const tariff = parsed !== null && parsed <= MAX_MINOR_PER_KWH ? parsed : null;
   const [, setTick] = useState(0);
 
   const run = async (f: () => Promise<void>) => {
@@ -691,6 +700,7 @@ export default function Wizard({
               className="row"
               onSubmit={(e) => {
                 e.preventDefault();
+                if (tariff === null) return;
                 run(async () =>
                   setCharger(
                     await api<Charger>(`/api/chargers/${charger.id}/tariff`, {
@@ -713,44 +723,54 @@ export default function Wizard({
                 </select>
               </label>
               <label>
-                Price per kWh ({currency} minor units)
+                Price per kWh ({currency})
                 <input
-                  type="number"
-                  min={0}
-                  max={10000}
-                  step={1}
-                  value={tariff}
-                  onChange={(e) =>
-                    setTariff(
-                      Math.max(0, Math.round(Number(e.target.value) || 0)),
-                    )
-                  }
+                  type="text"
+                  inputMode={decimals ? "decimal" : "numeric"}
+                  autoComplete="off"
+                  value={price}
+                  aria-invalid={tariff === null}
+                  aria-describedby="price-note"
+                  onChange={(e) => setTypedPrice(e.target.value)}
                 />
               </label>
-              <p className="muted">
-                {tariff} = {formatMinor(tariff, currency)} per kWh (1 {currency}{" "}
-                = {10 ** currencyExponent(currency)} minor units).
+              <p
+                id="price-note"
+                className={tariff === null ? "error" : "muted"}
+              >
+                {tariff === null
+                  ? `Enter a price from 0 to ${minorToMajorString(MAX_MINOR_PER_KWH, currency)} ${currency}, ${decimals ? `with up to ${decimals} decimals after a point` : "in whole units"}.`
+                  : `${formatMinor(tariff, currency)} per kWh`}
               </p>
-              <button type="submit" className="secondary" disabled={busy}>
+              <button
+                type="submit"
+                className="secondary"
+                disabled={busy || tariff === null}
+              >
                 Add to report
               </button>
             </form>
             <p>
-              Quote preview: 20 kWh costs{" "}
-              <strong>
-                {formatMinor(quoteMinor(20_000, tariff), currency)}
-              </strong>
-              {charger.test && (
+              {tariff !== null && (
                 <>
-                  ; the {TEST_SESSION_LABEL.toLowerCase()} (
-                  {formatKwh(charger.test.energyWh)}) would cost{" "}
-                  {formatMinor(
-                    quoteMinor(charger.test.energyWh, tariff),
-                    currency,
+                  Quote preview: 20 kWh costs{" "}
+                  <strong>
+                    {formatMinor(quoteMinor(20_000, tariff), currency)}
+                  </strong>
+                  {charger.test && (
+                    <>
+                      ; the {TEST_SESSION_LABEL.toLowerCase()} (
+                      {formatKwh(charger.test.energyWh)}) would cost{" "}
+                      {formatMinor(
+                        quoteMinor(charger.test.energyWh, tariff),
+                        currency,
+                      )}
+                    </>
                   )}
+                  .{" "}
                 </>
               )}
-              . This template does not collect payments; see forecourt-checkout.
+              This template does not collect payments; see forecourt-checkout.
             </p>
           </section>
 
@@ -790,7 +810,11 @@ export default function Wizard({
                   <dt>{TEST_SESSION_LABEL}</dt>
                   <dd>{charger.test?.passed ? "Pass" : "-"}</dd>
                   <dt>In service</dt>
-                  <dd>{charger.inServiceAt ?? "Not yet"}</dd>
+                  <dd>
+                    {charger.inServiceAt
+                      ? formatDateTime(charger.inServiceAt)
+                      : "Not yet"}
+                  </dd>
                   <dt>Price</dt>
                   <dd>
                     {charger.tariffMinorPerKwh === undefined
@@ -819,8 +843,8 @@ export default function Wizard({
               </button>
               {charger.inServiceAt && (
                 <span role="status">
-                  In service since {charger.inServiceAt}. Test sessions are
-                  refused.
+                  In service since {formatDateTime(charger.inServiceAt)}. Test
+                  sessions are refused.
                 </span>
               )}
             </div>
@@ -839,7 +863,7 @@ export default function Wizard({
                 ))}
               <a
                 className="button"
-                href={`/api/chargers/${charger.id}/report`}
+                href={`/api/chargers/${charger.id}/report?tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`}
                 target="_blank"
                 rel="noreferrer"
               >
@@ -871,7 +895,7 @@ function Credentials({
       <dl>
         <dt>Connection URL</dt>
         <dd className="value">
-          <code title={c.connectionUrl}>{c.connectionUrl}</code>
+          <code className="url">{c.connectionUrl}</code>
           <Copy value={c.connectionUrl} label="connection URL" />
         </dd>
         <dt>Charge point ID / user</dt>
