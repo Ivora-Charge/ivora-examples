@@ -10,10 +10,11 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   projects: [
-    // Pay at the charger: the driver's phone.
+    // Pay at the charger: the driver's phone. Also the cashier console on a
+    // phone (390 px), where a tapped charger's panel must come into view.
     {
       name: "mobile",
-      testMatch: "demo.spec.ts",
+      testMatch: ["demo.spec.ts", "cashier-phone.spec.ts"],
       use: { ...devices["Pixel 7"] },
     },
     // Pay in store: the cashier console on a desktop and a tablet.

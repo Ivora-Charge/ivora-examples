@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type Ref } from "react";
 import {
   DEFAULT_CURRENCY,
   formatMoney,
@@ -48,6 +48,12 @@ const asError = (e: unknown): ErrorInfo =>
         message: "Check the connection and try again.",
       };
 
+/**
+ * Phone widths, where the chargers stack in one column and the panel opens
+ * far below the tapped tile. Tablets and desktops keep their layout.
+ */
+const NARROW = "(max-width: 600px)";
+
 /** Most sale IDs the console sends back on a poll (MAX_KNOWN_SALES on the server). */
 const MAX_KNOWN = 24;
 
@@ -55,6 +61,10 @@ export function CashierConsole({ initial }: { initial: ConsoleState | null }) {
   const [state, setState] = useState<ConsoleState | null>(initial);
   const [error, setError] = useState<ErrorInfo | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
+  // Set by a tap that opens a panel; the effect below then brings that panel
+  // into view on a phone. Polls re-render the panel without moving anything.
+  const reveal = useRef(false);
+  const panel = useRef<HTMLElement>(null);
   // Sales this console has shown or started. Each poll names them, so a
   // server instance that hasn't seen a sale yet looks it up by reference.
   const known = useRef<string[]>([]);
@@ -109,6 +119,16 @@ export function CashierConsole({ initial }: { initial: ConsoleState | null }) {
     };
   }, [poll, pollMs]);
 
+  useEffect(() => {
+    if (!reveal.current) return;
+    reveal.current = false;
+    const el = panel.current;
+    if (!el || !window.matchMedia(NARROW).matches) return;
+    const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView({ block: "start", behavior: still ? "auto" : "smooth" });
+  }, [selected]);
+
   if (!state)
     return (
       <>
@@ -141,13 +161,17 @@ export function CashierConsole({ initial }: { initial: ConsoleState | null }) {
             key={t.key}
             tile={t}
             selected={t.key === selected}
-            onSelect={() => setSelected(t.key === selected ? null : t.key)}
+            onSelect={() => {
+              reveal.current = t.key !== selected;
+              setSelected(t.key === selected ? null : t.key);
+            }}
           />
         ))}
       </div>
       {tile ? (
         <TilePanel
           key={tile.key}
+          panelRef={panel}
           tile={tile}
           graceMinutes={state.graceMinutes}
           refresh={poll}
@@ -346,11 +370,13 @@ function TileButton({
 }
 
 function TilePanel({
+  panelRef,
   tile,
   graceMinutes,
   refresh,
   close,
 }: {
+  panelRef: Ref<HTMLElement>;
   tile: Tile;
   graceMinutes: number;
   refresh: (sale?: string) => Promise<void>;
@@ -358,7 +384,12 @@ function TilePanel({
 }) {
   const v = tile.sale;
   return (
-    <section className="card panel" aria-label={tile.label}>
+    <section
+      ref={panelRef}
+      tabIndex={-1}
+      className="card panel"
+      aria-label={tile.label}
+    >
       <div className="panel-head">
         <div>
           <h2 style={{ marginBottom: 0 }}>{tile.label}</h2>

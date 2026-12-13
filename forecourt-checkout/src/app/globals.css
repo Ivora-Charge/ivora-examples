@@ -533,6 +533,10 @@ button.pump.selected {
 .pump.state-offline .pump-state {
   color: var(--danger);
 }
+/* Room above the panel when a tap on a phone scrolls it into view. */
+.panel {
+  scroll-margin-top: 0.75rem;
+}
 .panel-head {
   display: flex;
   justify-content: space-between;
