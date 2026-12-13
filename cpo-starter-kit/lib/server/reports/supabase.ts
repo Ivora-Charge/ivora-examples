@@ -92,13 +92,16 @@ export function toReportTotals(j: unknown): ReportTotals {
   };
 }
 
-/** p_station_since, parallel to the station IDs (null entry: no limit). */
+/**
+ * p_station_since, parallel to the station IDs. A charger without an entry gets
+ * "infinity", so none of its checkouts match (the database reads null as no limit).
+ */
 const sinceArgs = (f: ReportFilter) =>
   f.stationIds && f.stationSince
     ? {
         p_station_since: f.stationIds.map((id) => {
           const ms = f.stationSince?.[id];
-          return ms === undefined ? null : new Date(ms).toISOString();
+          return ms === undefined ? "infinity" : new Date(ms).toISOString();
         }),
       }
     : {};
