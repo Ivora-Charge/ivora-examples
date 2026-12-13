@@ -2,6 +2,7 @@ import "server-only";
 import { isDemo } from "@/lib/server/demo";
 import { logText } from "@/lib/server/log-error";
 import { placeName } from "./card-step";
+import type { GuestBlock } from "@/lib/guests/store";
 import type { PaymentDeps } from "./registry";
 import {
   audit,
@@ -67,7 +68,10 @@ import { StripeError, StripeUnknownError, type PaymentIntent } from "./stripe";
  *   second be lost, `finishRest` writes it on its next pass from what the row says
  *   (`repairEnded`): the shortfall and review of a charge that was not paid, or the
  *   correction of one paid late. The card block of a charge the bank declined is a
- *   third write: a later pass makes it where it is missing, once per payment.
+ *   third write: a later pass makes it where it is missing, once per payment. A block
+ *   is not made for a charge that was paid after all, and one made just before the
+ *   money came is lifted, unless this payment or another one of the same card still
+ *   asks for the card to be blocked.
  * - **A dispute before the second charge** skips it (`rest_skipped_dispute`) and the
  *   card is deleted at once (N5).
  * - The saved card and its Customer are deleted as soon as the payment can take no
@@ -378,6 +382,16 @@ async function succeedRest(
  * urgent thing to look at, and the audit log has the late success. Written only while
  * the shortfall reason is the one read here, so of several callers one writes and
  * audits it. Null when another caller changed the payment first.
+ *
+ * The audit entry is made once per payment, by the audit log itself. A payment can be
+ * written here a second time: a pass that read the row as `failed` just before the
+ * money came writes the failure over a late success that is recorded already, and takes
+ * it back again (`writeFailure`). That second write puts the payment right and adds no
+ * second entry. A log that cannot be read counts as without one: the payment is
+ * written all the same, since a second entry does less harm than a late success the
+ * payment does not show. (Two callers that both read the log before either has written
+ * its entry could still both write one: the entry is not a row the database keeps
+ * unique.)
  */
 async function writeLateSuccess(
   p: Payment,
@@ -386,6 +400,16 @@ async function writeLateSuccess(
   details: Record<string, unknown>,
 ): Promise<Payment | null> {
   const now = nowOf(deps).toISOString();
+  let recorded = false;
+  try {
+    recorded =
+      (await deps.peers.listAudit(p.id, 1, "payment.rest_late_success"))
+        .length > 0;
+  } catch (e) {
+    console.error(
+      `Reading the audit log of payment ${p.id} failed: ${logText(e)}`,
+    );
+  }
   const current = await fresh(p, deps);
   const keepReview = current.review === "dispute" && !current.reviewedAt;
   const written = await deps.payments.transition(
@@ -401,13 +425,14 @@ async function writeLateSuccess(
     { ifShortfallReason: current.shortfallReason },
   );
   if (!written) return null;
-  await audit(deps, "payment.rest_late_success", written, {
-    rest_id: rest.id,
-    amount: rest.amount,
-    earlier_shortfall_reason: current.shortfallReason,
-    earlier_review: current.review,
-    ...details,
-  });
+  if (!recorded)
+    await audit(deps, "payment.rest_late_success", written, {
+      rest_id: rest.id,
+      amount: rest.amount,
+      earlier_shortfall_reason: current.shortfallReason,
+      earlier_review: current.review,
+      ...details,
+    });
   return written;
 }
 
@@ -558,6 +583,149 @@ async function blockRecorded(p: Payment, deps: PaymentDeps): Promise<boolean> {
   ).some((e) => e.details?.reason === "rest_refused");
 }
 
+/** The audit entries of a payment that are looked through for a dispute. */
+const DISPUTE_AUDIT_LIMIT = 1;
+
+/**
+ * True when either charge of this payment was ever shown as disputed: the hold or the
+ * second charge is marked (a mark needs no audit entry: one made before
+ * `payment.dispute_marked` was written has none), or the audit log has a dispute's
+ * mark or its end.
+ */
+async function everDisputed(p: Payment, deps: PaymentDeps): Promise<boolean> {
+  if ((await fresh(p, deps)).holdDisputedAt) return true;
+  if ((await deps.payments.getRest(p.id))?.disputedAt) return true;
+  for (const action of ["payment.dispute_marked", "payment.dispute_closed"])
+    if ((await deps.peers.listAudit(p.id, DISPUTE_AUDIT_LIMIT, action)).length)
+      return true;
+  return false;
+}
+
+/**
+ * The charges of one card that are looked through for another payment that keeps the
+ * card blocked. A card with this many or more is not looked through: its block stays.
+ */
+const CARD_CHARGES_LIMIT = 50;
+
+/** Why a card block of a paid charge is left in force (`guest.block_kept`, `why`). */
+type KeptWhy =
+  | "dispute"
+  | "other_dispute"
+  | "other_refusal"
+  | "other_shortfall"
+  | "unchecked";
+
+/**
+ * Why a payment keeps its card blocked, if it does: what this server blocks a card for.
+ * A dispute on either charge, at any time (every dispute event asks for the block, its
+ * end too); a second charge the bank declined that is still not paid; a bill above the
+ * hold that the card was blocked for (`above_hold`: Stop at the hold, with the cost
+ * reported while the session ran). Null for a payment that asks for no block.
+ */
+async function warrantsBlock(
+  q: Payment,
+  deps: PaymentDeps,
+): Promise<"dispute" | "refusal" | "shortfall" | null> {
+  if (
+    q.settlementMode === "stop_at_hold" &&
+    q.shortfallReason === "above_hold" &&
+    (q.shortfallAmount ?? 0) > 0
+  )
+    return "shortfall";
+  if (
+    q.shortfallReason === "rest_refused" &&
+    (await deps.payments.getRest(q.id))?.status !== "succeeded"
+  )
+    return "refusal";
+  return (await everDisputed(q, deps)) ? "dispute" : null;
+}
+
+/**
+ * Why the card block `b`, made for the refused second charge of `p`, stays although
+ * that charge was paid; null when it can be lifted. A card has one block at a time: a
+ * dispute, a refusal or a bill above the hold that came while this block was in force
+ * added none of its own, on this payment or on another one made with the same card. So
+ * the block stays while this payment was ever disputed, or any other payment of the
+ * card (found by the fingerprint hash the block was made for) still asks for one.
+ */
+async function keptWhy(
+  p: Payment,
+  b: GuestBlock,
+  deps: PaymentDeps,
+): Promise<{ why: KeptWhy; other_payment_id?: string } | null> {
+  if (await everDisputed(p, deps)) return { why: "dispute" };
+  const charges = await deps.guests!.listChargesOfCard(
+    b.subject,
+    CARD_CHARGES_LIMIT,
+  );
+  if (charges.length >= CARD_CHARGES_LIMIT) return { why: "unchecked" };
+  for (const c of charges) {
+    if (c.commandId.toLowerCase() === p.commandId.toLowerCase()) continue;
+    const q = await deps.payments.getByCommand(c.commandId);
+    if (!q || q.id === p.id) continue;
+    const w = await warrantsBlock(q, deps);
+    if (w) return { why: `other_${w}`, other_payment_id: q.id };
+  }
+  return null;
+}
+
+/** The audit entries of a payment that are looked through for a block that was kept. */
+const KEPT_AUDIT_LIMIT = 50;
+
+/**
+ * Lifts the card block made for this payment's refused second charge, once that charge
+ * was paid after all: the shortfall the card was blocked for is paid. Only the block
+ * this payment's refusal made (by its payment and reason): a block the card has for
+ * another payment, a dispute, or by an admin's hand stays. And only when nothing else
+ * asks for the card to be blocked (`keptWhy`): otherwise the block is left in force,
+ * for an admin to judge, and the audit log says why (`guest.block_kept`, once per block
+ * and reason). Never fails its caller: a block that could not be judged or lifted stays
+ * and is logged, and an admin can lift it (the payment is under review as
+ * `rest_late_success`).
+ */
+async function liftPaidBlock(p: Payment, deps: PaymentDeps): Promise<void> {
+  if (!deps.guests) return;
+  try {
+    const actor = deps.actor ?? "system";
+    const mine = (await deps.guests.listBlocksOfPayment(p.id)).filter(
+      (b) => b.kind === "card" && b.reason === "rest_refused",
+    );
+    for (const b of mine) {
+      const kept = await keptWhy(p, b, deps);
+      if (kept) {
+        const said = (
+          await deps.peers.listAudit(p.id, KEPT_AUDIT_LIMIT, "guest.block_kept")
+        ).some(
+          (e) => e.details?.block_id === b.id && e.details?.why === kept.why,
+        );
+        if (!said)
+          await audit(deps, "guest.block_kept", p, {
+            block_id: b.id,
+            kind: b.kind,
+            reason: b.reason,
+            ...kept,
+          });
+        continue;
+      }
+      const lifted = await deps.guests.liftBlock(
+        b.id,
+        actor,
+        nowOf(deps).toISOString(),
+      );
+      if (lifted)
+        await audit(deps, "guest.unblocked", p, {
+          block_id: lifted.id,
+          kind: lifted.kind,
+          reason: "rest_late_success",
+        });
+    }
+  } catch (e) {
+    console.error(
+      `Lifting the card block of payment ${p.id} was not finished: ${logText(e)}`,
+    );
+  }
+}
+
 /**
  * Blocks the card of a payment whose second charge the bank declined. The block is a
  * write of its own after the payment's, and may fail: `repair` is a later pass that
@@ -566,6 +734,12 @@ async function blockRecorded(p: Payment, deps: PaymentDeps): Promise<boolean> {
  * again. A card that was blocked already (for another payment, or a dispute) gets the
  * entry with `in_force`, so later passes ask nothing more. Never fails its caller: what
  * could not be read or written is logged, and the next pass tries again.
+ *
+ * The charge may be paid after all while this runs (N3): the row is read again just
+ * before the block, and nobody is blocked for a charge that is `succeeded` by then. It
+ * is read once more after a block was made, and a block made just before the money
+ * came is lifted here. Money that comes later than that read finds the block in place,
+ * and the pass that records it lifts it (`repairEnded`).
  */
 async function blockRefused(
   p: Payment,
@@ -574,12 +748,18 @@ async function blockRefused(
 ): Promise<void> {
   try {
     if (repair && (await blockRecorded(p, deps))) return;
+    if ((await deps.payments.getRest(p.id))?.status === "succeeded") return;
     const outcome = await tryBlockGuestCard(p, "rest_refused", deps);
     if (outcome === "in_force" && !(await blockRecorded(p, deps)))
       await audit(deps, "guest.card_blocked", p, {
         reason: "rest_refused",
         in_force: true,
       });
+    if (
+      outcome === "made" &&
+      (await deps.payments.getRest(p.id))?.status === "succeeded"
+    )
+      await liftPaidBlock(p, deps);
   } catch (e) {
     console.error(
       `Blocking the card of payment ${p.id} was not finished: ${logText(e)}`,
@@ -693,6 +873,9 @@ async function failRest(
  * - `succeeded`, and the payment still has the shortfall of a charge that was not
  *   paid: it was paid late (N3); the shortfall is taken back and the payment reviewed
  *   as `rest_late_success`.
+ * - `succeeded`, and the card is blocked for this payment's refused second charge: the
+ *   block was made before the money came, and is lifted unless something else still
+ *   asks for the card to be blocked (`liftPaidBlock`).
  *
  * Anything else is as it should be and is left alone, so this changes a payment once.
  */
@@ -711,11 +894,14 @@ async function repairEnded(
     await blockRefused(p, deps, true);
     return p;
   }
-  if (rest.status === "succeeded" && UNPAID.includes(p.shortfallReason))
-    return (
-      (await writeLateSuccess(p, rest, deps, { source: "repair" })) ??
-      fresh(p, deps)
-    );
+  if (rest.status === "succeeded") {
+    await liftPaidBlock(p, deps);
+    if (UNPAID.includes(p.shortfallReason))
+      return (
+        (await writeLateSuccess(p, rest, deps, { source: "repair" })) ??
+        fresh(p, deps)
+      );
+  }
   return p;
 }
 
