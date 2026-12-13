@@ -40,6 +40,7 @@ Everything brand-specific lives in [`brand/`](brand). Components use only its to
 1. **Name and copy:** `brand/brand.ts` (`name`, `tagline`, `support`). Renaming is one line.
 2. **Colours, type scale, radius and spacing:** `brand/tokens.css`. Each colour is `light-dark(<light>, <dark>)`; `npm test` checks every text pair against WCAG AA in both modes (`tests/contrast.test.ts`).
 3. **Logo:** `brand/logo.svg`, and the same mark inline in `brand/Logo.tsx` so it follows the theme.
+   The browser tab icon is `src/app/icon.svg` (the mark with its colours written out) and `src/app/favicon.ico` (16, 32 and 48 px renders of it); replace both with your mark.
 4. **Fonts:** put `.woff2` files in `brand/fonts/` and point `brand/fonts.ts` at them (self-hosted through `next/font`, nothing loads from a font CDN).
 5. **Theme:** the page follows the system light/dark setting until the header toggle is used; the choice is kept in `localStorage` (key in `src/lib/theme.ts`).
 
