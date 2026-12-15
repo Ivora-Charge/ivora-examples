@@ -119,7 +119,15 @@ export interface LiveStore {
   /** Newest first. */
   listCommands(
     operatorId: string,
-    o?: { stationId?: number; limit?: number },
+    o?: {
+      stationId?: number;
+      limit?: number;
+      /**
+       * A host user's start per charger (ms): only commands requested at or after it,
+       * cut before the limit. A charger without an entry has none; an empty map, none.
+       */
+      since?: Record<number, number> | null;
+    },
   ): Promise<LiveCommand[]>;
   getCommand(operatorId: string, id: string): Promise<LiveCommand | null>;
   /**

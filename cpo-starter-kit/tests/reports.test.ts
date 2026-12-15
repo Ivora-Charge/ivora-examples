@@ -1271,9 +1271,21 @@ describe("a host user's report history starts at the site's assignment", () => {
     stationId: null,
     status: "all" as const,
   };
-  const before = checkout({ stationId: 7, createdAt: "2026-10-05T10:00:00Z" });
-  const after = checkout({ stationId: 7, createdAt: "2026-10-15T10:00:00Z" });
-  const other = checkout({ stationId: 8, createdAt: "2026-10-05T10:00:00Z" });
+  const before = checkout({
+    stationId: 7,
+    createdAt: "2026-10-05T10:00:00Z",
+    sessionStartedAt: null,
+  });
+  const after = checkout({
+    stationId: 7,
+    createdAt: "2026-10-15T10:00:00Z",
+    sessionStartedAt: null,
+  });
+  const other = checkout({
+    stationId: 8,
+    createdAt: "2026-10-05T10:00:00Z",
+    sessionStartedAt: null,
+  });
 
   it("hides sessions made before the charger's site was assigned", () => {
     const f = {
@@ -1285,6 +1297,26 @@ describe("a host user's report history starts at the site's assignment", () => {
     expect(matchesFilter(after, f)).toBe(true);
     // A charger with no start shows nothing.
     expect(matchesFilter(other, f)).toBe(false);
+  });
+
+  it("counts by the session's start, not the tap (SQD-209)", () => {
+    const f = {
+      ...base,
+      stationIds: [7],
+      stationSince: { 7: Date.parse("2026-10-10T00:00:00Z") },
+    };
+    const tappedBefore = checkout({
+      stationId: 7,
+      createdAt: "2026-10-09T23:58:00Z",
+      sessionStartedAt: "2026-10-10T00:02:00Z",
+    });
+    expect(matchesFilter(tappedBefore, f)).toBe(true);
+    expect(
+      matchesFilter(
+        { ...tappedBefore, sessionStartedAt: "2026-10-09T23:59:00Z" },
+        f,
+      ),
+    ).toBe(false);
   });
 
   it("limits nothing without a start", () => {
