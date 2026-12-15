@@ -594,29 +594,71 @@ const REASON_AUDIT_LIMIT = 50;
  */
 const ASKED_BEFORE_MS = 60_000;
 
+/** What this server blocks a card for. */
+type BlockReason = "above_hold" | "dispute" | "rest_refused";
+
 /**
- * When the audit log dates a reason, against `since` (when the block was made): `none`
- * when it has no such entry, `since` when one was written while the block was in force
- * (or carries no time that can be read), `old` when all of them are older. The audit
- * log and a block are dated by the same clock, the store's.
+ * When the audit log has a payment's entries of one action: their times, `NaN` for an
+ * entry whose time cannot be read. The audit log and a block are dated by the same
+ * clock, the store's.
  */
-async function loggedSince(
+async function loggedAt(
   q: Payment,
   action: string,
-  since: number,
   deps: PaymentDeps,
   pick: (details: Record<string, unknown>) => boolean = () => true,
-): Promise<"none" | "old" | "since"> {
-  const entries = (
-    await deps.peers.listAudit(q.id, REASON_AUDIT_LIMIT, action)
-  ).filter((e) => pick(e.details ?? {}));
-  if (!entries.length) return "none";
-  return entries.some((e) => {
-    const at = Date.parse(e.at);
-    return !Number.isFinite(at) || at >= since - ASKED_BEFORE_MS;
-  })
-    ? "since"
-    : "old";
+): Promise<number[]> {
+  return (await deps.peers.listAudit(q.id, REASON_AUDIT_LIMIT, action))
+    .filter((e) => pick(e.details ?? {}))
+    .map((e) => Date.parse(e.at));
+}
+
+/**
+ * True when one of `times` came while the block made at `since` was in force. A time
+ * that cannot be read counts as one that did, and so does every time when the block's
+ * own cannot be read (`since` is `NaN`): what cannot be dated keeps a block.
+ */
+const cameSince = (times: number[], since: number) =>
+  times.some((at) => !(at < since - ASKED_BEFORE_MS));
+
+/**
+ * True when the audit log shows that the card was blocked for this reason of `q` in
+ * `q`'s own name, and that this was before the block made at `since`: the block the
+ * reason asked for was really made (`guest.card_blocked`, also with `in_force` for a
+ * refusal that found the card blocked; or `guest.block_restored`), and since a card
+ * has one block at a time, it was lifted before the one made at `since`. Only then can
+ * a reason be an old one that somebody has judged. A block that was asked for and not
+ * made (the write failed) has no entry: its reason still asks for one.
+ *
+ * `notBefore` is when the reason last arose, where the log dates that apart from the
+ * block: an entry older than it is the block of an earlier reason, not of this one.
+ */
+async function ownBlockOld(
+  q: Payment,
+  reason: BlockReason,
+  since: number,
+  deps: PaymentDeps,
+  notBefore = -Infinity,
+): Promise<boolean> {
+  const times = [
+    ...(await loggedAt(
+      q,
+      "guest.card_blocked",
+      deps,
+      (d) => d.reason === reason,
+    )),
+    ...(await loggedAt(
+      q,
+      "guest.block_restored",
+      deps,
+      (d) => d.reason === reason,
+    )),
+  ];
+  return (
+    times.length > 0 &&
+    !cameSince(times, since) &&
+    times.some((at) => at >= notBefore)
+  );
 }
 
 /**
@@ -625,8 +667,11 @@ async function loggedSince(
  * needs no audit entry: one made before `payment.dispute_marked` was written has
  * none), or a dispute event that came while the block was in force (its mark, its end,
  * or the review every dispute event asks for, by the audit log). A dispute that was
- * over before the block was made is not counted: the card was not blocked when this
- * block was made, so the block that dispute asked for has been lifted by an admin.
+ * over before the block was made is not counted where the card was blocked for it in
+ * this payment's name (`ownBlockOld`, not earlier than its last mark): the card was not
+ * blocked when this block was made, so that block has been lifted by an admin. A
+ * dispute whose own block is not in the log still counts: the block was not made (the
+ * write failed), or the card was blocked for something else then.
  */
 async function disputedSince(
   p: Payment,
@@ -635,17 +680,20 @@ async function disputedSince(
 ): Promise<boolean> {
   if ((await fresh(p, deps)).holdDisputedAt) return true;
   if ((await deps.payments.getRest(p.id))?.disputedAt) return true;
-  for (const action of ["payment.dispute_marked", "payment.dispute_closed"])
-    if ((await loggedSince(p, action, since, deps)) === "since") return true;
-  return (
-    (await loggedSince(
+  const marks = await loggedAt(p, "payment.dispute_marked", deps);
+  const events = [
+    ...marks,
+    ...(await loggedAt(p, "payment.dispute_closed", deps)),
+    ...(await loggedAt(
       p,
       "payment.review",
-      since,
       deps,
       (d) => d.reason === "dispute",
-    )) === "since"
-  );
+    )),
+  ];
+  if (!events.length) return false;
+  if (cameSince(events, since)) return true;
+  return !(await ownBlockOld(p, "dispute", since, deps, Math.max(...marks)));
 }
 
 /**
@@ -672,11 +720,13 @@ type KeptWhy =
  *
  * A reason older than the block is not counted (SQD-208): a card has one block at a
  * time, and this one could only be made while the card was not blocked, so the block
- * an older reason asked for was lifted by an admin since, who judged it then. When a
- * reason arose is read from the audit log: the capture that recorded the bill above
- * the hold (`payment.captured`), the block a refusal asked for (`guest.card_blocked`
- * with reason `rest_refused`, written also when the card was blocked already), and a
- * dispute's own entries. A reason with no such entry cannot be dated, and counts.
+ * an older reason asked for was lifted by an admin since, who judged it then. That
+ * holds only where that block was really made, so a reason is old only by the entry of
+ * its own block in the audit log (`ownBlockOld`): `guest.card_blocked` with the
+ * reason, which a refusal has also when the card was blocked already. A reason with no
+ * such entry counts: its block was not made (the write failed and nothing made it
+ * later), or it came while the card was blocked for something else, and it cannot be
+ * dated.
  */
 async function warrantsBlock(
   q: Payment,
@@ -687,25 +737,13 @@ async function warrantsBlock(
     q.settlementMode === "stop_at_hold" &&
     q.shortfallReason === "above_hold" &&
     (q.shortfallAmount ?? 0) > 0 &&
-    (await loggedSince(
-      q,
-      "payment.captured",
-      since,
-      deps,
-      (d) => d.shortfall_reason === "above_hold",
-    )) !== "old"
+    !(await ownBlockOld(q, "above_hold", since, deps))
   )
     return "shortfall";
   if (
     q.shortfallReason === "rest_refused" &&
     (await deps.payments.getRest(q.id))?.status !== "succeeded" &&
-    (await loggedSince(
-      q,
-      "guest.card_blocked",
-      since,
-      deps,
-      (d) => d.reason === "rest_refused",
-    )) !== "old"
+    !(await ownBlockOld(q, "rest_refused", since, deps))
   )
     return "refusal";
   return (await disputedSince(q, since, deps)) ? "dispute" : null;
@@ -718,21 +756,28 @@ const RESTORED_AUDIT_LIMIT = 50;
  * Since when the card of block `b` has been blocked without a break an admin made: when
  * `b` was made, or, for a block that was put back right after a lift (`restoreBlock`),
  * when the block it replaced had been in force since, by that entry in the audit log.
+ * `NaN` when that cannot be read (the block's own time, or the entry's): every reason
+ * counts as one that came while the block was in force then, and keeps it.
+ *
+ * An entry that could not name its block (`block_id` null) is taken as this block's
+ * when the reason is the same: at worst the block counts as older than it is.
  */
 async function inForceSince(b: GuestBlock, deps: PaymentDeps): Promise<number> {
   const made = Date.parse(b.createdAt);
   if (!b.paymentId) return made;
+  let since = made;
   for (const e of await deps.peers.listAudit(
     b.paymentId,
     RESTORED_AUDIT_LIMIT,
     "guest.block_restored",
   )) {
-    const since = e.details?.in_force_since;
-    if (e.details?.block_id !== b.id || typeof since !== "string") continue;
-    const at = Date.parse(since);
-    if (Number.isFinite(at)) return Math.min(at, made);
+    const id = e.details?.block_id ?? null;
+    if (id !== b.id && !(id === null && e.details?.reason === b.reason))
+      continue;
+    const at = e.details?.in_force_since;
+    since = Math.min(since, typeof at === "string" ? Date.parse(at) : NaN);
   }
-  return made;
+  return since;
 }
 
 /** Why a block stays: `why`, and the other payment of the card that asks for it. */
@@ -788,6 +833,9 @@ const keptDetails = (kept: Kept) => ({
  * (`guest.block_restored`, on the payment the new block is for), with since when the
  * card has been blocked (`in_force_since`): the new block counts as in force since
  * then, so that what came under the old one still keeps it (`inForceSince`).
+ *
+ * Throws only while the card is not blocked: once the block is made, a failure to
+ * read it back is logged, and the entry is written without the block's ID.
  */
 async function restoreBlock(
   p: Payment,
@@ -811,19 +859,31 @@ async function restoreBlock(
     actor: deps.actor ?? "system",
   });
   if (!made) return;
-  const block = (await deps.guests!.listBlocksOfPayment(owner.id)).find(
-    (x) =>
-      x.kind === lifted.kind &&
-      x.subject === lifted.subject &&
-      x.reason === reason,
-  );
+  // The card is blocked again from here on. What follows only says so: a block that
+  // cannot be read back is still in the audit log, without its ID.
+  let blockId: string | null = null;
+  try {
+    blockId =
+      (await deps.guests!.listBlocksOfPayment(owner.id)).find(
+        (x) =>
+          x.kind === lifted.kind &&
+          x.subject === lifted.subject &&
+          x.reason === reason,
+      )?.id ?? null;
+  } catch (e) {
+    console.error(
+      `The card block of payment ${p.id} was lifted and put back for payment ${owner.id}: the card is blocked, but the new block could not be read, and the audit log does not name it. ${logText(e)}`,
+    );
+  }
   await audit(deps, "guest.block_restored", owner, {
-    block_id: block?.id ?? null,
+    block_id: blockId,
     kind: lifted.kind,
     reason,
     lifted_block_id: lifted.id,
     lifted_for_payment_id: p.id,
-    in_force_since: new Date(since).toISOString(),
+    in_force_since: Number.isFinite(since)
+      ? new Date(since).toISOString()
+      : null,
     ...keptDetails(kept),
   });
 }
@@ -849,8 +909,10 @@ const KEPT_AUDIT_LIMIT = 50;
  * Never fails its caller: a block that could not be judged or lifted stays and is
  * logged, and an admin can lift it (the payment is under review as
  * `rest_late_success`). A block that was lifted and could not be looked at again, or
- * put back, is logged as well: the card is not blocked then, and is for an admin to
- * block by hand.
+ * put back, is logged as well, and the audit log says it on the payment
+ * (`guest.block_restore_failed`, with the lifted block and the `step` that failed:
+ * `look` or `restore`): the card is not blocked then, and is for an admin to block by
+ * hand.
  */
 async function liftPaidBlock(p: Payment, deps: PaymentDeps): Promise<void> {
   if (!deps.guests) return;
@@ -890,13 +952,21 @@ async function liftPaidBlock(p: Payment, deps: PaymentDeps): Promise<void> {
         kind: lifted.kind,
         reason: "rest_late_success",
       });
+      let after: Kept | null = null;
       try {
-        const after = await keptWhy(p, b, since, deps);
+        after = await keptWhy(p, b, since, deps);
         if (after) await restoreBlock(p, lifted, since, after, deps);
       } catch (e) {
         console.error(
           `The card block of payment ${p.id} was lifted, and whether it is still asked for could not be checked or it could not be put back: the card is not blocked, and is for an admin to judge. ${logText(e)}`,
         );
+        // For an admin to find it by: best effort, like every audit entry here.
+        await audit(deps, "guest.block_restore_failed", p, {
+          block_id: lifted.id,
+          kind: lifted.kind,
+          step: after ? "restore" : "look",
+          ...(after ? keptDetails(after) : {}),
+        });
       }
     }
   } catch (e) {
