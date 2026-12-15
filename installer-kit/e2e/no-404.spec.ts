@@ -51,7 +51,13 @@ test("main pages load with no 404", async ({ page }) => {
   await page.waitForLoadState("networkidle");
 
   // The sticker page the QR code points at.
-  await page.goto(`/s/${charger.connectors[0].code}`);
+  await expect(page.getByText("Charger connected and booted")).toBeVisible({
+    timeout: 15_000,
+  });
+  const booted = await (
+    await page.request.get(`/api/chargers/${charger.id}`)
+  ).json();
+  await page.goto(`/s/${booted.connectors[0].code}`);
   await expect(page.getByText(/connector\s+1/)).toBeVisible();
   await requestIcons(page, missing);
 
