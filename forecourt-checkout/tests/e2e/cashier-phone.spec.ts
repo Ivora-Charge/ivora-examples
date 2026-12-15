@@ -58,8 +58,10 @@ test("tapping a charger opens its panel in view, with focus", async ({
   expect(external).toEqual([]);
 });
 
-// 601-700 px stacks the chargers just like a phone does, so the panel opens
-// far below the tile there too.
+// At 601-700 px the grid shows about three chargers per row, not one, but the
+// panel still opens below the whole grid and out of sight. The console's
+// 700 px cutoff focuses the panel and scrolls it into view here too; with the
+// old 600 px cutoff this test fails.
 test.describe("a small tablet, 680 px wide", () => {
   test.use({ viewport: { width: 680, height: 844 } });
 
