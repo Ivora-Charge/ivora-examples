@@ -105,13 +105,10 @@ test("demo: the price field starts from the stored tariff, in its currency", asy
 
   // A tariff already stored for this charger, in another currency than the
   // site's USD: 30 JPY per kWh (JPY has no decimals).
-  const stored = await page.request.post(
-    `/api/chargers/${charger.id}/tariff`,
-    {
-      data: { minorPerKwh: 30, currency: "JPY" },
-      headers: { origin: new URL(page.url()).origin },
-    },
-  );
+  const stored = await page.request.post(`/api/chargers/${charger.id}/tariff`, {
+    data: { minorPerKwh: 30, currency: "JPY" },
+    headers: { origin: new URL(page.url()).origin },
+  });
   expect(stored.status()).toBe(200);
 
   // The wizard re-reads the charger while it boots and while a test runs.
