@@ -27,6 +27,7 @@ import {
   guestChargeDetail,
   guestHealth,
   guestSummary,
+  liftGuestBlock,
 } from "@/lib/guests/support";
 import { resetAdminLimitForTests } from "@/lib/server/admin";
 import { guestCheck, type SetupStatus } from "@/lib/setup/checks";
@@ -2389,10 +2390,23 @@ describe("the card block of a refused second charge is a write of its own", () =
     await guests.updateCharge(commandId, { fingerprintHash: SUBJECT() }, now);
   }
 
-  /** Dates a payment's audit entries an hour ago: older than a block made now. */
+  /**
+   * Dates a payment's audit entries an hour ago: older than a block made now. They
+   * keep their order, a millisecond apart.
+   */
   const anHourAgo = (paymentId: string) => {
-    const at = new Date(Date.now() - 3_600_000).toISOString();
-    for (const e of peers.auditLog) if (e.subjectId === paymentId) e.at = at;
+    const start = Date.now() - 3_600_000;
+    let n = 0;
+    for (const e of peers.auditLog)
+      if (e.subjectId === paymentId) e.at = new Date(start + n++).toISOString();
+  };
+
+  /** An admin lifts the card's block in force, as the admin page does. */
+  const adminLifts = async () => {
+    const b = guests.blocks.find((x) => x.liftedAt === null)!;
+    expect(await liftGuestBlock(b.id, gdeps(), "admin:test")).toMatchObject({
+      ok: true,
+    });
   };
 
   const restored = () => audited("guest.block_restored");
@@ -2788,6 +2802,70 @@ describe("the card block of a refused second charge is a write of its own", () =
     ]);
   });
 
+  it("SQD-208: a dispute whose block an admin lifted while it was open, and whose end found no block made (the write failed), keeps a later block", async () => {
+    const g = await charging({ later: "declined" });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const q = await otherOnCard();
+    const event = (type: string, status: string) =>
+      webhook(type, {
+        object: "dispute",
+        id: "dp_reopened",
+        payment_intent: q.paymentIntentId,
+        status,
+      });
+    // `q` is disputed, and the card blocked for it: the log has that block.
+    await event("charge.dispute.created", "needs_response");
+    expect(guests.blocks).toEqual([
+      expect.objectContaining({ paymentId: q.id, reason: "dispute" }),
+    ]);
+    expect(
+      audited("guest.card_blocked").filter((e) => e.subjectId === q.id),
+    ).toHaveLength(1);
+    // An admin lifts it while the dispute is open.
+    await adminLifts();
+    expect(await blockedCard()).toBe(false);
+    // The dispute ends, which asks for the block again, and the store does not take
+    // it: no entry, and nothing tries it again. All of it an hour ago.
+    const { lost, spy } = loseBlocks(1);
+    await event("charge.dispute.closed", "lost");
+    expect(lost()).toBe(1);
+    spy.mockRestore();
+    expect(await blockedCard()).toBe(false);
+    expect((await payments.get(q.id))!.holdDisputedAt).toBeNull();
+    expect(
+      audited("guest.card_blocked").filter((e) => e.subjectId === q.id),
+    ).toHaveLength(1);
+    anHourAgo(q.id);
+
+    // Later `p` is refused, and the card blocked for it; then `p` is paid late.
+    const p = await billed(g, 40);
+    expect(guests.blocks[1]).toMatchObject({
+      paymentId: p.id,
+      reason: "rest_refused",
+      liftedAt: null,
+    });
+    await paidAfterAll();
+
+    // The block the end of the dispute asked for was never made: nobody has judged
+    // it. The only block of `q` in the log is older than that, so the block stays.
+    expect(await blockedCard()).toBe(true);
+    expect(unblocked()).toEqual([]);
+    expect(kept()).toEqual([
+      expect.objectContaining({
+        subjectId: p.id,
+        details: expect.objectContaining({
+          why: "other_dispute",
+          other_payment_id: q.id,
+        }),
+      }),
+    ]);
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: "rest_late_success",
+    });
+  });
+
   it("SQD-208: a block whose time cannot be read is kept for a reason that would be an old one", async () => {
     const g = await charging({ later: "declined" });
     // As below: a dispute of another payment, ended, its block lifted by an admin.
@@ -2802,11 +2880,7 @@ describe("the card block of a refused second charge is a write of its own", () =
         payment_intent: q.paymentIntentId,
         status,
       });
-    await guests.liftBlock(
-      guests.blocks[0].id,
-      "admin:test",
-      new Date().toISOString(),
-    );
+    await adminLifts();
     anHourAgo(q.id);
     const p = await billed(g, 40);
     expect(guests.blocks[1]).toMatchObject({ paymentId: p.id, liftedAt: null });
@@ -2847,11 +2921,7 @@ describe("the card block of a refused second charge is a write of its own", () =
     ]);
     expect((await payments.get(q.id))!.holdDisputedAt).toBeNull();
     expect(audited("payment.dispute_closed")).toHaveLength(1);
-    await guests.liftBlock(
-      guests.blocks[0].id,
-      "admin:test",
-      new Date().toISOString(),
-    );
+    await adminLifts();
     anHourAgo(q.id);
 
     // This payment's second charge is refused: the card is blocked for it, anew.

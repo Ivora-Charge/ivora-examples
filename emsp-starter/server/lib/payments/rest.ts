@@ -631,7 +631,12 @@ const cameSince = (times: number[], since: number) =>
  * made (the write failed) has no entry: its reason still asks for one.
  *
  * `notBefore` is when the reason last arose, where the log dates that apart from the
- * block: an entry older than it is the block of an earlier reason, not of this one.
+ * block (a dispute's last event): the reason is an old one only when the card was
+ * blocked for it in `q`'s name at that time or after it. That is an entry at or after
+ * `notBefore`, or an earlier one whose block was still in force then: the first
+ * `guest.unblocked` of `q` after that entry is later than `notBefore`. An entry
+ * whose block was lifted before `notBefore` is the block of an earlier event: what
+ * came after it asked for a block again, and no entry says that one was made.
  */
 async function ownBlockOld(
   q: Payment,
@@ -654,11 +659,14 @@ async function ownBlockOld(
       (d) => d.reason === reason,
     )),
   ];
-  return (
-    times.length > 0 &&
-    !cameSince(times, since) &&
-    times.some((at) => at >= notBefore)
-  );
+  if (!times.length || cameSince(times, since)) return false;
+  if (times.some((at) => at >= notBefore)) return true;
+  // A time that cannot be read is in force at no time: every comparison is false.
+  const lifts = await loggedAt(q, "guest.unblocked", deps);
+  return times.some((at) => {
+    const lifted = Math.min(...lifts.filter((l) => l >= at));
+    return at <= notBefore && lifted > notBefore;
+  });
 }
 
 /**
@@ -668,10 +676,12 @@ async function ownBlockOld(
  * none), or a dispute event that came while the block was in force (its mark, its end,
  * or the review every dispute event asks for, by the audit log). A dispute that was
  * over before the block was made is not counted where the card was blocked for it in
- * this payment's name (`ownBlockOld`, not earlier than its last mark): the card was not
- * blocked when this block was made, so that block has been lifted by an admin. A
- * dispute whose own block is not in the log still counts: the block was not made (the
- * write failed), or the card was blocked for something else then.
+ * this payment's name at its last event (`ownBlockOld`, not earlier than the latest of
+ * these events, or still in force then): the card was not blocked when this block was
+ * made, so that block has been lifted by an admin, after everything the dispute
+ * brought. A dispute whose last event has no such block still counts: the block was
+ * not made (the write failed, also on a later event of a dispute whose first block an
+ * admin had lifted), or the card was blocked for something else then.
  */
 async function disputedSince(
   p: Payment,
@@ -680,9 +690,8 @@ async function disputedSince(
 ): Promise<boolean> {
   if ((await fresh(p, deps)).holdDisputedAt) return true;
   if ((await deps.payments.getRest(p.id))?.disputedAt) return true;
-  const marks = await loggedAt(p, "payment.dispute_marked", deps);
   const events = [
-    ...marks,
+    ...(await loggedAt(p, "payment.dispute_marked", deps)),
     ...(await loggedAt(p, "payment.dispute_closed", deps)),
     ...(await loggedAt(
       p,
@@ -693,7 +702,7 @@ async function disputedSince(
   ];
   if (!events.length) return false;
   if (cameSince(events, since)) return true;
-  return !(await ownBlockOld(p, "dispute", since, deps, Math.max(...marks)));
+  return !(await ownBlockOld(p, "dispute", since, deps, Math.max(...events)));
 }
 
 /**
