@@ -8,6 +8,7 @@ import {
   formatMinor,
   majorToMinor,
   minorToMajorString,
+  startingPrice,
   PRICE_CURRENCIES,
 } from "@/lib/money";
 import { MAX_MINOR_PER_KWH, quoteMinor } from "@/lib/tariff";
@@ -190,9 +191,17 @@ export default function Wizard({
   const [typedPrice, setTypedPrice] = useState<string>();
   // Chosen by the installer; until then the site's currency, else the default.
   const [pickedCurrency, setPickedCurrency] = useState<string>();
-  const currency = pickedCurrency ?? currencyOr(site?.currency);
+  // The price starts from the stored tariff, in the currency it was stored in.
+  const currency =
+    pickedCurrency ??
+    currencyOr(
+      charger?.tariffMinorPerKwh === undefined
+        ? site?.currency
+        : charger.tariffCurrency,
+    );
   const decimals = currencyExponent(currency);
-  const price = typedPrice ?? minorToMajorString(35, currency);
+  const price =
+    typedPrice ?? startingPrice(charger?.tariffMinorPerKwh, currency);
   const parsed = majorToMinor(price, currency);
   // Integer minor units, or null while the text is not a usable price.
   const tariff = parsed !== null && parsed <= MAX_MINOR_PER_KWH ? parsed : null;
