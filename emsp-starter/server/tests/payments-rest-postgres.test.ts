@@ -830,6 +830,8 @@ describe("two callers at once on one second charge (Postgres)", () => {
     action: string;
     subjectId: string | null;
     details?: Record<string, unknown>;
+    /** When it was written, as the store dates it (the clock of a block's row). */
+    at?: string;
   };
 
   /** What both callers share: the audit log, and the card blocks in the database. */
@@ -846,7 +848,7 @@ describe("two callers at once on one second charge (Postgres)", () => {
         payments: store,
         peers: {
           audit: async (e: Entry) => {
-            log.push(e);
+            log.push({ at: new Date().toISOString(), ...e });
           },
           listAudit: async (id: string, limit: number, action?: string) =>
             log
@@ -888,7 +890,16 @@ describe("two callers at once on one second charge (Postgres)", () => {
           )
         ).rows[0].n,
       );
-    return { of, caller, audited, block, blocksInForce, guestStore, subject };
+    return {
+      of,
+      caller,
+      audited,
+      block,
+      blocksInForce,
+      guestStore,
+      subject,
+      log,
+    };
   }
 
   /**
@@ -1264,6 +1275,178 @@ describe("two callers at once on one second charge (Postgres)", () => {
     await finishRest(p, s.of(payments));
     expect(await s.blocksInForce()).toBe(0);
     expect(s.audited("guest.unblocked")).toHaveLength(1);
+  });
+
+  /** The card blocks of a payment, lifted ones too, oldest first. */
+  const blockRows = async (paymentId: string) =>
+    (
+      await db.query<{ reason: string; lifted_by: string | null }>(
+        `select reason, lifted_by from public.emsp_guest_blocks
+         where payment_id = $1 and kind = 'card' order by created_at, id`,
+        [paymentId],
+      )
+    ).rows;
+
+  it("SQD-208: a late success does not lift the card's only block when another payment of the card is disputed (other_dispute)", async () => {
+    const p = await refusedUnwritten();
+    const s = shared();
+    await chargeOnCard(p, s.subject, s.guestStore);
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(1);
+    // The hold of another payment of the card is disputed while that block is in
+    // force: the card is blocked already, so the dispute adds no block of its own.
+    const q = await captured();
+    await chargeOnCard(q, s.subject, s.guestStore);
+    await handleEvent(
+      {
+        id: `evt_${crypto.randomUUID().replaceAll("-", "")}`,
+        type: "charge.dispute.created",
+        data: {
+          object: {
+            object: "dispute",
+            id: "dp_other",
+            payment_intent: q.paymentIntentId,
+            status: "needs_response",
+          },
+        },
+      },
+      s.of(payments),
+    );
+    expect(await payments.get(q.id)).toMatchObject({
+      holdDisputedAt: expect.any(String),
+      review: "dispute",
+    });
+    expect(await s.blocksInForce()).toBe(1);
+    expect(await s.guestStore.listBlocksOfPayment(q.id)).toEqual([]);
+
+    await paidLate(p, s.of(payments));
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallReason: null,
+      review: "rest_late_success",
+    });
+    // The block stays, and the log says why, once.
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(1);
+    expect(s.audited("guest.unblocked")).toEqual([]);
+    expect(s.audited("guest.block_kept")).toMatchObject([
+      {
+        subjectId: p.id,
+        details: { why: "other_dispute", other_payment_id: q.id },
+      },
+    ]);
+  });
+
+  it("SQD-208: a dispute of another payment of the card that lands between the look and the lift: the block is put back, in that payment's name", async () => {
+    const p = await refusedUnwritten();
+    const s = shared();
+    await chargeOnCard(p, s.subject, s.guestStore);
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(1);
+    const [first] = await s.guestStore.listBlocksOfPayment(p.id);
+    const q = await captured();
+    await chargeOnCard(q, s.subject, s.guestStore);
+    // The pass that records the late success has looked (nothing asks for the block)
+    // and stops before its lift reaches the database.
+    const base = s.of(payments);
+    const gate = gated(base.guests!);
+    const stop = gate.stopBefore((method) => method === "liftBlock");
+    const pass = paidLate(p, { ...base, guests: gate.store });
+    await stop.reached;
+    // The other payment is disputed: the card is blocked, so it adds no block.
+    expect(
+      await payments.transition(
+        q.id,
+        ["captured"],
+        { holdDisputedAt: NOW, review: "dispute" },
+        NOW,
+      ),
+    ).toMatchObject({ holdDisputedAt: NOW });
+    expect(
+      await s.guestStore.block({
+        kind: "card",
+        subject: s.subject,
+        reason: "dispute",
+        paymentId: q.id,
+        actor: "webhook",
+      }),
+    ).toBe(false);
+    stop.release();
+    await pass;
+
+    // Lifted, and put back as the block the dispute would have made.
+    expect(await s.blocksInForce()).toBe(1);
+    expect(await blockRows(p.id)).toEqual([
+      { reason: "rest_refused", lifted_by: "cron" },
+    ]);
+    expect(await blockRows(q.id)).toEqual([
+      { reason: "dispute", lifted_by: null },
+    ]);
+    const [second] = await s.guestStore.listBlocksOfPayment(q.id);
+    expect(s.audited("guest.unblocked")).toHaveLength(1);
+    expect(s.audited("guest.block_restored")).toMatchObject([
+      {
+        subjectId: q.id,
+        details: {
+          block_id: second.id,
+          reason: "dispute",
+          lifted_block_id: first.id,
+          lifted_for_payment_id: p.id,
+          in_force_since: first.createdAt,
+          why: "other_dispute",
+          other_payment_id: q.id,
+        },
+      },
+    ]);
+    // The money is as it was recorded, and a later pass changes nothing.
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: "rest_late_success",
+    });
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(1);
+    expect(s.audited("guest.block_restored")).toHaveLength(1);
+  });
+
+  it("SQD-208: a dispute of another payment that was over before this block was made does not keep it; one that ended while it was in force does", async () => {
+    for (const old of [true, false]) {
+      const s = shared();
+      // Another payment of the card, with a dispute that has ended: no mark is left,
+      // and the audit log has its end.
+      const q = await captured();
+      await chargeOnCard(q, s.subject, s.guestStore);
+      const p = await refusedUnwritten();
+      await chargeOnCard(p, s.subject, s.guestStore);
+      const ended = async () =>
+        s.of(payments).peers.audit({
+          actor: "webhook",
+          action: "payment.dispute_closed",
+          subjectId: q.id,
+          details: { charge: "hold", dispute_id: "dp_old" },
+        });
+      if (old) {
+        // An hour before the block: the block it asked for was lifted by an admin.
+        await ended();
+        s.log.at(-1)!.at = new Date(Date.now() - 3_600_000).toISOString();
+      }
+      await finishRest(p, s.of(payments));
+      expect(await s.blocksInForce()).toBe(1);
+      if (!old) await ended();
+
+      await paidLate(p, s.of(payments));
+      expect(await s.blocksInForce()).toBe(old ? 0 : 1);
+      expect(s.audited("guest.unblocked")).toHaveLength(old ? 1 : 0);
+      expect(s.audited("guest.block_kept")).toMatchObject(
+        old
+          ? []
+          : [
+              {
+                subjectId: p.id,
+                details: { why: "other_dispute", other_payment_id: q.id },
+              },
+            ],
+      );
+    }
   });
 
   it("SQD-202: a dispute mark on the second charge with no entry in the audit log keeps the block", async () => {
