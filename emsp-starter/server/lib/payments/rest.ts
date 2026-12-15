@@ -583,22 +583,69 @@ async function blockRecorded(p: Payment, deps: PaymentDeps): Promise<boolean> {
   ).some((e) => e.details?.reason === "rest_refused");
 }
 
-/** The audit entries of a payment that are looked through for a dispute. */
-const DISPUTE_AUDIT_LIMIT = 1;
+/** The audit entries of one action that are looked through for when a reason arose. */
+const REASON_AUDIT_LIMIT = 50;
 
 /**
- * True when either charge of this payment was ever shown as disputed: the hold or the
- * second charge is marked (a mark needs no audit entry: one made before
- * `payment.dispute_marked` was written has none), or the audit log has a dispute's
- * mark or its end.
+ * How long before a block was made a reason still counts as one that came while the
+ * block was in force. A reason is written to the audit log a moment before its own
+ * block is asked for, so one written just before this block was made may have found
+ * it in force already. Erring this way keeps a block; it never lifts one.
  */
-async function everDisputed(p: Payment, deps: PaymentDeps): Promise<boolean> {
+const ASKED_BEFORE_MS = 60_000;
+
+/**
+ * When the audit log dates a reason, against `since` (when the block was made): `none`
+ * when it has no such entry, `since` when one was written while the block was in force
+ * (or carries no time that can be read), `old` when all of them are older. The audit
+ * log and a block are dated by the same clock, the store's.
+ */
+async function loggedSince(
+  q: Payment,
+  action: string,
+  since: number,
+  deps: PaymentDeps,
+  pick: (details: Record<string, unknown>) => boolean = () => true,
+): Promise<"none" | "old" | "since"> {
+  const entries = (
+    await deps.peers.listAudit(q.id, REASON_AUDIT_LIMIT, action)
+  ).filter((e) => pick(e.details ?? {}));
+  if (!entries.length) return "none";
+  return entries.some((e) => {
+    const at = Date.parse(e.at);
+    return !Number.isFinite(at) || at >= since - ASKED_BEFORE_MS;
+  })
+    ? "since"
+    : "old";
+}
+
+/**
+ * True when a dispute of either charge of this payment asks for the card block made at
+ * `since`: a dispute that is open now (the hold or the second charge is marked; a mark
+ * needs no audit entry: one made before `payment.dispute_marked` was written has
+ * none), or a dispute event that came while the block was in force (its mark, its end,
+ * or the review every dispute event asks for, by the audit log). A dispute that was
+ * over before the block was made is not counted: the card was not blocked when this
+ * block was made, so the block that dispute asked for has been lifted by an admin.
+ */
+async function disputedSince(
+  p: Payment,
+  since: number,
+  deps: PaymentDeps,
+): Promise<boolean> {
   if ((await fresh(p, deps)).holdDisputedAt) return true;
   if ((await deps.payments.getRest(p.id))?.disputedAt) return true;
   for (const action of ["payment.dispute_marked", "payment.dispute_closed"])
-    if ((await deps.peers.listAudit(p.id, DISPUTE_AUDIT_LIMIT, action)).length)
-      return true;
-  return false;
+    if ((await loggedSince(p, action, since, deps)) === "since") return true;
+  return (
+    (await loggedSince(
+      p,
+      "payment.review",
+      since,
+      deps,
+      (d) => d.reason === "dispute",
+    )) === "since"
+  );
 }
 
 /**
@@ -616,44 +663,97 @@ type KeptWhy =
   | "unchecked";
 
 /**
- * Why a payment keeps its card blocked, if it does: what this server blocks a card for.
- * A dispute on either charge, at any time (every dispute event asks for the block, its
- * end too); a second charge the bank declined that is still not paid; a bill above the
- * hold that the card was blocked for (`above_hold`: Stop at the hold, with the cost
- * reported while the session ran). Null for a payment that asks for no block.
+ * Why a payment keeps the card block made at `since` in force, if it does: what this
+ * server blocks a card for, where it came while that block was in force. A bill above
+ * the hold that the card is blocked for (`above_hold`: Stop at the hold, with the cost
+ * reported while the session ran); a second charge the bank declined that is still not
+ * paid; a dispute on either charge (every dispute event asks for the block, its end
+ * too). Null for a payment that asks for no block.
+ *
+ * A reason older than the block is not counted (SQD-208): a card has one block at a
+ * time, and this one could only be made while the card was not blocked, so the block
+ * an older reason asked for was lifted by an admin since, who judged it then. When a
+ * reason arose is read from the audit log: the capture that recorded the bill above
+ * the hold (`payment.captured`), the block a refusal asked for (`guest.card_blocked`
+ * with reason `rest_refused`, written also when the card was blocked already), and a
+ * dispute's own entries. A reason with no such entry cannot be dated, and counts.
  */
 async function warrantsBlock(
   q: Payment,
+  since: number,
   deps: PaymentDeps,
 ): Promise<"dispute" | "refusal" | "shortfall" | null> {
   if (
     q.settlementMode === "stop_at_hold" &&
     q.shortfallReason === "above_hold" &&
-    (q.shortfallAmount ?? 0) > 0
+    (q.shortfallAmount ?? 0) > 0 &&
+    (await loggedSince(
+      q,
+      "payment.captured",
+      since,
+      deps,
+      (d) => d.shortfall_reason === "above_hold",
+    )) !== "old"
   )
     return "shortfall";
   if (
     q.shortfallReason === "rest_refused" &&
-    (await deps.payments.getRest(q.id))?.status !== "succeeded"
+    (await deps.payments.getRest(q.id))?.status !== "succeeded" &&
+    (await loggedSince(
+      q,
+      "guest.card_blocked",
+      since,
+      deps,
+      (d) => d.reason === "rest_refused",
+    )) !== "old"
   )
     return "refusal";
-  return (await everDisputed(q, deps)) ? "dispute" : null;
+  return (await disputedSince(q, since, deps)) ? "dispute" : null;
 }
 
+/** The audit entries of a payment that are looked through for a block put back. */
+const RESTORED_AUDIT_LIMIT = 50;
+
 /**
- * Why the card block `b`, made for the refused second charge of `p`, stays although
- * that charge was paid; null when it can be lifted. A card has one block at a time: a
- * dispute, a refusal or a bill above the hold that came while this block was in force
- * added none of its own, on this payment or on another one made with the same card. So
- * the block stays while this payment was ever disputed, or any other payment of the
- * card (found by the fingerprint hash the block was made for) still asks for one.
+ * Since when the card of block `b` has been blocked without a break an admin made: when
+ * `b` was made, or, for a block that was put back right after a lift (`restoreBlock`),
+ * when the block it replaced had been in force since, by that entry in the audit log.
+ */
+async function inForceSince(b: GuestBlock, deps: PaymentDeps): Promise<number> {
+  const made = Date.parse(b.createdAt);
+  if (!b.paymentId) return made;
+  for (const e of await deps.peers.listAudit(
+    b.paymentId,
+    RESTORED_AUDIT_LIMIT,
+    "guest.block_restored",
+  )) {
+    const since = e.details?.in_force_since;
+    if (e.details?.block_id !== b.id || typeof since !== "string") continue;
+    const at = Date.parse(since);
+    if (Number.isFinite(at)) return Math.min(at, made);
+  }
+  return made;
+}
+
+/** Why a block stays: `why`, and the other payment of the card that asks for it. */
+type Kept = { why: KeptWhy; other?: Payment };
+
+/**
+ * Why the card block `b`, made for the refused second charge of `p` and in force since
+ * `since`, stays although that charge was paid; null when it can be lifted. A card has
+ * one block at a time: a dispute, a refusal or a bill above the hold that came while
+ * this block was in force added none of its own, on this payment or on another one
+ * made with the same card. So the block stays while this payment has such a dispute,
+ * or any other payment of the card (found by the fingerprint hash the block was made
+ * for) asks for it (`warrantsBlock`).
  */
 async function keptWhy(
   p: Payment,
   b: GuestBlock,
+  since: number,
   deps: PaymentDeps,
-): Promise<{ why: KeptWhy; other_payment_id?: string } | null> {
-  if (await everDisputed(p, deps)) return { why: "dispute" };
+): Promise<Kept | null> {
+  if (await disputedSince(p, since, deps)) return { why: "dispute" };
   const charges = await deps.guests!.listChargesOfCard(
     b.subject,
     CARD_CHARGES_LIMIT,
@@ -663,10 +763,69 @@ async function keptWhy(
     if (c.commandId.toLowerCase() === p.commandId.toLowerCase()) continue;
     const q = await deps.payments.getByCommand(c.commandId);
     if (!q || q.id === p.id) continue;
-    const w = await warrantsBlock(q, deps);
-    if (w) return { why: `other_${w}`, other_payment_id: q.id };
+    const w = await warrantsBlock(q, since, deps);
+    if (w) return { why: `other_${w}`, other: q };
   }
   return null;
+}
+
+/** What the audit log says of a block that stays, or was put back: never the card. */
+const keptDetails = (kept: Kept) => ({
+  why: kept.why,
+  ...(kept.other ? { other_payment_id: kept.other.id } : {}),
+});
+
+/**
+ * Puts a card block back right after `lifted` (the block of `p`'s refused second
+ * charge) was lifted, because something asks for it after all (`kept`): a dispute, a
+ * refusal or a bill above the hold that landed between the last look and the lift
+ * found the card blocked, added no block of its own, and would be left with none.
+ *
+ * The new block is the one that reason would have made, had it come a moment later: in
+ * the name of the payment that asks for it, with its reason (the refusal's own for a
+ * card that could not be looked through). A reason that lands after the lift finds no
+ * block and makes its own, so this adds none then. The audit log says it
+ * (`guest.block_restored`, on the payment the new block is for), with since when the
+ * card has been blocked (`in_force_since`): the new block counts as in force since
+ * then, so that what came under the old one still keeps it (`inForceSince`).
+ */
+async function restoreBlock(
+  p: Payment,
+  lifted: GuestBlock,
+  since: number,
+  kept: Kept,
+  deps: PaymentDeps,
+): Promise<void> {
+  const owner = kept.other ?? p;
+  const reason =
+    kept.why === "dispute" || kept.why === "other_dispute"
+      ? "dispute"
+      : kept.why === "other_shortfall"
+        ? "above_hold"
+        : "rest_refused";
+  const made = await deps.guests!.block({
+    kind: lifted.kind,
+    subject: lifted.subject,
+    reason,
+    paymentId: owner.id,
+    actor: deps.actor ?? "system",
+  });
+  if (!made) return;
+  const block = (await deps.guests!.listBlocksOfPayment(owner.id)).find(
+    (x) =>
+      x.kind === lifted.kind &&
+      x.subject === lifted.subject &&
+      x.reason === reason,
+  );
+  await audit(deps, "guest.block_restored", owner, {
+    block_id: block?.id ?? null,
+    kind: lifted.kind,
+    reason,
+    lifted_block_id: lifted.id,
+    lifted_for_payment_id: p.id,
+    in_force_since: new Date(since).toISOString(),
+    ...keptDetails(kept),
+  });
 }
 
 /** The audit entries of a payment that are looked through for a block that was kept. */
@@ -679,9 +838,19 @@ const KEPT_AUDIT_LIMIT = 50;
  * another payment, a dispute, or by an admin's hand stays. And only when nothing else
  * asks for the card to be blocked (`keptWhy`): otherwise the block is left in force,
  * for an admin to judge, and the audit log says why (`guest.block_kept`, once per block
- * and reason). Never fails its caller: a block that could not be judged or lifted stays
- * and is logged, and an admin can lift it (the payment is under review as
- * `rest_late_success`).
+ * and reason).
+ *
+ * The look and the lift are two steps, and a dispute or a refusal of another payment
+ * can land between them (SQD-208): it finds the card blocked and adds no block of its
+ * own. So the look is made once more after the lift, and the block is put back when
+ * something asks for it by then (`restoreBlock`). What lands later than the lift finds
+ * no block, and makes its own.
+ *
+ * Never fails its caller: a block that could not be judged or lifted stays and is
+ * logged, and an admin can lift it (the payment is under review as
+ * `rest_late_success`). A block that was lifted and could not be looked at again, or
+ * put back, is logged as well: the card is not blocked then, and is for an admin to
+ * block by hand.
  */
 async function liftPaidBlock(p: Payment, deps: PaymentDeps): Promise<void> {
   if (!deps.guests) return;
@@ -691,7 +860,8 @@ async function liftPaidBlock(p: Payment, deps: PaymentDeps): Promise<void> {
       (b) => b.kind === "card" && b.reason === "rest_refused",
     );
     for (const b of mine) {
-      const kept = await keptWhy(p, b, deps);
+      const since = await inForceSince(b, deps);
+      const kept = await keptWhy(p, b, since, deps);
       if (kept) {
         const said = (
           await deps.peers.listAudit(p.id, KEPT_AUDIT_LIMIT, "guest.block_kept")
@@ -703,7 +873,7 @@ async function liftPaidBlock(p: Payment, deps: PaymentDeps): Promise<void> {
             block_id: b.id,
             kind: b.kind,
             reason: b.reason,
-            ...kept,
+            ...keptDetails(kept),
           });
         continue;
       }
@@ -712,12 +882,22 @@ async function liftPaidBlock(p: Payment, deps: PaymentDeps): Promise<void> {
         actor,
         nowOf(deps).toISOString(),
       );
-      if (lifted)
-        await audit(deps, "guest.unblocked", p, {
-          block_id: lifted.id,
-          kind: lifted.kind,
-          reason: "rest_late_success",
-        });
+      // Lifted by somebody else in between (an admin, or another pass, which looks
+      // again itself): nothing more to do here.
+      if (!lifted) continue;
+      await audit(deps, "guest.unblocked", p, {
+        block_id: lifted.id,
+        kind: lifted.kind,
+        reason: "rest_late_success",
+      });
+      try {
+        const after = await keptWhy(p, b, since, deps);
+        if (after) await restoreBlock(p, lifted, since, after, deps);
+      } catch (e) {
+        console.error(
+          `The card block of payment ${p.id} was lifted, and whether it is still asked for could not be checked or it could not be put back: the card is not blocked, and is for an admin to judge. ${logText(e)}`,
+        );
+      }
     }
   } catch (e) {
     console.error(
