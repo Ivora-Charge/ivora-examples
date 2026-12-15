@@ -90,6 +90,40 @@ describe("demo mode end to end", () => {
     expect(charger.tariffCurrency).toBe("CAD");
   });
 
+  it("takes the tariff as a strict integer: null, empty, boolean and decimals are refused", async () => {
+    const site = await (
+      await sitesRoute(
+        post("/api/sites", { name: "Strict Depot", address: "2 Example Way" }),
+        undefined as never,
+      )
+    ).json();
+    const created = await (
+      await addChargerRoute(
+        post("/api/chargers", { siteId: site.id, name: "ik-strict-1" }),
+        undefined as never,
+      )
+    ).json();
+    const id: string = created.charger.id;
+    for (const bad of [null, "", true, false, "40", 1.5, -1, undefined]) {
+      const res = await tariffRoute(
+        post(`/api/chargers/${id}/tariff`, {
+          minorPerKwh: bad,
+          currency: "USD",
+        }),
+        ctx(id),
+      );
+      expect(res.status, String(bad)).toBeGreaterThanOrEqual(400);
+    }
+    const ok = await (
+      await tariffRoute(
+        post(`/api/chargers/${id}/tariff`, { minorPerKwh: 0, currency: "USD" }),
+        ctx(id),
+      )
+    ).json();
+    expect(ok.tariffMinorPerKwh).toBe(0);
+    expect(ok.tariffCurrency).toBe("USD");
+  });
+
   it("connects, tests, reads config and hands over without any network call", async () => {
     const site = await (
       await sitesRoute(

@@ -43,10 +43,17 @@ test("main pages load with no 404", async ({ page }) => {
   await requestIcons(page, missing);
   await page.getByLabel("Existing location").selectOption({ index: 1 });
   await page.getByRole("button", { name: "Use this location" }).click();
+  const created = page.waitForResponse("**/api/chargers");
   await page.getByRole("button", { name: "Add charger" }).click();
+  const { charger } = await (await created).json();
   await expect(page.getByTestId("password")).toBeVisible();
   await expect(page.getByRole("img", { name: /connection URL/ })).toBeVisible();
   await page.waitForLoadState("networkidle");
+
+  // The sticker page the QR code points at.
+  await page.goto(`/s/${charger.connectors[0].code}`);
+  await expect(page.getByText(/connector\s+1/)).toBeVisible();
+  await requestIcons(page, missing);
 
   expect(missing).toEqual([]);
 });

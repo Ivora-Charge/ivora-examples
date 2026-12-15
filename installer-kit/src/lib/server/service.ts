@@ -463,7 +463,8 @@ export async function changeConfig(id: string, raw: unknown) {
 export async function setTariff(id: string, raw: unknown) {
   const { minorPerKwh, currency } = z
     .object({
-      minorPerKwh: z.coerce.number().int().min(0).max(MAX_MINOR_PER_KWH),
+      // A strict integer: no coercion, so null, "" and true are refused, not stored as 0 or 1.
+      minorPerKwh: z.number().int().min(0).max(MAX_MINOR_PER_KWH),
       currency: z
         .string()
         .transform((v) => v.toUpperCase())

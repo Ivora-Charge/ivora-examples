@@ -33,7 +33,7 @@ test("tapping a charger opens its panel in view, with focus", async ({
     .getByRole("button")
     .tap();
   const panel = page.getByRole("region", { name: "Charger 3" });
-  await expect(panel).toBeInViewport();
+  await expect(panel).toBeInViewport({ ratio: 0.5 });
   await expect(panel).toBeFocused();
   await expect(
     panel.getByRole("button", { name: "Authorise: pay after charging" }),
@@ -50,10 +50,32 @@ test("tapping a charger opens its panel in view, with focus", async ({
     .getByRole("button")
     .tap();
   const first = page.getByRole("region", { name: "Charger 1-1" });
-  await expect(first).toBeInViewport();
+  await expect(first).toBeInViewport({ ratio: 0.5 });
   await expect(first).toBeFocused();
 
   // Opening a panel only reads state: no sale, payment or charger call.
   expect(posts).toEqual([]);
   expect(external).toEqual([]);
+});
+
+// 601-700 px stacks the chargers just like a phone does, so the panel opens
+// far below the tile there too.
+test.describe("a small tablet, 680 px wide", () => {
+  test.use({ viewport: { width: 680, height: 844 } });
+
+  test("tapping a charger still brings its panel into view", async ({
+    page,
+  }) => {
+    await page.goto("/cashier/login");
+    await page.getByLabel("Cashier password").fill("demo");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("list", { name: "Chargers" })).toBeVisible();
+    await page
+      .getByRole("listitem", { name: "Charger 3: Plugged in" })
+      .getByRole("button")
+      .tap();
+    const panel = page.getByRole("region", { name: "Charger 3" });
+    await expect(panel).toBeInViewport({ ratio: 0.5 });
+    await expect(panel).toBeFocused();
+  });
 });

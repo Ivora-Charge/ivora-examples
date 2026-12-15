@@ -49,10 +49,10 @@ const asError = (e: unknown): ErrorInfo =>
       };
 
 /**
- * Phone widths, where the chargers stack in one column and the panel opens
+ * Phone and small-tablet widths (up to 700px), where the chargers stack in one column and the panel opens
  * far below the tapped tile. Tablets and desktops keep their layout.
  */
-const NARROW = "(max-width: 600px)";
+const NARROW = "(max-width: 700px)";
 
 /** Most sale IDs the console sends back on a poll (MAX_KNOWN_SALES on the server). */
 const MAX_KNOWN = 24;

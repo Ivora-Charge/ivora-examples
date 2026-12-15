@@ -49,16 +49,32 @@ export function minorToMajorString(minor: number, currency: string): string {
 /**
  * Typed major amount ("0.35") to integer minor units (35), digits from the currency.
  * Works on the digits of the string, so no float rounding. Null for anything else:
- * signs, exponents, commas, symbols or more decimals than the currency has.
+ * signs, exponents, commas, symbols or non-zero digits past the currency's decimals
+ * (trailing zeros are accepted).
  */
 export function majorToMinor(text: string, currency: string): number | null {
   const match = /^(\d*)(?:\.(\d*))?$/.exec(text.trim());
   if (!match) return null;
-  const [, whole, fraction = ""] = match;
+  const [, whole, rawFraction = ""] = match;
   const exp = currencyExponent(currency);
-  if (!(whole || fraction) || fraction.length > exp) return null;
+  // Zeros past the currency's digits change nothing ("0.350" is "0.35"); any other digit would.
+  const extra = rawFraction.slice(exp);
+  if (/[^0]/.test(extra)) return null;
+  const fraction = rawFraction.slice(0, exp);
+  if (!(whole || rawFraction)) return null;
   const minor = Number(whole + fraction.padEnd(exp, "0"));
   return Number.isSafeInteger(minor) ? minor : null;
+}
+
+/** Default price field text, in minor units, when no tariff is stored yet. */
+export const DEFAULT_PRICE_MINOR = 35;
+
+/** The price field's starting text: the stored tariff, else the default. */
+export function startingPrice(
+  storedMinor: number | undefined,
+  currency: string,
+): string {
+  return minorToMajorString(storedMinor ?? DEFAULT_PRICE_MINOR, currency);
 }
 
 /** Integer minor units for display: "$13.50", "CA$13.50", "¥1,350". */
