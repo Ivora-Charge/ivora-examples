@@ -1408,8 +1408,8 @@ describe("two callers at once on one second charge (Postgres)", () => {
     expect(s.audited("guest.block_restored")).toHaveLength(1);
   });
 
-  it("SQD-208: a dispute of another payment that was over before this block was made does not keep it; one that ended while it was in force does", async () => {
-    for (const old of [true, false]) {
+  it("SQD-208: a dispute of another payment that was over before this block was made does not keep it where its own block was made; with no block of its own, or ended while this one was in force, it does", async () => {
+    for (const when of ["judged", "never blocked", "in force"] as const) {
       const s = shared();
       // Another payment of the card, with a dispute that has ended: no mark is left,
       // and the audit log has its end.
@@ -1417,27 +1417,35 @@ describe("two callers at once on one second charge (Postgres)", () => {
       await chargeOnCard(q, s.subject, s.guestStore);
       const p = await refusedUnwritten();
       await chargeOnCard(p, s.subject, s.guestStore);
-      const ended = async () =>
-        s.of(payments).peers.audit({
-          actor: "webhook",
-          action: "payment.dispute_closed",
-          subjectId: q.id,
-          details: { charge: "hold", dispute_id: "dp_old" },
+      const logged = async (action: string, details: Record<string, unknown>) =>
+        s
+          .of(payments)
+          .peers.audit({ actor: "webhook", action, subjectId: q.id, details });
+      const ended = () =>
+        logged("payment.dispute_closed", {
+          charge: "hold",
+          dispute_id: "dp_old",
         });
-      if (old) {
-        // An hour before the block: the block it asked for was lifted by an admin.
+      if (when !== "in force") {
+        // An hour before the block. "judged": the card was blocked for it then, so
+        // that block was lifted by an admin since. "never blocked": the store did not
+        // take that block (`tryBlockGuestCard` logs it and writes no entry).
         await ended();
-        s.log.at(-1)!.at = new Date(Date.now() - 3_600_000).toISOString();
+        if (when === "judged")
+          await logged("guest.card_blocked", { reason: "dispute" });
+        const at = new Date(Date.now() - 3_600_000).toISOString();
+        for (const e of s.log) if (e.subjectId === q.id) e.at = at;
       }
       await finishRest(p, s.of(payments));
       expect(await s.blocksInForce()).toBe(1);
-      if (!old) await ended();
+      if (when === "in force") await ended();
 
       await paidLate(p, s.of(payments));
-      expect(await s.blocksInForce()).toBe(old ? 0 : 1);
-      expect(s.audited("guest.unblocked")).toHaveLength(old ? 1 : 0);
+      const lifted = when === "judged";
+      expect(await s.blocksInForce()).toBe(lifted ? 0 : 1);
+      expect(s.audited("guest.unblocked")).toHaveLength(lifted ? 1 : 0);
       expect(s.audited("guest.block_kept")).toMatchObject(
-        old
+        lifted
           ? []
           : [
               {
@@ -1447,6 +1455,62 @@ describe("two callers at once on one second charge (Postgres)", () => {
             ],
       );
     }
+  });
+
+  it("SQD-208: the block cannot be put back after the lift: the card is left unblocked, and the audit log says so on the payment", async () => {
+    const p = await refusedUnwritten();
+    const s = shared();
+    await chargeOnCard(p, s.subject, s.guestStore);
+    await finishRest(p, s.of(payments));
+    expect(await s.blocksInForce()).toBe(1);
+    const [first] = await s.guestStore.listBlocksOfPayment(p.id);
+    const q = await captured();
+    await chargeOnCard(q, s.subject, s.guestStore);
+    const base = s.of(payments);
+    const gate = gated(base.guests!);
+    const stop = gate.stopBefore((method) => method === "liftBlock");
+    const pass = paidLate(p, { ...base, guests: gate.store });
+    await stop.reached;
+    // The other payment is disputed while the card is still blocked.
+    await payments.transition(
+      q.id,
+      ["captured"],
+      { holdDisputedAt: NOW, review: "dispute" },
+      NOW,
+    );
+    // The database does not take the block that is put back.
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    s.block.mockRejectedValueOnce(new Error("the database did not answer"));
+    stop.release();
+    await pass;
+
+    expect(await s.blocksInForce()).toBe(0);
+    expect(s.audited("guest.unblocked")).toHaveLength(1);
+    expect(s.audited("guest.block_restored")).toEqual([]);
+    expect(s.audited("guest.block_restore_failed")).toMatchObject([
+      {
+        subjectId: p.id,
+        details: {
+          block_id: first.id,
+          kind: "card",
+          step: "restore",
+          why: "other_dispute",
+          other_payment_id: q.id,
+        },
+      },
+    ]);
+    expect(
+      errors.mock.calls.some(([m]) =>
+        String(m).includes("the card is not blocked"),
+      ),
+    ).toBe(true);
+    errors.mockRestore();
+    // The money is as it was recorded.
+    expect(await payments.get(p.id)).toMatchObject({
+      shortfallAmount: null,
+      shortfallReason: null,
+      review: "rest_late_success",
+    });
   });
 
   it("SQD-202: a dispute mark on the second charge with no entry in the audit log keeps the block", async () => {
