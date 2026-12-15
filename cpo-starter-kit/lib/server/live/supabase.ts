@@ -180,6 +180,20 @@ export function createSupabaseLiveStore(): LiveStore {
         .select(COLUMNS)
         .eq("operator_id", operatorId);
       if (o.stationId) q = q.eq("station_id", o.stationId);
+      if (o.since) {
+        const starts = Object.entries(o.since).filter(([, ms]) =>
+          Number.isFinite(ms),
+        );
+        if (!starts.length) return [];
+        q = q.or(
+          starts
+            .map(
+              ([id, ms]) =>
+                `and(station_id.eq.${Number(id)},requested_at.gte.${new Date(ms).toISOString()})`,
+            )
+            .join(","),
+        );
+      }
       const { data } = check(
         await q
           .order("requested_at", { ascending: false })

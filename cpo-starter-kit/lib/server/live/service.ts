@@ -539,8 +539,13 @@ export async function loadLive(
   const now = nowOf(d);
   const staffToken = token?.idToken ?? null;
   const byId = new Map(stations.data.map((s) => [s.id, s]));
-  // The operator's commands, limited to the chargers in view.
+  // The operator's commands, limited to the chargers in view, and for a host user to
+  // those requested since their site was assigned (the same start as sessions).
   if (scope) commands = commands.filter((c) => byId.has(c.stationId));
+  const since = stationSinceOf(staff, stations.data);
+  commands = commands.filter((c) =>
+    afterSince(since, c.stationId, c.requestedAt),
+  );
   const stalledIds = stalledOf(sync.sessions);
   const sessions = txs
     .filter(running)
@@ -678,11 +683,16 @@ export async function loadStation(
     logIvora("live station", e);
     return { ok: false, error: describeError(e), retryAfter: retryAfter(e) };
   }
+  // A host user's history on this charger starts when its site became theirs: ended
+  // sessions by their start, cleared faults by when they opened, commands by when they
+  // were requested. Running sessions and open faults are the charger's state now, which
+  // they need to operate it.
+  const since = stationSinceOf(staff, [s]);
   try {
     [faults, locations, commands, token, free] = await Promise.all([
       d.ivora.listFaults(stationId, { limit: 20 }),
       d.ivora.listAllLocations(),
-      d.store.listCommands(staff.operatorId, { stationId, limit: 10 }),
+      d.store.listCommands(staff.operatorId, { stationId, limit: 10, since }),
       d.store.getStaffToken(staff.operatorId),
       d.store.getFreeToken(staff.operatorId),
     ]);
@@ -700,6 +710,7 @@ export async function loadStation(
       commands = await d.store.listCommands(staff.operatorId, {
         stationId,
         limit: 10,
+        since,
       });
     }
   } catch (e) {
@@ -712,10 +723,6 @@ export async function loadStation(
   const freeToken = free?.idToken ?? null;
   const stalledIds = stalledOf(sync.sessions);
   const txs = [...sync.sessions, ...ended].map(asTransaction);
-  // A host user's history on this charger starts when its site became theirs: ended
-  // sessions by their start, cleared faults by when they opened. Running sessions and
-  // open faults are the charger's state now, which they need to operate it.
-  const since = stationSinceOf(staff, [s]);
   const shown = txs.filter(
     (t) => running(t) || afterSince(since, s.id, t.started_at),
   );
