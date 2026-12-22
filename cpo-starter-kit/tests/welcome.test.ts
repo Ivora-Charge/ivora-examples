@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { readFileSync } from "node:fs";
+import { MODULES } from "@/lib/modules";
 
 // The landing page and the root layout around it, rendered as a signed-out visitor
 // sees them. They must read no session and no operator data beyond the public
@@ -86,15 +87,26 @@ describe("/welcome", () => {
 
   it("lists only the always-on sections, and says the optional ones live in Settings", () => {
     const html = render();
-    for (const t of [
+    const labels = [
       "Overview",
+      "Onboarding",
       "Chargers",
       "Live",
       "Pricing",
       "Reports",
       "Team",
-    ])
-      expect(html).toContain(`<strong>${t}</strong>`);
+      "Settings",
+    ];
+    for (const t of labels) expect(html).toContain(`<strong>${t}</strong>`);
+    expect(html.match(/<strong>/g)).toHaveLength(labels.length);
+    // Every listed section is always on: none carries an optional flag in lib/modules.ts.
+    for (const t of labels) {
+      const m = MODULES.find((x) => x.label === t);
+      expect(m, t).toBeDefined();
+      expect(m!.optional, t).toBeUndefined();
+    }
+    // The Live line does not promise remote commands, which are an optional module.
+    expect(html).not.toContain("start, stop, reset and unlock");
     // Hosts and Cards are optional modules, off by default: not listed as inside.
     expect(html).not.toContain("<strong>Hosts</strong>");
     expect(html).not.toContain("<strong>Cards</strong>");
