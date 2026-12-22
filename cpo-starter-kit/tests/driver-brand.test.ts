@@ -34,6 +34,7 @@ import {
   isUsableDriverName,
   liveDriverName,
   OPERATOR_PLACEHOLDER,
+  SHIPPED_BRAND_NAME,
   sentenceName,
 } from "@/lib/server/env";
 import {
@@ -113,8 +114,8 @@ describe("the name rules", () => {
       null,
       "",
       "   ",
-      brand.name,
-      ` ${brand.name.toUpperCase()} `,
+      SHIPPED_BRAND_NAME,
+      ` ${SHIPPED_BRAND_NAME.toUpperCase()} `,
       OPERATOR_PLACEHOLDER,
       OPERATOR_PLACEHOLDER.toLowerCase(),
     ])
@@ -127,7 +128,7 @@ describe("the name rules", () => {
     expect(liveDriverName("Profile Co", "Operator Co")).toBe("Profile Co");
     expect(liveDriverName(null, "Operator Co")).toBe("Operator Co");
     expect(liveDriverName("ampleaf", OPERATOR_PLACEHOLDER)).toBe("Env Co");
-    vi.stubEnv("OPERATOR_NAME", brand.name);
+    vi.stubEnv("OPERATOR_NAME", SHIPPED_BRAND_NAME);
     expect(liveDriverName(null, OPERATOR_PLACEHOLDER)).toBeNull();
   });
 
@@ -149,7 +150,7 @@ describe("the default name drivers see", () => {
     live();
     vi.stubEnv("OPERATOR_NAME", "");
     expect(config.driverName).toBe(DRIVER_FALLBACK_NAME);
-    vi.stubEnv("OPERATOR_NAME", brand.name);
+    vi.stubEnv("OPERATOR_NAME", SHIPPED_BRAND_NAME);
     expect(config.driverName).toBe(DRIVER_FALLBACK_NAME);
     vi.stubEnv("OPERATOR_NAME", "Lakeside Charging");
     expect(config.driverName).toBe("Lakeside Charging");
@@ -161,7 +162,7 @@ describe("the live payee gate, through the real sticker resolution", () => {
     live();
     vi.stubEnv("OPERATOR_NAME", "");
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    for (const operator of [OPERATOR_PLACEHOLDER, ` ${brand.name} `]) {
+    for (const operator of [OPERATOR_PLACEHOLDER, ` ${SHIPPED_BRAND_NAME} `]) {
       fakeDb({ profile: null, operator });
       const { d, createBill } = liveDeps();
       expect((await d.chargers.resolveCode("ABCD2345"))?.operatorName).toBe(
@@ -244,7 +245,7 @@ describe("the driver header and tab title", () => {
     });
     const html = await render();
     expect(html).toContain("<span>The site operator</span>");
-    expect(html).not.toContain(brand.name);
+    expect(html).not.toContain(SHIPPED_BRAND_NAME);
     expect(html).not.toContain(OPERATOR_PLACEHOLDER);
   });
 
@@ -270,7 +271,11 @@ describe("stickers and setup", () => {
   });
 
   it("never prefill or accept the placeholder or the brand as the business name", () => {
-    for (const n of [OPERATOR_PLACEHOLDER, "ampleaf", ` ${brand.name} `])
+    for (const n of [
+      OPERATOR_PLACEHOLDER,
+      "ampleaf",
+      ` ${SHIPPED_BRAND_NAME} `,
+    ])
       expect(operatorNameInput.safeParse(n).success).toBe(false);
     expect(operatorNameInput.parse(" bp pulse ")).toBe("bp pulse");
     const page = readFileSync("app/(staff)/setup/page.tsx", "utf8");
