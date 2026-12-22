@@ -186,7 +186,7 @@ The stronger model is an `httpOnly`, `Secure`, `SameSite` cookie that page scrip
 - The web build adds cards on Stripe's hosted page, not the PaymentSheet (which is native), and has no push notifications or QR scanner; it starts charges from a typed ID.
 - The live screen asks the server every 3 seconds while it is open.
 - Search finds places by the words of their name, street, postcode and city. Searching any address (geocoding) needs a geocoder service and is not included.
-- RFID cards still cannot charge (owner decision): the app is the only way to charge.
+- RFID cards still cannot charge: the app is the only way to charge.
 
 ## Checks
 

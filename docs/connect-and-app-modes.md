@@ -267,7 +267,7 @@ Sizes: S under a day, M one to three days, L three to five days. Order: B1, then
 
 ### Open questions
 
-1. **Neutrality.** Connect runs on the Ivora-run hosted demos within the hosted-demo limits stated at the top, and [neutrality](neutrality.md) carries the matching exception. A review should check that the `hosted` profile enforces exactly those limits.
+1. **Neutrality.** Connect would run on the Ivora-run hosted demos within the hosted-demo limits stated at the top, and [neutrality](neutrality.md) carries the matching exception. A review should check that the `hosted` profile enforces exactly those limits.
 2. Every assumption A1 to A14, to be checked against the Ivora OAuth reference.
 3. **The hosted fixed connection time.** Short-lived, set by Ivora, and never longer than the access token's lifetime (A2).
 4. The fork session limits (2 hours idle, 24 hours at most) and the install claim lifetime: to confirm.

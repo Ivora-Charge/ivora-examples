@@ -352,7 +352,7 @@ As proposed: **the mode is fixed at the start, on the payment row.**
 
 ## 12. What changes in the builds
 
-The README's builds 2 to 5 are, in that order, builds 2, 3, 4 and 5; build 1 (add a card on the web) is merged and is not affected. "The second-charge build" is the new build of A8.
+Builds 2 to 5 are those of the README; build 1 (add a card on the web) is merged and is not affected. "The second-charge build" is the new build of A8.
 
 **Build 2, guest foundations**
 
@@ -536,7 +536,7 @@ The mockups are built, checked and photographed as the [README](README.md#rebuil
 
 ## To be settled in build
 
-Seven points were left open in the text above. They are not settled in the text above; each is settled in the build named here, and where the text above differs, this list governs.
+Seven points are not settled in the text above; each is settled in the build named here, and where the text above differs, this list governs.
 
 | No. | Point                                                                                                                                                                                                                                                                    | Settled in                                                        |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
