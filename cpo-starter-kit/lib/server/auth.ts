@@ -21,7 +21,8 @@ export class AccessDeniedError extends Error {
  * labelled demo owner, or as one of the sample host users while the visitor views the
  * app as that host (the Hosts page's demo buttons). Live mode asks Supabase Auth for
  * the session's user, then reads their role, and a host user's host, sites and
- * switches, from the database (never from user metadata). Cached per request.
+ * switches, from the database (never from user metadata). A host user is signed in
+ * only while the operator's Site hosts module is on. Cached per request.
  */
 export const currentStaff = cache(async (): Promise<Staff | null> => {
   const team = getTeam();
@@ -34,8 +35,23 @@ export const currentStaff = cache(async (): Promise<Staff | null> => {
     return team.backend.staffForUser(DEMO_OWNER_ID);
   }
   const user = await team.accounts?.currentUser();
-  return user ? team.backend.staffForUser(user.id) : null;
+  const staff = user ? await team.backend.staffForUser(user.id) : null;
+  // The Site hosts module is off (its default): host logins are kept but refused, as
+  // if the user were not on the team. The demo's sample hosts above are not affected.
+  if (staff?.role === HOST_ROLE && !(await hostLoginsOn(staff.operatorId)))
+    return null;
+  return staff;
 });
+
+/**
+ * Whether the operator's Site hosts module is on. Off, or switches that can't be read
+ * with no deployment default, refuses host users.
+ */
+async function hostLoginsOn(operatorId: string): Promise<boolean> {
+  // Imported here: the modules read the signed-in user through this file.
+  const { modulesView } = await import("./modules");
+  return (await modulesView(operatorId)).switches.network;
+}
 
 /** The role check itself: null staff means not signed in. Host users never pass. */
 export function checkRole(staff: Staff | null, min: Role): Staff | null {

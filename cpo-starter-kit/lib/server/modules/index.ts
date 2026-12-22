@@ -3,6 +3,7 @@ import { cache } from "react";
 import { notFound } from "next/navigation";
 import {
   isModuleKey,
+  moduleDef,
   ownState,
   resolveSwitches,
   type ModuleKey,
@@ -119,18 +120,35 @@ export function stateOf(view: ModulesView, key: ModuleKey) {
 /**
  * Turns a module on or off (or back to the deployment's default: enabled null).
  * Owners only, checked here and again by the database function in the same statement
- * as the write. The log line has the actor's user ID, the module and on or off, never
+ * as the write. Turning on a module that states limits (ModuleDef.limits) needs the
+ * owner's confirmation that they read them. The log line has the actor's user ID, the module and on or off, never
  * an email.
  */
 export async function setModule(
   store: ModuleStore,
   actor: Staff,
-  input: { module: unknown; enabled: boolean | null; rev: unknown },
+  input: {
+    module: unknown;
+    enabled: boolean | null;
+    rev: unknown;
+    /** The owner confirmed having read the module's limits (needed to turn it on). */
+    acknowledged?: boolean;
+  },
 ): Promise<void> {
   if (actor.role === "host" || !atLeast(actor.role, "owner"))
     throw new AccessDeniedError("owner");
   if (!isModuleKey(input.module))
     throw new ModuleError("invalid", "That module does not exist.");
+  // A module with stated limits is turned on only by an owner who was shown them.
+  if (
+    input.enabled === true &&
+    moduleDef(input.module).limits &&
+    !input.acknowledged
+  )
+    throw new ModuleError(
+      "invalid",
+      `Read the limits of ${moduleDef(input.module).label} on its card and tick the box before turning it on.`,
+    );
   const rev = Number(input.rev);
   if (!Number.isInteger(rev) || rev < 0)
     throw new ModuleError("stale", "Reload the page and try again.");

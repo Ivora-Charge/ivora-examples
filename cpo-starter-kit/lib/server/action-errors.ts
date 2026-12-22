@@ -6,6 +6,7 @@ import { ChargerError } from "./chargers/types";
 import { FleetError } from "./fleet/types";
 import { HostError } from "./hosts/types";
 import { LiveError } from "./live/types";
+import { ModuleError } from "./modules/types";
 import { NetworkError } from "./network/types";
 import { describeError, IvoraError } from "./ivora";
 import { OnboardingError } from "./onboarding/types";
@@ -40,6 +41,7 @@ export function actionError(e: unknown, what: string): ActionState {
     e instanceof LiveError ||
     e instanceof NetworkError ||
     e instanceof HostError ||
+    e instanceof ModuleError ||
     e instanceof AccessDeniedError
   )
     return { error: e.message };

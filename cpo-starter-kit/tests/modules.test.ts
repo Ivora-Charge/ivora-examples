@@ -244,6 +244,54 @@ describe("setModule", () => {
   });
 });
 
+describe("turning on a module that states limits", () => {
+  const store = () => ({
+    mode: "demo" as const,
+    rows: vi.fn(),
+    allRows: vi.fn(),
+    set: vi.fn(async () => {}),
+  });
+  const on = (module: ModuleKey, acknowledged?: boolean) => ({
+    module,
+    enabled: true,
+    rev: 0,
+    acknowledged,
+  });
+
+  it("Site hosts is off unless someone turned it on, and says what host users can't see", () => {
+    expect(resolveSwitches({}, {}).network).toBe(false);
+    const limits = MODULE_DEFS.find((d) => d.key === "network")?.limits ?? "";
+    for (const text of [
+      "only what the kit can attribute",
+      "RFID and roaming sessions at a site without a key",
+      "still running from before the site was theirs",
+      "cleared faults",
+      "Operator staff always see everything",
+    ])
+      expect(limits).toContain(text);
+  });
+
+  it("refuses Site hosts until the owner confirms having read its limits", async () => {
+    const s = store();
+    for (const ack of [undefined, false])
+      await expect(
+        setModule(s, staff("owner"), on("network", ack)),
+      ).rejects.toMatchObject({
+        code: "invalid",
+        message: expect.stringContaining("limits of Site hosts"),
+      });
+    expect(s.set).not.toHaveBeenCalled();
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    await setModule(s, staff("owner"), on("network", true));
+    expect(s.set).toHaveBeenCalledTimes(1);
+    // Turning it off, and a module without stated limits, need no confirmation.
+    await setModule(s, staff("owner"), { ...on("network"), enabled: false });
+    await setModule(s, staff("owner"), on("fleet"));
+    expect(s.set).toHaveBeenCalledTimes(3);
+    vi.restoreAllMocks();
+  });
+});
+
 describe("modulesView", () => {
   const rows = (...r: [ModuleKey, boolean][]) =>
     r.map(([module, enabled]) => ({
@@ -332,6 +380,22 @@ describe("Settings → Modules", () => {
     expect(out).toContain("MODULE_FIRMWARE is not on or off");
     // Host payouts is wanted but Site hosts is off.
     expect(out).toContain("Off because Site hosts is off");
+    // Site hosts is off: its card states the limits, and the form asks the owner to
+    // confirm them before it is turned on (in demo mode too: the same component).
+    expect(out).toContain("<dt>Limits</dt>");
+    expect(out).toContain("RFID and roaming sessions at a site without a key");
+    expect(out).toContain("I have read the limits of Site hosts above");
+    expect(out.match(/name="acknowledged"/g)).toHaveLength(1);
+    // Once it is on there is nothing left to confirm.
+    const on = renderToStaticMarkup(
+      h(ModulesBody, {
+        canEdit: true,
+        demo: true,
+        view: view(["network", true, "owner"]),
+      }),
+    );
+    expect(on).toContain("<dt>Limits</dt>");
+    expect(on).not.toContain('name="acknowledged"');
   });
 
   it("shows a manager the same facts and no way to change them", () => {
