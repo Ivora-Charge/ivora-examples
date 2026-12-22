@@ -122,6 +122,12 @@ function fakeIvora() {
       status: "active",
       charges_enabled: true,
     })),
+    // Company details push the driver pages' branding (name, support links).
+    putBranding: vi.fn(async (b: object) => ({
+      ...b,
+      logo_url: null,
+      is_default: false,
+    })),
     listReturnDomains: vi.fn(async () => []),
     createBill: vi.fn(async () => ({
       id: BILL,
