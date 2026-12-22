@@ -65,13 +65,18 @@ describe("/welcome", () => {
     expect(touched).not.toHaveBeenCalled();
   });
 
-  it("says what the app is, with one sign-in action and three plain cards", () => {
+  it("says what the app is: headline, Overview picture, three steps, who and what", () => {
     const html = render();
-    expect(html).toContain("Run your chargers without a developer.");
+    expect(html).toContain("The back office for your charging network");
+    expect(html).not.toContain("without a developer");
     expect(html.match(/>Sign in</g)).toHaveLength(2); // header and hero: the same link
-    for (const t of ["Chargers", "Pricing", "Reports"])
-      expect(html).toContain(`<h2>${t}</h2>`);
-    expect(html).toContain("Sample data");
+    expect(html).toContain("Figures are illustrative"); // the picture says its figures are invented
+    expect(html).toContain("Three steps from fork to first payment");
+    expect(html).toContain("Who it is for");
+    expect(html).toContain("What is inside");
+    for (const t of ["Set up in an afternoon", "Run your chargers", "Get paid"])
+      expect(html).toContain(t);
+    expect(html).toContain("<dt>Drivers</dt>");
     expect(html).not.toContain("RFID cards");
   });
 });
