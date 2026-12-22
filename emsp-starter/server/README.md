@@ -20,7 +20,7 @@ The Next.js server of the eMSP Starter: OCPI 2.2.1 eMSP endpoints, the REST API 
 - **Commands:** START_SESSION and STOP_SESSION for a driver, sent to the location's CPO once a payment hold succeeds, one command per app request, with the CommandResponse and the CommandResult on our response_url. See [Commands](#commands-start_session-and-stop_session).
 - **Sessions and CDRs:** received on our Receiver interfaces (session PUT and PATCH, in any order; CDR POST) and pulled from each CPO's Sender interfaces, linked to the driver's start command and token, with internal events and reconciliation data per peer and day. CDRs are immutable. See [Sessions and CDRs](#sessions-and-cdrs).
 - **Driver accounts:** passwordless sign-in (Supabase Auth, an email code or link) from the app and the web, an account and app token at the first sign-in, rate limited. See [Driver accounts and sign-in](#driver-accounts-and-sign-in).
-- **Payments:** saved cards on the network's own Stripe account, a card hold before every app start, capture from the session's CDR, release, refunds, admin review, optional incremental authorization, email receipts and a signed webhook. See [Payments](#payments). **The owner merges changes here.**
+- **Payments:** saved cards on the network's own Stripe account, a card hold before every app start, capture from the session's CDR, release, refunds, admin review, optional incremental authorization, email receipts and a signed webhook. See [Payments](#payments). **Review changes here with extra care.**
 - **Live data:** an optional, read-only live-data adapter per CPO peer for what OCPI lacks, such as state of charge. The null adapter is the default; an Ivora API adapter is included. See [Live data](#live-data-state-of-charge).
 - **Admin sign-in** (`/admin/sign-in`): the same passwordless sign-in for users in the admin role table (`emsp_admins`). `ADMIN_SECRET` still works while it is set: the sign-in page asks for it once and exchanges it for an hour's session cookie.
 - **Driver app API:** the hold before a start, the charge in progress with its session and live data, history, receipts from the CDR (emailed again on request), push notifications, favourites and problem reports. See [Driver API](#driver-api). Demo mode plays the mock CPO's side of a charge ([Demo charging](#demo-charging)).
@@ -275,7 +275,7 @@ The token's own status comes first, then the driver's standing. A **guest token*
 
 ## Commands: START_SESSION and STOP_SESSION
 
-`lib/commands/` sends OCPI 2.2.1 commands to the CPO a driver charges with, and takes the results back. These are **charger commands**: the owner merges changes here.
+`lib/commands/` sends OCPI 2.2.1 commands to the CPO a driver charges with, and takes the results back. These are **charger commands**: review these changes with extra care.
 
 **Start** (`startSession`): the driver, the app's request ID, the app's location ID, and optionally the EVSE `uid` and connector `id` (the connector needs its EVSE; an EVSE with `START_SESSION_CONNECTOR_ID_REQUIRED` needs a connector). The location must be a published location of a registered peer, the EVSE not `REMOVED`, and the driver's app token active. Then, in order:
 
@@ -549,7 +549,7 @@ In demo mode the server plays the mock CPO's side of a charge (`lib/driver-app/d
 
 ## Payments
 
-`lib/payments/`. **Money: the owner merges changes here.** Payments run on the network's **own Stripe account** (`STRIPE_SECRET_KEY`), over Stripe's REST API through `outboundFetch` (no SDK), so demo mode can never reach Stripe.
+`lib/payments/`. **Money: review these changes with extra care.** Payments run on the network's **own Stripe account** (`STRIPE_SECRET_KEY`), over Stripe's REST API through `outboundFetch` (no SDK), so demo mode can never reach Stripe.
 
 **Saved cards.** Stripe holds the cards; we never see or store card data. Each driver gets one Stripe Customer (made at their first card setup, with the idempotency key `emsp:driver:<id>:customer`), the app saves cards with Stripe's **PaymentSheet** from a SetupIntent (`usage: off_session`), and the driver chooses the default card in the app (`PUT /api/v1/cards/default`, checked to be their own). We keep the Customer and default card IDs only. The `setup_intent.succeeded` webhook makes a new card the default when the driver has none.
 

@@ -1,12 +1,12 @@
 # Guest charging, Amendment 1: the guest token and settlement modes
 
-An amendment to the [guest charging design](README.md). It records one decision the owner has made (the guest token) and proposes the rules for another (how a guest charge that costs more than its hold is settled).
+An amendment to the [guest charging design](README.md). It records one decision (the guest token) and sets out the rules for another (how a guest charge that costs more than its hold is settled).
 
-**Status: design only, waiting for the owner.** Nothing here is built: no page, route, migration or test uses these files. It is money code, so the owner accepts this amendment, and the owner merges every build. No build starts before that. Sample data only; every name, price and ID is invented.
+**Status: accepted amendment, built in the builds listed under [What changes in the builds](#12-what-changes-in-the-builds).** The mockup files are still only drawings. It is money code, so review changes to it with extra care. Sample data only; every name, price and ID is invented.
 
 Mockups: [what the guest sees](modes.html) and [the admin setting](settings.html), listed with the others in [`index.html`](index.html). Pictures are [at the end](#screens).
 
-Contents: [Summary](#summary) · [Decisions](#decisions-for-the-owner) · [Guest token](#1-the-guest-token) · [The three modes](#2-the-three-settlement-modes) · [Session limit](#3-the-session-limit) · [What the guest agrees to](#4-what-the-guest-sees-and-agrees-to) · [Stripe](#5-stripe-objects-and-what-is-stored) · [When things go wrong](#6-when-things-go-wrong) · [Card blocks](#7-automatic-card-blocks-decision-12) · [Running cost](#8-hubs-that-do-not-report-the-running-cost) · [Settings](#9-the-settings-screen) · [Default mode](#10-the-default-mode) · [Changing the mode](#11-changing-the-mode) · [Builds and migration](#12-what-changes-in-the-builds) · [To verify](#13-to-verify-before-the-builds) · [Screens](#screens) · [To be settled in build](#to-be-settled-in-build)
+Contents: [Summary](#summary) · [Decisions](#decisions) · [Guest token](#1-the-guest-token) · [The three modes](#2-the-three-settlement-modes) · [Session limit](#3-the-session-limit) · [What the guest agrees to](#4-what-the-guest-sees-and-agrees-to) · [Stripe](#5-stripe-objects-and-what-is-stored) · [When things go wrong](#6-when-things-go-wrong) · [Card blocks](#7-automatic-card-blocks-decision-12) · [Running cost](#8-hubs-that-do-not-report-the-running-cost) · [Settings](#9-the-settings-screen) · [Default mode](#10-the-default-mode) · [Changing the mode](#11-changing-the-mode) · [Builds and migration](#12-what-changes-in-the-builds) · [To verify](#13-to-verify-before-the-builds) · [Screens](#screens) · [To be settled in build](#to-be-settled-in-build)
 
 ## Summary
 
@@ -23,7 +23,7 @@ Contents: [Summary](#summary) · [Decisions](#decisions-for-the-owner) · [Guest
 
 Everything the accepted design says that this amendment does not mention stays as it is: the guest principal, the two-step start, one START_SESSION, capture only from the start's own CDR, the limits, the link, retention, and guest charging off by default.
 
-## Decisions for the owner
+## Decisions
 
 | #   | Decision                                                                                      | Recommendation                                                                                                                                                                                                                    | Alternative, and its cost                                                                                                                                                                                                                                 |
 | --- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -34,14 +34,14 @@ Everything the accepted design says that this amendment does not mention stays a
 | A5  | A bill that arrives after the hold expired                                                    | As today in every mode: nothing is charged, review `hold_expired`                                                                                                                                                                 | In Charge the rest, charge the whole bill off-session: collects more, and goes beyond what the guest agreed to.                                                                                                                                           |
 | A6  | Refund across two charges                                                                     | The admin gives one amount; the second charge is refunded first, then the captured hold                                                                                                                                           | The admin picks the charge: more control, one more way to get it wrong.                                                                                                                                                                                   |
 | A7  | Stop at the hold at an operator that reports no running cost                                  | **(i)** Stop at 90% of the hold from the server's estimate. The operator bears only what the estimate misses. In both options no card is blocked for such a session. See [section 8](#8-hubs-that-do-not-report-the-running-cost) | **(ii)** Refuse guest starts at operators with no reported cost in 30 days: nothing borne there, and fewer chargers for guests. **Neither:** the operator bears about 2 times the hold a session at the default limit (4 times at a limit of 5, 9 at 10). |
-| A8  | The second charge as its own build                                                            | Yes: one more pull request, SQD-182, after SQD-170, merged before guest charging is switched on. Until it is merged, Charge the rest cannot be saved or used                                                                      | Fold it into SQD-170: one ticket fewer, a larger money review.                                                                                                                                                                                            |
+| A8  | The second charge as its own build                                                            | Yes: one more pull request, the second-charge build, after build 3, merged before guest charging is switched on. Until it is merged, Charge the rest cannot be saved or used                                                      | Fold it into build 3: one build fewer, a larger money review.                                                                                                                                                                                             |
 | A9  | A guest hold different from the account hold                                                  | No change to decision 5 now. Settings shows how many guest charges cost more than the hold; resize with that data                                                                                                                 | A separate guest list now: fewer second charges from day one, more refused cards, one more setting.                                                                                                                                                       |
 | A10 | Block a card whose bank wanted the customer for the second charge (`authentication_required`) | **Do not block.** The card did not refuse to pay: the bank asked for a step nobody was there to take. The rest is still a shortfall and is reviewed                                                                               | Block it like a decline: fewer repeats from the same card, and a guest who did nothing wrong is locked out until an admin lifts it.                                                                                                                       |
 | A11 | Largest session limit                                                                         | **5** times the hold. With a €25.00 hold that is €125.00, above a full charge of any car; a larger limit only raises what a guest can be charged and what the operator can bear                                                   | 10, as first proposed: room for unusual prices, and up to 9 times the hold at stake in one session.                                                                                                                                                       |
 
 ## 1. The guest token
 
-**Decided by the owner on 1 December 2026.** Decision 4 and the [Token type](README.md#token-type) section of the README are updated to match.
+**Decided on 1 December 2026.** Decision 4 and the [Token type](README.md#token-type) section of the README are updated to match.
 
 **Changed for roaming hub peers by [Amendment 1a](AMENDMENT-1a.md)** (decision 4): there the token is pushed to the hub before START_SESSION. Where this section differs from it, Amendment 1a governs.
 
@@ -249,15 +249,15 @@ One rule covers the saved card: it is deleted as soon as the payment can take no
 
 Decision 12 stays, read per mode: **a card is blocked from guest charging when it leaves unpaid what its mode meant to collect, or when it disputes.**
 
-| Event                                                          | Stop at the hold                                                                    | Charge the rest                          | Cover the rest               |
-| -------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------- | ---------------------------- |
-| A bill above the hold, in a session that reported its cost     | Blocks, as accepted                                                                 | No: it is the normal case                | No: the operator accepted it |
-| A bill above the hold, in a session that reported no cost      | **Never blocks** (A7): the guest could not have known, and neither could the server | No                                       | No                           |
-| The bank declined the second charge                            | n/a                                                                                 | Blocks                                   | n/a                          |
-| The bank wanted the customer for the second charge             | n/a                                                                                 | Does not block (A10, the owner's choice) | n/a                          |
-| The second charge was not made or not answered by the deadline | n/a                                                                                 | No: not the card's doing                 | n/a                          |
-| A rest too small to charge, or a bill above the limit          | n/a                                                                                 | No: not the card's doing                 | n/a                          |
-| A dispute of any charge                                        | Blocks                                                                              | Blocks                                   | Blocks                       |
+| Event                                                          | Stop at the hold                                                                    | Charge the rest                       | Cover the rest               |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------- | ---------------------------- |
+| A bill above the hold, in a session that reported its cost     | Blocks, as accepted                                                                 | No: it is the normal case             | No: the operator accepted it |
+| A bill above the hold, in a session that reported no cost      | **Never blocks** (A7): the guest could not have known, and neither could the server | No                                    | No                           |
+| The bank declined the second charge                            | n/a                                                                                 | Blocks                                | n/a                          |
+| The bank wanted the customer for the second charge             | n/a                                                                                 | Does not block (A10, the chosen rule) | n/a                          |
+| The second charge was not made or not answered by the deadline | n/a                                                                                 | No: not the card's doing              | n/a                          |
+| A rest too small to charge, or a bill above the limit          | n/a                                                                                 | No: not the card's doing              | n/a                          |
+| A dispute of any charge                                        | Blocks                                                                              | Blocks                                | Blocks                       |
 
 Blocks are by the card's fingerprint hash, lifted by an admin, as in the README. Accounts are not affected.
 
@@ -281,7 +281,7 @@ Explaining this in Settings is not enough. If nothing is done, such a session ru
 - the guest's card would be blocked for a bill above the hold, though the guest did nothing wrong;
 - one account session that reported a cost, at any operator, would have been enough to make the mode available for every operator.
 
-So the owner chooses one of two rules. **In both, a card is never blocked for a session that reported no cost** (shortfall `above_hold_unreported`).
+So there are two possible rules. **In both, a card is never blocked for a session that reported no cost** (shortfall `above_hold_unreported`).
 
 |                               | (i) Stop on the estimate. **Recommended**                                                                                                                                                                                   | (ii) Refuse the start                                                                                                                                                                                  |
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -336,7 +336,7 @@ The proposal put to this design was Charge the rest as the default, with a hold 
 
 **Reservation 1: it is the largest addition to the accepted design.** The accepted design's promise was "Your card is not saved". This mode saves one, until the charge is settled and at most 7 days, and charges it with nobody present. That brings a Customer (which on the web also holds the guest's email, name and billing country or postal code until it is deleted), a second PaymentIntent, a deletion duty, split refunds, two possible disputes for one session, an agreement whose wording matters, and a second line on the guest's bank statement that some will not recognise. It deserves its own review, hence A8.
 
-**Reservation 2: sizing the hold is not settled by this amendment.** A second charge costs the operator a second card fee and is the likeliest thing a guest disputes, so it should be the exception. But the hold is `HOLD_AMOUNTS`, shared with accounts by decision 5, and a larger hold is refused by more cards. Decision 5 should not be changed on a guess. Settings shows the share of guest charges above the hold; an operator, or a later ticket for a separate guest hold, can act on real numbers (A9).
+**Reservation 2: sizing the hold is not settled by this amendment.** A second charge costs the operator a second card fee and is the likeliest thing a guest disputes, so it should be the exception. But the hold is `HOLD_AMOUNTS`, shared with accounts by decision 5, and a larger hold is refused by more cards. Decision 5 should not be changed on a guess. Settings shows the share of guest charges above the hold; an operator, or a later change for a separate guest hold, can act on real numbers (A9).
 
 **Where Stop at the hold is the better choice:** a network whose operators all report the running cost, and that prefers holding no card and no Customer over full charges. It is the mode with the least data and the simplest promise.
 
@@ -352,21 +352,21 @@ As proposed: **the mode is fixed at the start, on the payment row.**
 
 ## 12. What changes in the builds
 
-The README's builds 2 to 5 are taken to be SQD-169 to SQD-172, in that order; build 1 (add a card on the web) is merged and is not affected. If the tickets are cut differently, the items move with their subject. "The second-charge build" is the new build of A8; its ticket is SQD-182.
+The README's builds 2 to 5 are, in that order, builds 2, 3, 4 and 5; build 1 (add a card on the web) is merged and is not affected. "The second-charge build" is the new build of A8.
 
-**SQD-169, guest foundations**
+**Build 2, guest foundations**
 
 - No longer waits for the hub's answers.
 - Token: `AD_HOC_USER` as decided, not pushed, not listed; the fail-closed authorization rule. No "push before start".
 - The migration below, in full.
 - The settings store: read, and save by compare-and-set with its audit row.
 - Recording whether a session reported a cost before its end.
-- Retention as the README has it. This build saves no card and makes no Customer, so it has none to delete: that comes with SQD-170, which makes them.
+- Retention as the README has it. This build saves no card and makes no Customer, so it has none to delete: that comes with build 3, which makes them.
 
-**SQD-170, guest start and payment**
+**Build 3, guest start and payment**
 
 - The start reads the setting, refuses when none is saved, writes the mode and limit on the payment, and refuses `settings_changed`.
-- **Charge the rest is locked until the second-charge build is merged.** The server has one constant that says whether the second charge is built; SQD-170 ships it as "no", and only the second-charge build changes it. While it is "no":
+- **Charge the rest is locked until the second-charge build is merged.** The server has one constant that says whether the second charge is built; build 3 ships it as "no", and only the second-charge build changes it. While it is "no":
   - the Settings save refuses `charge_rest` with `mode_not_available`, and the screen shows the option as not available;
   - a guest start refuses, and creates nothing, if the saved mode is `charge_rest` all the same (a row written by hand, or by a newer version before a rollback);
   - so no card is saved and no agreement is taken from a real guest before the charge it is for can be made. Nothing is preselected in Settings during that time; the other two modes can be saved.
@@ -385,7 +385,7 @@ The README's builds 2 to 5 are taken to be SQD-169 to SQD-172, in that order; bu
   - the limit's bounds are refused outside 2 to 5 by the save and by the database;
   - all payment tests.
 
-**The second-charge build, SQD-182, after SQD-170 (A8)**
+**The second-charge build, after build 3 (A8)**
 
 - Unlocks Charge the rest: the constant becomes "yes", and Settings preselects the mode where none is saved.
 - The reserved row, the off-session PaymentIntent, its outcomes, the webhook lookup by `kind: rest`, the unknown-outcome retry, the cancel of a failed PaymentIntent, the end at the deadline, deleting the card after them.
@@ -400,16 +400,16 @@ The README's builds 2 to 5 are taken to be SQD-169 to SQD-172, in that order; bu
   - a refund larger than the second charge; a refund while one charge is disputed takes only from the other; a dispute of each charge;
   - a credit or second CDR after the second charge moves no money and sets `credit_cdr` or `second_cdr`.
 - Stripe is mocked in tests; the list in [section 13](#13-to-verify-before-the-builds) is run by hand in test mode.
-- If A8 is refused, all of this is part of SQD-170 and the lock is not needed.
+- If A8 is refused, all of this is part of build 3 and the lock is not needed.
 
-**SQD-171, after the start, server side**
+**Build 4, after the start, server side**
 
 - Session and receipt answers carry the mode, the limit, both charges, the shortfall's guest-facing wording, and whether the cost shown is reported or an estimate.
 - Stop reason `session_limit_reached`.
 - Admin: Settings (the screen and its action, with what the limit puts at stake), shortfall and second charge on a payment with the two parts of a split shortfall, the "Borne by you" filter and total, reconciliation columns, the split refund that skips a disputed charge, Health entries for a session that did not stop, a saved card that outlived its deadline, and Stop at the hold without reports.
 - Receipt email: two charges, or the rest not charged.
 
-**SQD-172, driver app**
+**Build 5, driver app**
 
 - The confirm screen by mode, with the agreement box; the reload on `settings_changed`.
 - The charge's page above the hold, the estimate label, the stop at the limit.
@@ -419,7 +419,7 @@ The README's builds 2 to 5 are taken to be SQD-169 to SQD-172, in that order; bu
 
 ### The migration
 
-Planned for SQD-169: one file, additive, service-only (row level security on, every right revoked, then granted to `service_role` only), named like the others. The README's line "`emsp_payments` is unchanged" no longer holds: it gains columns, all null for account payments. Amounts are `bigint` minor units, as in `emsp_payments`.
+Planned for build 2: one file, additive, service-only (row level security on, every right revoked, then granted to `service_role` only), named like the others. The README's line "`emsp_payments` is unchanged" no longer holds: it gains columns, all null for account payments. Amounts are `bigint` minor units, as in `emsp_payments`.
 
 **`emsp_guest_settings`** (new; one row; `select`, `insert`, `update`)
 
@@ -496,7 +496,7 @@ Table rules added with them:
 
 ## 13. To verify before the builds
 
-In Stripe test mode, by the owner or with the owner's keys, never in tests:
+In Stripe test mode, by a maintainer with their own keys, never in tests:
 
 - Checkout in payment mode accepts manual capture together with `setup_future_usage: off_session` and `customer_creation: always`; the card is attached when the hold exists, before any capture.
 - The words of Checkout's own notice about saving, next to our message, and that the Markdown link to the terms in `custom_text` shows as a link.
@@ -536,14 +536,14 @@ The mockups are built, checked and photographed as the [README](README.md#rebuil
 
 ## To be settled in build
 
-The second review of this amendment left seven points open. They are not settled in the text above; each is settled in the build named here, and where the text above differs, this list governs. The second-charge build is SQD-182.
+Seven points were left open in the text above. They are not settled in the text above; each is settled in the build named here, and where the text above differs, this list governs.
 
-| No. | Point                                                                                                                                                                                                                                                                    | Settled in                                        |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
-| N1  | **Money correctness; a test is required.** `emsp_payment_reserve_refund` and `emsp_payment_settle_refund` must filter by charge, so that the refunds of the hold's charge and of the second charge are reserved and summed apart. The migration replaces both functions. | SQD-169 (the migration); the tests are in SQD-182 |
-| N2  | At [the deadline](#the-deadline) the saved card is always deleted. A cancel of the second charge that got no answer does not keep the card; it is retried afterwards.                                                                                                    | SQD-182                                           |
-| N3  | **Money correctness; a test is required.** A `payment_intent.succeeded` that arrives late, after the row was set `failed` at the deadline, is recorded as received, with review reason `rest_late_success`. It is never charged twice and never refunded automatically.  | SQD-182                                           |
-| N4  | With Charge the rest locked and option (i) of A7, a new deployment can save Stop at the hold from its first charge.                                                                                                                                                      | SQD-170                                           |
-| N5  | A dispute before the second charge is sent skips the second charge, with shortfall `rest_skipped_dispute`, and the card is deleted at once.                                                                                                                              | SQD-182                                           |
-| N6  | **H** is the payment's `hold_amount`. The wording about the live cost follows the choice made in A7.                                                                                                                                                                     | SQD-170                                           |
-| N7  | A mockup and a test for the locked state of Settings, "Not available in this version".                                                                                                                                                                                   | SQD-171                                           |
+| No. | Point                                                                                                                                                                                                                                                                    | Settled in                                                        |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| N1  | **Money correctness; a test is required.** `emsp_payment_reserve_refund` and `emsp_payment_settle_refund` must filter by charge, so that the refunds of the hold's charge and of the second charge are reserved and summed apart. The migration replaces both functions. | build 2 (the migration); the tests are in the second-charge build |
+| N2  | At [the deadline](#the-deadline) the saved card is always deleted. A cancel of the second charge that got no answer does not keep the card; it is retried afterwards.                                                                                                    | the second-charge build                                           |
+| N3  | **Money correctness; a test is required.** A `payment_intent.succeeded` that arrives late, after the row was set `failed` at the deadline, is recorded as received, with review reason `rest_late_success`. It is never charged twice and never refunded automatically.  | the second-charge build                                           |
+| N4  | With Charge the rest locked and option (i) of A7, a new deployment can save Stop at the hold from its first charge.                                                                                                                                                      | build 3                                                           |
+| N5  | A dispute before the second charge is sent skips the second charge, with shortfall `rest_skipped_dispute`, and the card is deleted at once.                                                                                                                              | the second-charge build                                           |
+| N6  | **H** is the payment's `hold_amount`. The wording about the live cost follows the choice made in A7.                                                                                                                                                                     | build 3                                                           |
+| N7  | A mockup and a test for the locked state of Settings, "Not available in this version".                                                                                                                                                                                   | build 4                                                           |
