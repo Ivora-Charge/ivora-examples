@@ -1,13 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
+import { ownLoginQuota } from "./client";
 
 // Loading the main pages logs no 404 in the browser console. The headless
 // shell never asks for a tab icon, so this runs the full Chromium build, which
 // fetches /favicon.ico (or the declared icon) like a desktop browser does.
-test.use({
-  channel: "chromium",
-  // A separate login quota from store.spec.ts and a11y.spec.ts.
-  extraHTTPHeaders: { "x-forwarded-for": "192.0.2.12" },
-});
+test.use({ channel: "chromium" });
+// Each test signs in as its own client (see client.ts).
+ownLoginQuota();
 
 /** Records every 404, whether Playwright sees the response or only the console does. */
 function record404s(page: Page) {

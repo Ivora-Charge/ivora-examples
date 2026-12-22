@@ -1,15 +1,13 @@
 import { expect, test } from "@playwright/test";
+import { ownLoginQuota } from "./client";
 
 // The cashier console on a phone, in demo mode: the chargers stack in one
 // column, so tapping one must bring its panel into view and move focus to it.
 // No credentials, and no request leaves the machine.
 
-// Logins are rate-limited per client, and store.spec.ts and a11y.spec.ts use
-// their own quotas. Sign in here as a separate client.
-test.use({
-  viewport: { width: 390, height: 844 },
-  extraHTTPHeaders: { "x-forwarded-for": "192.0.2.12" },
-});
+// Each test signs in as its own client (see client.ts).
+ownLoginQuota();
+test.use({ viewport: { width: 390, height: 844 } });
 
 test("tapping a charger opens its panel in view, with focus", async ({
   page,

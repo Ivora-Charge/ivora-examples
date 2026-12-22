@@ -1,7 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
+import { ownLoginQuota } from "./client";
 
 // The demo end to end in a phone-sized browser, with no credentials. Set
 // SCREENSHOTS=1 to refresh the README images in docs/.
+
+// Each test signs in as its own client (see client.ts).
+ownLoginQuota();
 
 const shot = async (page: Page, name: string) => {
   if (process.env.SCREENSHOTS)
@@ -80,15 +84,23 @@ test("driver: a slow poll that was in flight at Stop cannot undo the receipt", a
 }) => {
   // Every status poll answers 2.5 s late, so polls sent before the tap land
   // after the stop response. A stale one must not bring "Charging" back.
+  // The test waits until every poll sent before the tap has been answered, so
+  // it always sees the last stale one land, however the timing falls.
   let tapped = false;
-  let staleLanded: () => void = () => {};
-  const stale = new Promise<void>((resolve) => (staleLanded = resolve));
+  let pendingBeforeTap = 0;
+  let allLanded: () => void = () => {};
+  const stale = new Promise<void>((resolve) => (allLanded = resolve));
+  const settled = () => {
+    if (tapped && pendingBeforeTap === 0) allLanded();
+  };
   await page.route(/\/api\/sessions\/[^/]+$/, async (route) => {
     const sentBeforeTap = !tapped;
+    if (sentBeforeTap) pendingBeforeTap += 1;
     const response = await route.fetch();
     await new Promise((resolve) => setTimeout(resolve, 2_500));
     await route.fulfill({ response }).catch(() => {});
-    if (sentBeforeTap && tapped) staleLanded();
+    if (sentBeforeTap) pendingBeforeTap -= 1;
+    settled();
   });
 
   await page.goto("/c/DEMO-1/2");
@@ -97,6 +109,7 @@ test("driver: a slow poll that was in flight at Stop cannot undo the receipt", a
     timeout: 15_000,
   });
   tapped = true;
+  settled();
   await page.getByRole("button", { name: "Stop charging" }).click();
   await expect(page.getByRole("heading", { name: "Receipt" })).toBeVisible();
 
