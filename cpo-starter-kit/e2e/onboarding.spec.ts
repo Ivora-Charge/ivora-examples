@@ -159,10 +159,15 @@ test("demo: the setup wizard takes company, brand and Stripe end to end", async 
   expect(order[1]).toBeLessThan(order[2]);
   await page.locator("details.setup > summary").click();
   await expect(checklist(page)).toBeVisible();
-  for (const label of ["Company details", "Brand", "Stripe ready"])
+  for (const label of [
+    "Company details",
+    "Name drivers pay",
+    "Brand",
+    "Stripe ready",
+  ])
     await expect(checkItem(page, label)).toContainText("Done");
   // The sample chargers already have sample tariffs, so every step is done.
-  await expect(page.getByText("5 of 5 done")).toBeVisible();
+  await expect(page.getByText("6 of 6 done")).toBeVisible();
 });
 
 test("demo: settings show every step and refuse a logo that isn't an image", async ({

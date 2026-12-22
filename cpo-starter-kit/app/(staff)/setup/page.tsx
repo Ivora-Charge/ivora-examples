@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { config, isDemo } from "@/lib/server/env";
+import { isDemo, liveDriverName } from "@/lib/server/env";
 import { getTeam } from "@/lib/server/team";
 import { SetupForm } from "./form";
 
@@ -58,7 +58,8 @@ export default async function Page() {
           deployment&apos;s environment variables. After this, everyone joins by
           invite.
         </p>
-        <SetupForm operatorName={config.operatorName} />
+        {/* A usable OPERATOR_NAME only: never the placeholder or the template brand. */}
+        <SetupForm operatorName={liveDriverName() ?? ""} />
       </section>
     </>
   );

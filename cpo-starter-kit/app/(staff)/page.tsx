@@ -3,7 +3,7 @@ import { cookies } from "next/headers";
 import { modulesFor } from "@/lib/modules";
 import { atLeast } from "@/lib/roles";
 import { requireNetworkReader } from "@/lib/server/auth";
-import { config } from "@/lib/server/env";
+import { config, isDemo, liveDriverName } from "@/lib/server/env";
 import { currentModules } from "@/lib/server/modules";
 import {
   getOnboarding,
@@ -58,6 +58,10 @@ async function Content() {
       stripe,
       r.ok ? r.overview.chargers : null,
       prices,
+      // The name drivers pay, as checkout resolves it (demo: the kit's brand).
+      isDemo()
+        ? config.driverName
+        : liveDriverName(o.profile.name, me.operatorName),
     );
   }
   // Until setup is done (or hidden) the checklist leads; after that the key numbers

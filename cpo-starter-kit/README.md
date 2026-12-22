@@ -47,7 +47,7 @@ Copy `.env.example` to `.env.local` and fill it in. Live mode needs **both** Ivo
 | `IVORA_API_KEY`               | Tenant-scoped Ivora API key. Server-side only. Required for live mode.                                                                                                                                                                                                       |
 | `IVORA_TENANT_ID`             | Numeric tenant (project) ID, part of every API path. Required for live mode.                                                                                                                                                                                                 |
 | `IVORA_API_URL`               | Optional; defaults to `https://api.ivoracharge.com`. An empty value counts as unset.                                                                                                                                                                                         |
-| `OPERATOR_NAME`               | Your business name, shown in the header, page titles and emails (default "Your charging network" for staff; drivers see the brand name until it is set).                                                                                                                     |
+| `OPERATOR_NAME`               | Your business name, shown in the staff header, page titles and emails (default "Your charging network"). Drivers see your saved company name first; see [The name drivers pay](#the-name-drivers-pay).                                                                       |
 | `DEMO_MODE`                   | Set to `true` (or `1`, `yes`, `on`) to force demo mode even when credentials are set (for example on a public demo instance).                                                                                                                                                |
 | `IVORA_DASHBOARD_URL`         | Optional; your Ivora dashboard, where Stripe is connected. Defaults to `https://platform.ivoracharge.com`.                                                                                                                                                                   |
 | `IVORA_DASHBOARD_STRIPE_PATH` | Optional; a path on that dashboard that opens the project's payment settings, if it has one, for example `/projects/{tenant_id}/settings` (`{tenant_id}` is filled in). Without it, the link opens the dashboard home.                                                       |
@@ -151,6 +151,12 @@ Screenshots of the main screens in light and dark, desktop and phone, are in `do
 | Phone, light                                                       | Phone, dark                                                      | Phone, light                                              | Phone, dark                                             |
 | ------------------------------------------------------------------ | ---------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------- |
 | ![Driver sticker page, light](docs/screens/driver-phone-light.png) | ![Driver sticker page, dark](docs/screens/driver-phone-dark.png) | ![Chargers, light](docs/screens/chargers-phone-light.png) | ![Chargers, dark](docs/screens/chargers-phone-dark.png) |
+
+### The name drivers pay
+
+Drivers see one name as who they pay: in the driver header and tab title, in the charge page's messages, and on the printed QR stickers. In live mode it is your saved company name (Onboarding → Company details), else the business name given at Setup, else `OPERATOR_NAME`. It is never the kit's brand name (Ampleaf) or the staff placeholder ("Your charging network"): those don't count as a name, and Setup and Onboarding don't accept them.
+
+Until there is a usable name, live card payments are off: drivers see "Payments are not set up yet… Nothing was charged", the Overview's setup checklist shows "Set your business name (Setup) or OPERATOR_NAME; drivers can't pay until it is set.", and the sticker page warns too. Free sessions still start. With no name, driver pages read "the site operator". Demo mode keeps the brand name.
 
 ### Fonts and icons
 

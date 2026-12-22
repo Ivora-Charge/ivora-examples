@@ -218,6 +218,7 @@ export type CheckoutErrorCode =
   | "out_of_order"
   | "stripe_not_ready"
   | "host_not_ready"
+  | "payments_not_set_up"
   | "free_not_ready"
   | "expired"
   | "rate_limited"

@@ -1,6 +1,7 @@
 import "server-only";
 import { z } from "zod";
 import { HOST_ROLE, ROLES } from "@/lib/roles";
+import { isUsableDriverName } from "../env";
 
 export const emailInput = z
   .string()
@@ -38,11 +39,16 @@ export const linkTokenInput = z.string().regex(/^[A-Za-z0-9_-]{32,256}$/, {
   error: "This sign-in link is not valid.",
 });
 
+export const RESERVED_NAME_ERROR =
+  "Enter your own business name, not the kit's placeholder.";
+
 export const operatorNameInput = z
   .string()
   .trim()
   .min(1, { error: "Enter your business name." })
-  .max(80, { error: "Use at most 80 characters." });
+  .max(80, { error: "Use at most 80 characters." })
+  // Drivers see and pay this name: not the kit's template brand or placeholder.
+  .refine(isUsableDriverName, { error: RESERVED_NAME_ERROR });
 
 /** The first validation message, for the form. */
 export function firstIssue(e: z.ZodError): string {
