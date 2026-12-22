@@ -539,6 +539,7 @@ test("a report reload after an action shows the Month chosen while it was in fli
   await expect(page.getByRole("heading", { name: "Cost" })).toBeVisible();
   const panel = page.getByRole("tabpanel");
   const before = await panel.textContent();
+  await page.getByRole("tab", { name: "Overview" }).click();
 
   // Hold the action's answer while the operator switches Month.
   let release: () => void = () => {};
@@ -553,6 +554,7 @@ test("a report reload after an action shows the Month chosen while it was in fli
   });
   await page.getByRole("button", { name: "Advance 1 h" }).click();
   await inFlight;
+  await page.getByRole("tab", { name: "Sessions" }).click();
   await page.getByLabel("Month").selectOption("last");
   // Let the read for last month, sent during the action, be answered and dropped.
   await page.waitForTimeout(500);
