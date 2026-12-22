@@ -104,11 +104,11 @@ export default function Board({ signedIn }: { signedIn: boolean }) {
     try {
       const r = await fetch("/api/state");
       if (stale()) return;
+      stateApplied.current = mine;
       if (r.status === 401) return location.reload();
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const next = await r.json();
       if (stale()) return;
-      stateApplied.current = mine;
       setS(next);
       setLoadError(null);
     } catch (e) {
@@ -130,10 +130,11 @@ export default function Board({ signedIn }: { signedIn: boolean }) {
     try {
       const rep = await fetch(`/api/reports?by=${by}&month=${monthKey}`);
       if (stale()) return;
+      // A failed answer is also the newest: an older ok read must not land after it.
+      reportApplied.current = mine;
       if (!rep.ok) throw new Error(`HTTP ${rep.status} (report)`);
       const next = await rep.json();
       if (stale()) return;
-      reportApplied.current = mine;
       setReport(next);
     } catch (e) {
       if (stale()) return;
@@ -143,10 +144,16 @@ export default function Board({ signedIn }: { signedIn: boolean }) {
       });
     }
   }, [by, monthKey]);
+  // A post's reload must read the report for the Group by and Month shown when
+  // the post ends, not those of the render that started it.
+  const loadReportRef = useRef(loadReport);
+  useEffect(() => {
+    loadReportRef.current = loadReport;
+  }, [loadReport]);
   const load = useCallback(async () => {
     await loadState();
-    await loadReport();
-  }, [loadState, loadReport]);
+    await loadReportRef.current();
+  }, [loadState]);
   // The demo clock runs on the server and catches up on each read: poll every
   // second while it runs, every ten seconds otherwise.
   useEffect(() => {

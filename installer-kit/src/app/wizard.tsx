@@ -280,7 +280,10 @@ export default function Wizard({
           setCharger(c);
         })
         .catch((e) => {
-          if (e instanceof RequestError && !stale()) setError(e.detail);
+          if (!(e instanceof RequestError) || stale()) return;
+          // A failed answer is also the newest: an older ok poll must not land after it.
+          pollsApplied.current = mine;
+          setError(e.detail);
         });
     }, 2000);
     return () => clearInterval(t);
