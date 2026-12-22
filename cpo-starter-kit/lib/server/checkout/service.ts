@@ -1,5 +1,6 @@
 import "server-only";
 import { formatMinor } from "@/lib/money";
+import { sentenceName } from "../env";
 import { isStickerCode } from "@/lib/sticker-codes";
 import type { ChargerStore, ResolvedCode } from "../chargers/types";
 import {
@@ -85,7 +86,6 @@ export interface CheckoutDeps {
    * account and fee version a checkout makes when it starts. getCheckout() always sets
    * it; absent only in tests of sites without hosts.
    */
-  requireOperatorName?: boolean;
   network?: {
     gate(operatorId: string, locationId: number | null): Promise<PayoutGate>;
     snapshot(
@@ -95,6 +95,12 @@ export interface CheckoutDeps {
     ): Promise<CheckoutHost | null>;
   };
   now?: () => number;
+  /**
+   * Demo mode only: a charger with no usable saved name is paid under the kit's brand
+   * name (the caller's default). Absent (live mode, the default) such a paid checkout
+   * is refused before any bill: drivers never pay the template brand or a placeholder.
+   */
+  brandFallback?: boolean;
 }
 
 /**
@@ -275,7 +281,7 @@ const heldByOther = () =>
 const stripeNotReady = (operator: string, apiCode?: string) =>
   new CheckoutError(
     "stripe_not_ready",
-    `${operator} can't take card payments here yet. Nothing was charged. Please contact them, or use another way to start charging.`,
+    `${sentenceName(operator)} can't take card payments here yet. Nothing was charged. Please contact them, or use another way to start charging.`,
     apiCode,
   );
 
@@ -390,11 +396,12 @@ async function resolve(
       ),
     );
   const kind = def.kind === "free" ? "free" : "paid";
-  // Live mode: a paid checkout needs a real payee name (OPERATOR_NAME or the saved
-  // company profile), never the template brand.
-  if (kind === "paid" && d.requireOperatorName && !found.operatorName) {
+  // A paid checkout needs a real name for who the driver pays (the operator's saved
+  // company name or OPERATOR_NAME), never the template brand or the placeholder. Only
+  // demo mode falls back to the brand. Staff see this on the setup checklist too.
+  if (kind === "paid" && !d.brandFallback && !found.operatorName) {
     console.error(
-      "cpo-starter-kit: card payments are blocked: set OPERATOR_NAME or save your company name in the setup, so drivers see who they pay",
+      "cpo-starter-kit: card payments are blocked: set your business name (Setup) or OPERATOR_NAME, so drivers see who they pay",
     );
     return fail(paymentsNotSetUp());
   }

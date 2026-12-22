@@ -51,10 +51,52 @@ function apiUrl(): string | undefined {
 }
 
 /**
- * What drivers read when neither OPERATOR_NAME nor the brand name is set: fits both
- * "Please contact the site operator." and "You pay the site operator by card".
+ * What drivers read when there is no usable business name: fits both "Please contact
+ * the site operator." and "You pay the site operator by card". Capitalise it at the
+ * start of a sentence or on its own (see `sentenceName`).
  */
 export const DRIVER_FALLBACK_NAME = "the site operator";
+
+/** The staff header's stand-in when OPERATOR_NAME is unset. Never a business name. */
+export const OPERATOR_PLACEHOLDER = "Your charging network";
+
+/**
+ * Whether a name can be shown to drivers as who they pay: not blank, and not the kit's
+ * template brand (brand.name) or the staff placeholder, compared case-insensitively.
+ */
+export function isUsableDriverName(
+  name: string | null | undefined,
+): name is string {
+  const n = name?.trim().toLowerCase();
+  if (!n) return false;
+  return (
+    n !== brand.name.trim().toLowerCase() &&
+    n !== OPERATOR_PLACEHOLDER.toLowerCase()
+  );
+}
+
+/**
+ * The live driver-facing name: the operator's saved company name (profile name, then
+ * the operator's own name), then OPERATOR_NAME; the first usable one, trimmed. Null
+ * when none is: live card payments are then refused and the setup checklist says so.
+ */
+export function liveDriverName(
+  ...saved: (string | null | undefined)[]
+): string | null {
+  for (const n of [...saved, env("OPERATOR_NAME")])
+    if (isUsableDriverName(n)) return n.trim();
+  return null;
+}
+
+/**
+ * A driver-facing name at the start of a sentence, on a header or on a sticker: only
+ * the neutral fallback is capitalised. A real name stays as typed ("bp pulse").
+ */
+export function sentenceName(name: string): string {
+  return name === DRIVER_FALLBACK_NAME
+    ? name.charAt(0).toUpperCase() + name.slice(1)
+    : name;
+}
 
 /** Server-side settings. Read on every call so tests and restarts see the current env. */
 export const config = {
@@ -69,19 +111,18 @@ export const config = {
   },
   /** Shown in the header and page titles. */
   get operatorName() {
-    return env("OPERATOR_NAME") ?? "Your charging network";
+    return env("OPERATOR_NAME") ?? OPERATOR_PLACEHOLDER;
   },
   /**
-   * The name drivers see (driver header, pay page, messages): your business name when
-   * OPERATOR_NAME is set, else the kit's brand name, as in the staff header. Never a
-   * placeholder.
+   * The name drivers see when no charger is known (a sticker code that isn't found, a
+   * session page): in demo mode OPERATOR_NAME, else the kit's brand name; in live mode
+   * a usable OPERATOR_NAME only (never the template brand or the placeholder). Else
+   * the neutral DRIVER_FALLBACK_NAME. A known charger uses its operator's saved name
+   * (`liveDriverName`).
    */
   get driverName() {
+    if (!isDemo()) return liveDriverName() ?? DRIVER_FALLBACK_NAME;
     return env("OPERATOR_NAME") ?? (brand.name.trim() || DRIVER_FALLBACK_NAME);
-  },
-  /** Whether OPERATOR_NAME is set (the live-mode payee check, see checkout). */
-  get operatorNameSet() {
-    return env("OPERATOR_NAME") !== undefined;
   },
   /**
    * Your Ivora dashboard, where Stripe is connected (API keys can't create Stripe

@@ -5,7 +5,7 @@ import { StatusChip } from "@/app/ui/status-chip";
 import type { ChipTone } from "@/lib/status-chips";
 import Link from "next/link";
 import { CURRENCIES, TIME_ZONES } from "@/lib/locale-options";
-import { config } from "@/lib/server/env";
+import { config, liveDriverName } from "@/lib/server/env";
 import { DEMO_STRIPE_STATES } from "@/lib/server/ivora/demo";
 import type {
   Onboarding,
@@ -68,7 +68,9 @@ export function CompanySection({ o, id }: { o: Onboarding; id?: string }) {
       </h2>
       <CompanyForm
         defaults={{
-          name: p.name ?? config.operatorName,
+          // Never the placeholder or the template brand as a value: those can't be
+          // saved. A usable OPERATOR_NAME is a fair starting point.
+          name: p.name ?? liveDriverName() ?? "",
           supportEmail: p.supportEmail ?? "",
           supportUrl: p.supportUrl ?? "",
           website: p.website ?? "",

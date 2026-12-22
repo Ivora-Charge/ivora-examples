@@ -57,6 +57,8 @@ export function getCheckout(): CheckoutDeps {
       // Demo reads are the visitor's own cookie: never shared between visitors.
       cache: new Map(),
       network: network("demo"),
+      // Demo chargers have no saved name: drivers pay the kit's brand (Ampleaf).
+      brandFallback: true,
     };
   }
   return {
@@ -70,7 +72,6 @@ export function getCheckout(): CheckoutDeps {
     secret: config.supabaseServiceRoleKey,
     cache: s.cache,
     network: network("live"),
-    requireOperatorName: !config.operatorNameSet,
   };
 }
 

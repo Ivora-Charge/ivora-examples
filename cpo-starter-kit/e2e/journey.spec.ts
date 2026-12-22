@@ -123,7 +123,7 @@ test("demo journey: onboarding to a first charger and price, a paid session, Liv
 
     // Every step of the setup checklist is done.
     await page.goto("/");
-    await expect(page.getByText("5 of 5 done")).toBeVisible();
+    await expect(page.getByText("6 of 6 done")).toBeVisible();
   });
 
   let sticker = "";

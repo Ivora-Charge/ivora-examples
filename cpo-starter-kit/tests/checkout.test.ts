@@ -2121,6 +2121,7 @@ describe("demo checkout", () => {
       limiter: createMemoryLimiter(),
       secret: "demo-mode",
       cache: new Map(),
+      brandFallback: true,
     };
     return { d, cookie };
   }
@@ -2794,9 +2795,9 @@ describe("network mode: card payment at a host's site", () => {
 });
 
 describe("the live-mode payee name gate", () => {
-  it("blocks a paid checkout, before any bill, when no name is set", async () => {
+  it("is on by default: a nameless paid checkout is refused before any bill", async () => {
     const { d, api } = deps();
-    d.requireOperatorName = true;
+    expect(d.brandFallback).toBeUndefined();
     d.chargers = {
       resolveCode: async (c) => ({ ...resolveCode(c)!, operatorName: null }),
     };
@@ -2806,24 +2807,54 @@ describe("the live-mode payee name gate", () => {
       message: expect.stringContaining("Nothing was charged"),
     });
     expect(api.createBill).not.toHaveBeenCalled();
+    expect(api.createPayment).not.toHaveBeenCalled();
     const page = await loadChargePage(d, CODE, "Default Co");
     expect(page.closed?.code).toBe("payments_not_set_up");
     expect(page.closed?.message).not.toContain("Ampleaf");
+    // A free session takes no payment: it isn't gated.
+    await expect(startFree(d)).resolves.toBeDefined();
     error.mockRestore();
   });
 
-  it("does not apply to demo mode or when a name is set", async () => {
-    const nameless = async (c: string) => ({
-      ...resolveCode(c)!,
-      operatorName: null,
-    });
-    // Demo mode: the flag is never set, so the template brand fallback stays.
-    const demo = deps();
-    demo.d.chargers = { resolveCode: nameless };
-    expect((await pay(demo.d)).url).toBe(CHECKOUT_URL);
-    // Live mode with a saved company name.
+  it("lets a named charger pay, and demo mode pay under the brand", async () => {
     const named = deps();
-    named.d.requireOperatorName = true;
     expect((await pay(named.d)).url).toBe(CHECKOUT_URL);
+    const demo = deps();
+    demo.d.brandFallback = true;
+    demo.d.chargers = {
+      resolveCode: async (c) => ({ ...resolveCode(c)!, operatorName: null }),
+    };
+    expect((await pay(demo.d)).url).toBe(CHECKOUT_URL);
+  });
+
+  it("capitalises the neutral fallback at the start of a sentence only", async () => {
+    const { d, api } = deps();
+    d.brandFallback = true;
+    d.chargers = {
+      resolveCode: async (c) => ({ ...resolveCode(c)!, operatorName: null }),
+    };
+    api.getPaymentAccount.mockResolvedValueOnce({ status: "none" });
+    await expect(
+      payAndCharge(
+        d,
+        { code: CODE, requestId: req(), source: "s1" },
+        "the site operator",
+      ),
+    ).rejects.toMatchObject({
+      code: "stripe_not_ready",
+      message: expect.stringMatching(/^The site operator can't take card/),
+    });
+    // A real name stays as typed.
+    const lower = deps();
+    lower.d.chargers = {
+      resolveCode: async (c) => ({
+        ...resolveCode(c)!,
+        operatorName: "bp pulse",
+      }),
+    };
+    lower.api.getPaymentAccount.mockResolvedValueOnce({ status: "none" });
+    await expect(pay(lower.d)).rejects.toMatchObject({
+      message: expect.stringMatching(/^bp pulse can't take card/),
+    });
   });
 });
