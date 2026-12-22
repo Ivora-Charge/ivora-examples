@@ -70,7 +70,7 @@ export async function payAction(
     const r = await payAndCharge(
       getCheckout(),
       { code, requestId, source: sourceOf(await headers()) },
-      config.operatorName,
+      config.driverName,
     );
     url = r.url;
   } catch (e) {
@@ -92,7 +92,7 @@ export async function freeAction(
     await startFreeSession(
       getCheckout(),
       { code, requestId, source: sourceOf(await headers()) },
-      config.operatorName,
+      config.driverName,
     );
   } catch (e) {
     revalidatePath(`/c/${code}`);
@@ -118,7 +118,7 @@ export async function startAction(
         requestId: str(form, "requestId"),
         requestIds: await driverRequestIds(),
       },
-      config.operatorName,
+      config.driverName,
     );
   } catch (e) {
     revalidatePath(`/c/${code}`);

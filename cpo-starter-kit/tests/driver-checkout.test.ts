@@ -62,12 +62,12 @@ describe("driver pay form", () => {
 
 describe("driver price text", () => {
   const full =
-    "$0.35 per kWh; $0.45 per kWh Mon–Fri 16:00–21:00; $1.00 session fee; idle fee $0.40 per minute plugged in but not charging, after the first 10 idle minutes. Times are America/New_York local time.";
+    "$0.35 per kWh; $0.45 per kWh Mon–Fri 16:00–21:00; $1.00 session fee; idle fee $0.40 per minute plugged in but not charging, after the first 10 idle minutes. Times are in the America/New_York time zone.";
 
   it("makes only the headline rate big and keeps the rest, unchanged, at body size", () => {
     expect(splitPriceText(full)).toEqual({
       headline: "$0.35 per kWh",
-      rest: "$0.45 per kWh Mon–Fri 16:00–21:00; $1.00 session fee; idle fee $0.40 per minute plugged in but not charging, after the first 10 idle minutes. Times are America/New_York local time.",
+      rest: "$0.45 per kWh Mon–Fri 16:00–21:00; $1.00 session fee; idle fee $0.40 per minute plugged in but not charging, after the first 10 idle minutes. Times are in the America/New_York time zone.",
     });
     const html = renderToStaticMarkup(h(PriceText, { text: full }));
     expect(html).toMatch(
@@ -79,9 +79,9 @@ describe("driver price text", () => {
   });
 
   it("handles a flat rate, free charging and a long custom description", () => {
-    expect(splitPriceText("$0.35 per kWh. Times are UTC local time.")).toEqual({
+    expect(splitPriceText("$0.35 per kWh. Times are in UTC.")).toEqual({
       headline: "$0.35 per kWh",
-      rest: "Times are UTC local time.",
+      rest: "Times are in UTC.",
     });
     expect(splitPriceText("Free charging.")).toEqual({
       headline: "Free charging",

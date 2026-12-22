@@ -298,7 +298,8 @@ function Filters({
           </div>
         </details>
       </form>
-      <p className="toolbar-note muted">
+      {/* A div, not a p: the InfoTip is a details element, which a p cannot hold. */}
+      <div className="toolbar-note muted">
         Times in {zone}
         <InfoTip label="period and filters">
           {children} From, To and Group by apply to &quot;Custom dates&quot;
@@ -307,7 +308,7 @@ function Filters({
           sessions (the table, its totals and the CSV); Ivora&apos;s figures
           cover every charger.
         </InfoTip>
-      </p>
+      </div>
     </section>
   );
 }

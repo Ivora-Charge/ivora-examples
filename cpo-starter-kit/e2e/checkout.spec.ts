@@ -33,6 +33,12 @@ test("demo: pay and charge from a sticker, follow and stop the session, get a re
   const sticker = await openSticker(page);
   await expect(page.getByText("Demo sticker: simulated charger")).toBeVisible();
   await expect(page.getByText(/\$0\.35 per kWh/)).toBeVisible();
+  // The driver header uses the brand name, not the staff placeholder; the price text
+  // says plainly which time zone its times are in.
+  await expect(page.locator(".driver-operator")).toHaveText("Ampleaf");
+  await expect(page.getByText("Your charging network")).toHaveCount(0);
+  await expect(page.getByText(/Times are in [^.]+\./)).toBeVisible();
+  await expect(page.getByText("local time.")).toHaveCount(0);
   await expect(page.getByTestId("example-total")).toHaveText(/^\$\d+\.\d\d$/);
   await expect(page.locator(".charge-board .pill")).toHaveText("Available");
 
@@ -44,6 +50,9 @@ test("demo: pay and charge from a sticker, follow and stop the session, get a re
   await expect(page).toHaveURL(/\/demo\/checkout\/pay_demo_/);
   await expect(
     page.getByText("this page stands in for Stripe Checkout"),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Pay Ampleaf" }),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "Pay with demo card ($25.00 hold)" })

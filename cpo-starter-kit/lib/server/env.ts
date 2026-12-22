@@ -1,5 +1,6 @@
 import "server-only";
 
+import { brand } from "@/brand/brand";
 import { MODULE_DEFS, parseModuleFlag, type EnvDefaults } from "../modules";
 
 export const DEFAULT_API_BASE_URL = "https://api.ivoracharge.com";
@@ -63,6 +64,14 @@ export const config = {
   /** Shown in the header and page titles. */
   get operatorName() {
     return env("OPERATOR_NAME") ?? "Your charging network";
+  },
+  /**
+   * The name drivers see (driver header, pay page, messages): your business name when
+   * OPERATOR_NAME is set, else the kit's brand name, as in the staff header. Never a
+   * placeholder.
+   */
+  get driverName() {
+    return env("OPERATOR_NAME") ?? brand.name.trim();
   },
   /**
    * Your Ivora dashboard, where Stripe is connected (API keys can't create Stripe

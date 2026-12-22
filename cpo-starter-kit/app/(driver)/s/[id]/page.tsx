@@ -164,7 +164,7 @@ async function Content({
     getCheckout(),
     id,
     { canceled, stopping },
-    config.operatorName,
+    config.driverName,
   );
   if (!s) notFound();
   return <Session s={s} demo={false} />;
