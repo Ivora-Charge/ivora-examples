@@ -23,6 +23,13 @@ export function SessionScreen({
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const sessionId = useRef(id);
+  // Bumped when a Stop/Unplug starts and again when it ends, so a poll that
+  // overlapped one is dropped: its answer predates the action's response and
+  // would otherwise put the old state (and, in demo mode, the old session ID)
+  // back. Polls also drop their answer when a newer poll has already landed.
+  const actions = useRef(0);
+  const pollsSent = useRef(0);
+  const pollsApplied = useRef(0);
 
   const accept = useCallback((next: SessionView) => {
     setView(next);
@@ -35,11 +42,17 @@ export function SessionScreen({
   }, []);
 
   const poll = useCallback(async () => {
+    const actionsAtStart = actions.current;
+    const mine = ++pollsSent.current;
+    const stale = () =>
+      actions.current !== actionsAtStart || mine < pollsApplied.current;
     try {
       const response = await fetch(`/api/sessions/${sessionId.current}`, {
         cache: "no-store",
       });
       const body = await response.json();
+      if (stale()) return;
+      pollsApplied.current = mine;
       if (!response.ok) {
         if (!(body as ErrorInfo & { retry?: boolean }).retry)
           setError(body as ErrorInfo);
@@ -69,6 +82,7 @@ export function SessionScreen({
 
   async function act(action: "stop" | "unplug") {
     setBusy(true);
+    actions.current++;
     try {
       const response = await fetch(
         `/api/sessions/${sessionId.current}/${action}`,
@@ -78,6 +92,7 @@ export function SessionScreen({
       if (!response.ok) setError(body as ErrorInfo);
       else accept(body as SessionView);
     } finally {
+      actions.current++;
       setBusy(false);
     }
   }

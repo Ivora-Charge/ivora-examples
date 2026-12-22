@@ -75,6 +75,43 @@ test("driver: stop early, then the receipt asks to move the car", async ({
   await expect(page.getByText(/Please move your car/)).toBeVisible();
 });
 
+test("driver: a slow poll that was in flight at Stop cannot undo the receipt", async ({
+  page,
+}) => {
+  // Every status poll answers 2.5 s late, so polls sent before the tap land
+  // after the stop response. A stale one must not bring "Charging" back.
+  let tapped = false;
+  let staleLanded: () => void = () => {};
+  const stale = new Promise<void>((resolve) => (staleLanded = resolve));
+  await page.route(/\/api\/sessions\/[^/]+$/, async (route) => {
+    const sentBeforeTap = !tapped;
+    const response = await route.fetch();
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    await route.fulfill({ response }).catch(() => {});
+    if (sentBeforeTap && tapped) staleLanded();
+  });
+
+  await page.goto("/c/DEMO-1/2");
+  await page.getByRole("button", { name: /Pay with demo card/ }).click();
+  await expect(page.getByRole("heading", { name: "Charging" })).toBeVisible({
+    timeout: 15_000,
+  });
+  tapped = true;
+  await page.getByRole("button", { name: "Stop charging" }).click();
+  await expect(page.getByRole("heading", { name: "Receipt" })).toBeVisible();
+
+  // Wait for the late poll to be delivered and rendered, then look again.
+  await stale;
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+  await expect(page.getByRole("heading", { name: "Receipt" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Charging" })).toHaveCount(0);
+});
+
 test("driver: the CAD demo charger shows CA$ end to end", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("link", { name: /Demo charger 11/ }).click();
