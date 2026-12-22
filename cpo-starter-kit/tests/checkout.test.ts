@@ -2792,3 +2792,38 @@ describe("network mode: card payment at a host's site", () => {
     expect(only(cookie).phase).toBe("creating");
   });
 });
+
+describe("the live-mode payee name gate", () => {
+  it("blocks a paid checkout, before any bill, when no name is set", async () => {
+    const { d, api } = deps();
+    d.requireOperatorName = true;
+    d.chargers = {
+      resolveCode: async (c) => ({ ...resolveCode(c)!, operatorName: null }),
+    };
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    await expect(pay(d)).rejects.toMatchObject({
+      code: "payments_not_set_up",
+      message: expect.stringContaining("Nothing was charged"),
+    });
+    expect(api.createBill).not.toHaveBeenCalled();
+    const page = await loadChargePage(d, CODE, "Default Co");
+    expect(page.closed?.code).toBe("payments_not_set_up");
+    expect(page.closed?.message).not.toContain("Ampleaf");
+    error.mockRestore();
+  });
+
+  it("does not apply to demo mode or when a name is set", async () => {
+    const nameless = async (c: string) => ({
+      ...resolveCode(c)!,
+      operatorName: null,
+    });
+    // Demo mode: the flag is never set, so the template brand fallback stays.
+    const demo = deps();
+    demo.d.chargers = { resolveCode: nameless };
+    expect((await pay(demo.d)).url).toBe(CHECKOUT_URL);
+    // Live mode with a saved company name.
+    const named = deps();
+    named.d.requireOperatorName = true;
+    expect((await pay(named.d)).url).toBe(CHECKOUT_URL);
+  });
+});

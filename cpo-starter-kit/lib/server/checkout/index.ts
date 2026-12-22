@@ -70,6 +70,7 @@ export function getCheckout(): CheckoutDeps {
     secret: config.supabaseServiceRoleKey,
     cache: s.cache,
     network: network("live"),
+    requireOperatorName: !config.operatorNameSet,
   };
 }
 

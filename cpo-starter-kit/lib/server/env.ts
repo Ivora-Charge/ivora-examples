@@ -50,6 +50,12 @@ function apiUrl(): string | undefined {
   return old;
 }
 
+/**
+ * What drivers read when neither OPERATOR_NAME nor the brand name is set: fits both
+ * "Please contact the site operator." and "You pay the site operator by card".
+ */
+export const DRIVER_FALLBACK_NAME = "the site operator";
+
 /** Server-side settings. Read on every call so tests and restarts see the current env. */
 export const config = {
   get apiBaseUrl() {
@@ -71,7 +77,11 @@ export const config = {
    * placeholder.
    */
   get driverName() {
-    return env("OPERATOR_NAME") ?? brand.name.trim();
+    return env("OPERATOR_NAME") ?? (brand.name.trim() || DRIVER_FALLBACK_NAME);
+  },
+  /** Whether OPERATOR_NAME is set (the live-mode payee check, see checkout). */
+  get operatorNameSet() {
+    return env("OPERATOR_NAME") !== undefined;
   },
   /**
    * Your Ivora dashboard, where Stripe is connected (API keys can't create Stripe

@@ -85,6 +85,7 @@ export interface CheckoutDeps {
    * account and fee version a checkout makes when it starts. getCheckout() always sets
    * it; absent only in tests of sites without hosts.
    */
+  requireOperatorName?: boolean;
   network?: {
     gate(operatorId: string, locationId: number | null): Promise<PayoutGate>;
     snapshot(
@@ -278,6 +279,12 @@ const stripeNotReady = (operator: string, apiCode?: string) =>
     apiCode,
   );
 
+const paymentsNotSetUp = () =>
+  new CheckoutError(
+    "payments_not_set_up",
+    "Payments are not set up yet at this charger. Nothing was charged. Please use another way to start charging, or ask the site operator.",
+  );
+
 /**
  * A host's site whose payout account is not ready (or, in live mode, host payments
  * that are not available yet): no card payment starts. Staff see why on the Hosts page.
@@ -382,6 +389,15 @@ async function resolve(
         `This connector has no price yet, so it can't be started here. Please contact ${name}.`,
       ),
     );
+  const kind = def.kind === "free" ? "free" : "paid";
+  // Live mode: a paid checkout needs a real payee name (OPERATOR_NAME or the saved
+  // company profile), never the template brand.
+  if (kind === "paid" && d.requireOperatorName && !found.operatorName) {
+    console.error(
+      "cpo-starter-kit: card payments are blocked: set OPERATOR_NAME or save your company name in the setup, so drivers see who they pay",
+    );
+    return fail(paymentsNotSetUp());
+  }
   return {
     ok: true,
     r: {
@@ -390,7 +406,7 @@ async function resolve(
       tariffName: e.tariff.name,
       ivoraTariffId: e.version.ivoraTariffId,
       operatorName: name,
-      kind: def.kind === "free" ? "free" : "paid",
+      kind,
     },
   };
 }

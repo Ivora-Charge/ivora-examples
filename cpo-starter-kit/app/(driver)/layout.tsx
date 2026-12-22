@@ -1,7 +1,15 @@
+import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { Logo } from "@/brand/Logo";
 import { config } from "@/lib/server/env";
 import ThemeToggle from "../theme-toggle";
+
+const upperFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+export function generateMetadata(): Metadata {
+  const name = upperFirst(config.driverName);
+  return { title: { default: name, template: `%s · ${name}` } };
+}
 
 /**
  * Driver pages (the sticker page and the demo checkout): phone-first, one column, the
@@ -13,7 +21,7 @@ export default function DriverLayout({ children }: { children: ReactNode }) {
       <header className="driver-bar">
         <p className="driver-operator">
           <Logo size={28} />
-          <span>{config.driverName}</span>
+          <span>{upperFirst(config.driverName)}</span>
         </p>
         <ThemeToggle />
       </header>

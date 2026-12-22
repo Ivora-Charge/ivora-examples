@@ -90,7 +90,7 @@ export default async function Page({
                 />
                 <p className="sticker-connector">Connector {s.number}</p>
                 <p className="sticker-name">
-                  {config.operatorName} · {c.label}
+                  {config.driverName} · {c.label}
                 </p>
                 <p className="sticker-code">Code {s.code}</p>
                 <p className="sticker-url">{s.url}</p>
