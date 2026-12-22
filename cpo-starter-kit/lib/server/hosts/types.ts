@@ -65,6 +65,13 @@ export interface HostStore {
     hostId: string | null,
   ): Promise<void>;
   /**
+   * The site's key (lib/server/hosts/site-keys.ts), made on first use. Owners and
+   * managers only, checked in the same statement as the write.
+   */
+  ensureSite(actor: Staff, locationId: number): Promise<string>;
+  /** The key of every site that has one, by location ID. Owners and managers read it. */
+  siteKeys(operatorId: string): Promise<Record<number, string>>;
+  /**
    * Users to email about a fault at this site (live mode, webhook), from the hosts of
    * the operator(s) the charger belongs to.
    */

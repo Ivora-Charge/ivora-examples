@@ -99,6 +99,13 @@ export interface ReportFilter {
    * Null or absent (operator staff): no limit.
    */
   stationSince?: Record<number, number> | null;
+  /**
+   * For a host user: their host and its sites in order (location IDs; see
+   * lib/server/hosts/site-keys.ts). Only checkouts whose own record names this host
+   * and one of these sites count (cpo_checkout_hosts, written when the checkout
+   * started). A host user's filter without it matches nothing.
+   */
+  host?: { id: string; locationIds: number[] } | null;
   fromMs: number;
   toMs: number;
   stationId: number | null;

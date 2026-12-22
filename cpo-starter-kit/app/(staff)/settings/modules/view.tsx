@@ -141,6 +141,12 @@ function ModuleCard({
       <dl className="module-facts">
         <dt>API key scopes</dt>
         <dd>{def.scopes}</dd>
+        {def.ivoraWrites && (
+          <>
+            <dt>Writes to Ivora</dt>
+            <dd>{def.ivoraWrites}</dd>
+          </>
+        )}
         <dt>Role checks kept</dt>
         <dd>{def.roles}</dd>
         <dt>Stays active when off</dt>

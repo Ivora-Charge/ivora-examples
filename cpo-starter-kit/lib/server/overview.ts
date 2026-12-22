@@ -4,7 +4,8 @@ import { getStationSites } from "./hosts/station-sites";
 import { narrow, observeStationSince } from "./scope";
 import type { Staff } from "./team/types";
 import { getLive, isFreeSession, isStaffSession, running } from "./live";
-import { asTransaction, syncActiveSessions } from "./live/active";
+import { asTransaction } from "./live/active";
+import { syncSessionsInView } from "./live/service";
 import { whToKwh } from "../units";
 
 export interface Overview {
@@ -59,7 +60,8 @@ export async function loadOverview(staff?: Staff): Promise<OverviewResult> {
     // Ivora lists transactions oldest first, so the newest page is not "now": the
     // running sessions come from Live's tracker (see lib/server/live/active.ts), which
     // shares its throttle and budget with the Live page.
-    const sync = await syncActiveSessions(
+    // A host user counts only the sessions attributed to their sites.
+    const sync = await syncSessionsInView(
       live,
       chargers.data.map((s) => s.id),
     );

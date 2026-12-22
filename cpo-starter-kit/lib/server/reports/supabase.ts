@@ -93,19 +93,27 @@ export function toReportTotals(j: unknown): ReportTotals {
 }
 
 /**
- * p_station_since, parallel to the station IDs. A charger without an entry gets
- * "infinity", so none of its checkouts match (the database reads a null entry the same
- * way since migration 202612220001; before it, null meant no limit).
+ * A host user's filter (it carries their start per charger) as the arguments of the
+ * cpo_host_report_* functions: their host, its sites in order, their chargers and each
+ * charger's start. Null when anything is missing: the filter then matches nothing.
  */
-const sinceArgs = (f: ReportFilter) =>
-  f.stationIds && f.stationSince
+const hostArgs = (f: ReportFilter) =>
+  f.stationSince &&
+  f.stationIds?.length &&
+  f.host &&
+  /^[0-9a-f-]{36}$/i.test(f.host.id) &&
+  f.host.locationIds.length
     ? {
+        ...range(f),
+        p_host_id: f.host.id,
+        p_location_ids: f.host.locationIds,
+        p_station_ids: f.stationIds,
         p_station_since: f.stationIds.map((id) => {
           const ms = f.stationSince?.[id];
           return ms === undefined ? "infinity" : new Date(ms).toISOString();
         }),
       }
-    : {};
+    : null;
 
 const range = (f: ReportFilter) => ({
   p_operator_id: f.operatorId,
@@ -130,11 +138,25 @@ export function createSupabaseReportsStore(
         p_after_created_at: page.after?.at ?? null,
         p_after_id: page.after?.id ?? null,
       };
+      // A host user: only checkouts recorded for their host at one of its sites.
+      if (f.stationSince) {
+        const host = hostArgs(f);
+        if (!host) return [];
+        const { data } = check(
+          await svc().rpc("cpo_host_report_checkouts", {
+            ...host,
+            p_limit: args.p_limit,
+            p_offset: args.p_offset,
+            p_after_created_at: args.p_after_created_at,
+            p_after_id: args.p_after_id,
+          }),
+        );
+        return ((data ?? []) as Row[]).map(toReportCheckout);
+      }
       const { data } = check(
         f.stationIds
           ? await svc().rpc("cpo_report_checkouts_at", {
               ...args,
-              ...sinceArgs(f),
               p_station_ids: f.stationIds,
             })
           : await svc().rpc("cpo_report_checkouts", args),
@@ -142,11 +164,17 @@ export function createSupabaseReportsStore(
       return ((data ?? []) as Row[]).map(toReportCheckout);
     },
     async totals(f) {
+      if (f.stationSince) {
+        const host = hostArgs(f);
+        if (!host) return toReportTotals(null);
+        return toReportTotals(
+          check(await svc().rpc("cpo_host_report_totals", host)).data,
+        );
+      }
       const { data } = check(
         f.stationIds
           ? await svc().rpc("cpo_report_totals_at", {
               ...range(f),
-              ...sinceArgs(f),
               p_station_ids: f.stationIds,
             })
           : await svc().rpc("cpo_report_totals", range(f)),

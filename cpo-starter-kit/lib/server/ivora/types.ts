@@ -28,7 +28,15 @@ export interface Location {
   /** IANA time zone of the site, when set: reports show its local times in it. */
   time_zone?: string | null;
   external_reference?: string | null;
+  /**
+   * The project's own key/value pairs on the location. The kit reads and writes one
+   * key, `cpo_site_id` (lib/server/hosts/site-keys.ts), and leaves every other alone.
+   */
+  metadata?: Metadata | null;
 }
+
+/** Metadata as Ivora returns it: string keys and string values. */
+export type Metadata = Record<string, string>;
 
 export interface LocationInput {
   /** 2 to 80 characters. */
@@ -218,6 +226,11 @@ export interface Transaction {
   started_at: string | null;
   ended_at: string | null;
   energy_wh?: number | null;
+  /**
+   * The location's metadata as it was when the session started; Ivora never changes
+   * it afterwards. `{}` for a location without metadata, and for older sessions.
+   */
+  location_metadata?: Metadata | null;
 }
 
 /** The bill a transaction settles, as `GET /transactions/{id}` shows it. */
@@ -390,7 +403,10 @@ export interface BillQuery {
 
 export type TransactionListItem = Pick<Transaction, "id"> &
   Partial<
-    Pick<Transaction, "station_id" | "active" | "started_at" | "ended_at">
+    Pick<
+      Transaction,
+      "station_id" | "active" | "started_at" | "ended_at" | "location_metadata"
+    >
   >;
 
 /** `PUT /v1/tenants/{id}/branding`: what drivers see on Ivora's payment pages. */
@@ -737,6 +753,8 @@ export interface Bill {
   start_operation?: Operation | null;
   /** Null for externally settled bills and in lists. */
   progress?: BillProgress | null;
+  /** The location's metadata as it was when the bill was created; never changed. */
+  location_metadata?: Metadata | null;
 }
 
 /**
@@ -834,6 +852,18 @@ export interface IvoraClient {
   /** Every page, up to MAX_LIST_PAGES pages. */
   listAllLocations(): Promise<Listed<Location>>;
   createLocation(input: LocationInput, key: string): Promise<Location>;
+  /** One location, read fresh (`GET /locations/{id}`). */
+  getLocation(locationId: number): Promise<Location>;
+  /**
+   * Merges these pairs into the location's metadata (`PATCH /locations/{id}` with only
+   * `metadata`): a key sent is set, every key left out keeps its value, and nothing
+   * else on the location changes. Needs stations:write. Answers the location after.
+   */
+  mergeLocationMetadata(
+    locationId: number,
+    metadata: Metadata,
+    key: string,
+  ): Promise<Location>;
   listStations(o?: ListOptions): Promise<Station[]>;
   /** With `limits`, every page stays within its deadline (and hands back a 429). */
   listAllStations(limits?: ReadLimits): Promise<Listed<Station>>;

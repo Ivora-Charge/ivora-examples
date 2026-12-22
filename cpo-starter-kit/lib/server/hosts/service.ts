@@ -10,6 +10,13 @@ import {
 import { describeError, IvoraError, type IvoraClient } from "../ivora";
 import type { Staff } from "../team/types";
 import {
+  demoSiteKey,
+  siteKeyStates,
+  SiteNotFound,
+  writeSiteKey,
+  type SiteKeyState,
+} from "./site-keys";
+import {
   HostError,
   hostNotFound,
   hostsNotAllowed,
@@ -29,6 +36,13 @@ export interface HostDeps {
   ivora: IvoraClient;
   /** Deletes the login of a host user removed with their host. Null in demo mode. */
   deleteLogin: ((userId: string) => Promise<void>) | null;
+  /**
+   * The Site hosts module is on for the operator, so the kit may write site keys to
+   * their Ivora locations (the module's card in Settings, Modules says so before it is
+   * turned on). Off or unset: nothing is written to Ivora; a site assigned meanwhile
+   * has no key, and its rows stay hidden from the host's users until one is written.
+   */
+  siteKeys?: boolean;
 }
 
 function requireAdmin(actor: Staff) {
@@ -95,6 +109,12 @@ export interface SiteRow {
   address: string | null;
   /** The host the site belongs to; null for the operator's own. */
   hostId: string | null;
+  /**
+   * For a host's site: whether its Ivora location carries the kit's site key
+   * (site-keys.ts). Anything but "ok" hides the site's sessions, bills, commands and
+   * checkouts from the host's users. Null for the operator's own sites.
+   */
+  siteKey: SiteKeyState | null;
 }
 
 export type HostsResult =
@@ -113,9 +133,10 @@ export async function loadHosts(
   actor: Staff,
 ): Promise<HostsResult> {
   requireAdmin(actor);
-  const [hosts, assigned] = await Promise.all([
+  const [hosts, assigned, keys] = await Promise.all([
     d.store.list(actor.operatorId),
     d.store.sites(actor.operatorId),
+    d.store.siteKeys(actor.operatorId),
   ]);
   let locations;
   try {
@@ -125,6 +146,8 @@ export async function loadHosts(
     return { ok: false, error: describeError(e), hosts };
   }
   const hostOf = new Map(assigned.map((a) => [a.locationId, a.hostId]));
+  // Read only: the page shows what it finds and writes nothing to Ivora.
+  const states = siteKeyStates(keys, locations.data);
   return {
     ok: true,
     hosts,
@@ -134,6 +157,7 @@ export async function loadHosts(
         name: l.name,
         address: [l.address, l.city].filter(Boolean).join(", ") || null,
         hostId: hostOf.get(l.id) ?? null,
+        siteKey: hostOf.has(l.id) ? (states.get(l.id) ?? "missing") : null,
       }))
       .sort((a, b) => a.name.localeCompare(b.name)),
     truncated: locations.truncated,
@@ -207,7 +231,7 @@ export async function assignSite(
   actor: Staff,
   rawSiteId: unknown,
   rawHostId: unknown,
-): Promise<void> {
+): Promise<{ siteKey: SiteKeyState | null }> {
   requireAdmin(actor);
   const site = siteIdInput.safeParse(rawSiteId);
   if (!site.success) throw new HostError("invalid", "Choose a site.");
@@ -221,7 +245,77 @@ export async function assignSite(
       "not_found",
       "That site is not in your Ivora project. Reload the page.",
     );
+  // The key first, so sessions that start once the site is the host's already carry
+  // it. A failed write refuses the assignment; a conflict does not (the site is
+  // assigned, its rows stay hidden from the host's users, and the page says why).
+  const siteKey =
+    hostId === null
+      ? null
+      : d.siteKeys
+        ? await putSiteKey(d, actor, site.data)
+        : "missing";
   await d.store.assign(actor, site.data, hostId);
+  return { siteKey };
+}
+
+/** The key of one site, written to its Ivora location unless it is there already. */
+async function putSiteKey(
+  d: HostDeps,
+  actor: Staff,
+  locationId: number,
+): Promise<SiteKeyState> {
+  const key = await d.store.ensureSite(actor, locationId);
+  try {
+    return await writeSiteKey(d.ivora, locationId, key);
+  } catch (e) {
+    if (e instanceof SiteNotFound) throw new HostError("not_found", e.message);
+    throw e;
+  }
+}
+
+export interface SiteKeysResult {
+  /** Host sites whose location carries the kit's key now. */
+  ok: number;
+  /** Host sites left untouched because their location carries another key. */
+  conflicts: number;
+  /** Host sites whose write Ivora refused or did not confirm. */
+  failed: number;
+}
+
+/**
+ * Writes the site key of every site that belongs to a host and does not carry it yet
+ * (sites assigned before the kit used site keys, or whose write failed). An owner's or
+ * manager's own action on the Hosts page, which says what it writes; never run by a
+ * page view. Sites in order are not written again.
+ */
+export async function writeSiteKeys(
+  d: HostDeps,
+  actor: Staff,
+): Promise<SiteKeysResult> {
+  requireAdmin(actor);
+  if (!d.siteKeys)
+    throw new HostError(
+      "not_allowed",
+      "Turn on the Site hosts module first (Settings, Modules): the kit writes site keys to Ivora only while it is on.",
+    );
+  const assigned = await d.store.sites(actor.operatorId);
+  const out: SiteKeysResult = { ok: 0, conflicts: 0, failed: 0 };
+  for (const a of assigned) {
+    try {
+      const state = await putSiteKey(d, actor, a.locationId);
+      if (state === "ok") out.ok++;
+      else if (state === "conflict") out.conflicts++;
+      else out.failed++;
+    } catch (e) {
+      if (!(e instanceof IvoraError) && !(e instanceof HostError)) throw e;
+      out.failed++;
+      console.error("cpo-starter-kit: site key not written:", {
+        site: a.locationId,
+        code: e instanceof IvoraError ? e.code : e.code,
+      });
+    }
+  }
+  return out;
 }
 
 /** A host user's access from a host and the site list (demo mode resolves it so). */
@@ -236,6 +330,11 @@ export function hostAccessOf(
     id: h.id,
     name: h.name,
     siteIds: sites.filter((s) => s.hostId === h.id).map((s) => s.locationId),
+    siteKeys: Object.fromEntries(
+      sites
+        .filter((s) => s.hostId === h.id)
+        .map((s) => [s.locationId, demoSiteKey(s.locationId)]),
+    ),
     // Demo assignments carry no time: a demo host sees its sites' whole history.
     siteSince: Object.fromEntries(
       sites

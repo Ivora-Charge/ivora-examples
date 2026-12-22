@@ -20,6 +20,7 @@ import {
 import { demoHistory, demoStats } from "./demo-history";
 import { demoSimulate } from "./demo-pricing";
 import { IvoraError } from "./errors";
+import { demoSiteKey, SITE_KEY } from "../hosts/site-keys";
 import type {
   Bill,
   BillProgress,
@@ -29,6 +30,7 @@ import type {
   IvoraClient,
   Location,
   LocationInput,
+  Metadata,
   Operation,
   Payment,
   PaymentAccount,
@@ -329,6 +331,64 @@ export function demoPaymentAccount(state: DemoStripeState): PaymentAccount {
 }
 
 const copy = <T>(v: T): T => structuredClone(v);
+
+/**
+ * The demo's site keys. Every demo site carries its sample key from the start, and
+ * every demo session and bill carries the key of the site its charger is at now (the
+ * demo keeps no history of moves), as Ivora's `location_metadata` would. So a demo
+ * host user sees its sites' sample history through the same filter as a live one.
+ */
+function withDemoSiteKeys(c: IvoraClient): IvoraClient {
+  const meta = (locationId: number | null | undefined): Metadata =>
+    typeof locationId === "number"
+      ? { [SITE_KEY]: demoSiteKey(locationId) }
+      : {};
+  const place = (l: Location): Location => ({ ...l, metadata: meta(l.id) });
+  const siteOf = async () =>
+    new Map((await c.listAllStations()).data.map((s) => [s.id, s.location_id]));
+  const at = <T extends { station_id?: number | null }>(
+    sites: Map<number, number | null | undefined>,
+    row: T,
+  ): T => ({
+    ...row,
+    location_metadata: meta(
+      row.station_id == null ? null : sites.get(row.station_id),
+    ),
+  });
+  return {
+    ...c,
+    listLocations: async (o) => (await c.listLocations(o)).map(place),
+    async listAllLocations() {
+      const l = await c.listAllLocations();
+      return { ...l, data: l.data.map(place) };
+    },
+    getLocation: async (id) => place(await c.getLocation(id)),
+    mergeLocationMetadata: async (id, m, key) =>
+      place(await c.mergeLocationMetadata(id, m, key)),
+    async listTransactions(o) {
+      const sites = await siteOf();
+      return (await c.listTransactions(o)).map((t) => at(sites, t));
+    },
+    async listTransactionsAfter(o, limits) {
+      const [page, sites] = [
+        await c.listTransactionsAfter(o, limits),
+        await siteOf(),
+      ];
+      return { ...page, data: page.data.map((t) => at(sites, t)) };
+    },
+    async listSessions(q, limits) {
+      const [page, sites] = [await c.listSessions(q, limits), await siteOf()];
+      return { ...page, data: page.data.map((t) => at(sites, t)) };
+    },
+    async listBills(q, limits) {
+      const [page, sites] = [await c.listBills(q, limits), await siteOf()];
+      return { ...page, data: page.data.map((b) => at(sites, b)) };
+    },
+    getTransaction: async (id, limits) =>
+      at(await siteOf(), await c.getTransaction(id, limits)),
+    getBill: async (id) => at(await siteOf(), await c.getBill(id)),
+  };
+}
 
 // ---- The visitor's own demo fleet ----
 //
@@ -953,7 +1013,7 @@ export function createDemoClient(
     ref?: string,
   ) => list.filter((x) => !ref || x.external_reference === ref);
 
-  return {
+  return withDemoSiteKeys({
     mode: "demo",
     async listLocations(o = {}) {
       return byReference(await locations(), o.external_reference).slice(
@@ -966,6 +1026,16 @@ export function createDemoClient(
     },
     async listAllStations() {
       return { data: await stations(), truncated: false };
+    },
+    async getLocation(locationId) {
+      const l = (await locations()).find((x) => x.id === locationId);
+      if (!l)
+        throw new IvoraError(404, "location_not_found", "Unknown demo site");
+      return l;
+    },
+    // Demo sites carry their sample key already (withDemoSiteKeys); nothing is kept.
+    async mergeLocationMetadata(locationId) {
+      return this.getLocation(locationId);
     },
     // Same reference, same record, like the API's idempotent replays.
     async createLocation(input: LocationInput) {
@@ -1653,7 +1723,7 @@ export function createDemoClient(
       const { transactions: txs, bills } = await reportData();
       return demoStats(q, txs, bills, await stations(), now());
     },
-  };
+  });
 
   /** The visitor's sessions and bills, then the sample history's. */
   async function reportData() {

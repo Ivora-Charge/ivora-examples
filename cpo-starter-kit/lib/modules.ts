@@ -157,6 +157,8 @@ export interface ModuleDef {
   requires?: ModuleKey;
   /** The Ivora API key scopes it needs. */
   scopes: string;
+  /** What it adds to the operator's Ivora project, said before it is turned on. */
+  ivoraWrites?: string;
   /** The kit role checks it keeps. */
   roles: string;
   /** What stays active when it is turned off. */
@@ -171,7 +173,9 @@ export const MODULE_DEFS: readonly ModuleDef[] = [
     shows:
       "The Hosts page, host logins that see only their own sites, per-host switches, network fees, payout status and monthly statements.",
     envVar: "MODULE_NETWORK",
-    scopes: "stations:read, stations:write (the host tag), billing:read",
+    scopes: "stations:read, stations:write (the site key), billing:read",
+    ivoraWrites:
+      "One metadata key, cpo_site_id (a random ID, no name), on the Ivora location of each site you assign to a host. Nothing else on the location changes.",
     roles:
       "Owner and manager manage hosts; host users per their host's switches.",
     staysActive:

@@ -8,6 +8,7 @@ import type {
   SessionQuery,
   Transaction,
 } from "../ivora/types";
+import { siteKeyOf } from "../hosts/site-keys";
 import type { LiveStore, TrackedSession } from "./types";
 
 /**
@@ -96,6 +97,9 @@ export const stalled = (t: TrackedSession) =>
   t.active &&
   Date.parse(t.checkedAt) - Date.parse(t.changedAt) >= STALL_AFTER_MS;
 
+/** A site key the table can hold (the kit's are UUIDs); a longer one is unknown. */
+const storableKey = (k: string | null) => (k && k.length <= 64 ? k : null);
+
 const posInt = (v: unknown): v is number =>
   typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 /**
@@ -148,6 +152,8 @@ export async function trackTransaction(
         ? energy
         : null,
     active: running(tx),
+    // The copy of the site's key the session carries: a host user's view filters on it.
+    siteKey: storableKey(siteKeyOf(tx.location_metadata)),
   });
 }
 
@@ -415,4 +421,5 @@ const toTracked =
     active: running(t),
     checkedAt: new Date(now).toISOString(),
     changedAt: new Date(now).toISOString(),
+    siteKey: siteKeyOf(t.location_metadata),
   });

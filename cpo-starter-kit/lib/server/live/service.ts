@@ -20,8 +20,12 @@ import {
 import type { StationSiteStore } from "../hosts/station-sites";
 import {
   afterSince,
+  atHostSite,
+  hostSitesOf,
   narrow,
   observeStationSince,
+  trackerIvora,
+  type HostSites,
   type SiteScope,
 } from "../scope";
 import type { Staff } from "../team/types";
@@ -511,6 +515,43 @@ export function resetForgetForTests() {
   forgotAt = 0;
 }
 
+/** A host user's site keys for the commands query; null for operator staff. */
+const siteKeys = (sites: HostSites | null) =>
+  sites ? [...new Set(sites.values())] : null;
+
+export interface ViewSync extends ActiveSync {
+  /**
+   * Running sessions on these chargers that are not in the viewer's view: they carry
+   * no key of one of a host user's sites. Never shown; a command that would end one
+   * is refused. Always empty for operator staff.
+   */
+  hidden: TrackedSession[];
+}
+
+/**
+ * The running sessions of these chargers, for whoever `d.ivora` is narrowed to. The
+ * tracker reads every session of the chargers (the table it fills is shared by all
+ * viewers and records each session's site key); a host user is then shown only those
+ * that carry the key of one of their sites.
+ */
+export async function syncSessionsInView(
+  d: Pick<LiveDeps, "store" | "ivora" | "now">,
+  stationIds: number[],
+  o: { fresh?: boolean } = {},
+): Promise<ViewSync> {
+  const sites = await hostSitesOf(d.ivora);
+  const sync = await syncActiveSessions(
+    { ...d, ivora: trackerIvora(d.ivora) },
+    stationIds,
+    o,
+  );
+  return {
+    ...sync,
+    sessions: sync.sessions.filter((t) => atHostSite(sites, t.siteKey)),
+    hidden: sync.sessions.filter((t) => !atHostSite(sites, t.siteKey)),
+  };
+}
+
 const stalledOf = (list: TrackedSession[]) =>
   new Set(list.filter(stalled).map((t) => t.transactionId));
 
@@ -525,16 +566,21 @@ export async function loadLive(
   let locations, stations, txs: Transaction[], commands, token, free;
   let sync: ActiveSync;
   try {
+    // A host user's commands are those recorded at one of their sites.
+    const sites = await hostSitesOf(d.ivora);
     [locations, stations, commands, token, free] = await Promise.all([
       d.ivora.listAllLocations(),
       d.ivora.listAllStations(),
-      d.store.listCommands(staff.operatorId, { limit: COMMAND_LIMIT }),
+      d.store.listCommands(staff.operatorId, {
+        limit: COMMAND_LIMIT,
+        sites: siteKeys(sites),
+      }),
       d.store.getStaffToken(staff.operatorId),
       d.store.getFreeToken(staff.operatorId),
     ]);
     // Only the whole list says which stations are gone.
     if (!stations.truncated && !scope) await forgetRemoved(d, stations.data);
-    sync = await syncActiveSessions(
+    sync = await syncSessionsInView(
       d,
       stations.data.map((s) => s.id),
     );
@@ -701,16 +747,26 @@ export async function loadStation(
   // Running sessions and open faults are the charger's state now, which they need to
   // operate it.
   const since = await observeStationSince(d, staff, [s]);
+  let sites: HostSites | null;
   try {
+    // And only what is attributed to one of their sites: sessions by the site key they
+    // carry, commands by the site recorded with them.
+    sites = await hostSitesOf(d.ivora);
+    const commandQuery = {
+      stationId,
+      limit: 10,
+      since,
+      sites: siteKeys(sites),
+    };
     [faults, locations, commands, token, free] = await Promise.all([
       d.ivora.listFaults(stationId, { limit: 20 }),
       d.ivora.listAllLocations(),
-      d.store.listCommands(staff.operatorId, { stationId, limit: 10, since }),
+      d.store.listCommands(staff.operatorId, commandQuery),
       d.store.getStaffToken(staff.operatorId),
       d.store.getFreeToken(staff.operatorId),
     ]);
     // Last, so a 429 in it stops this load's Ivora reads without failing the page.
-    sync = await syncActiveSessions(d, [stationId]);
+    sync = await syncSessionsInView(d, [stationId]);
     ended = await endedSessions(d, stationId, {
       before: o.endedBefore,
       limit: ENDED_PAGE,
@@ -720,11 +776,7 @@ export async function loadStation(
       commands.some((c) => c.phase === "pending" && c.operationId)
     ) {
       await refreshPending(d, staff.operatorId, commands);
-      commands = await d.store.listCommands(staff.operatorId, {
-        stationId,
-        limit: 10,
-        since,
-      });
+      commands = await d.store.listCommands(staff.operatorId, commandQuery);
     }
   } catch (e) {
     if (!(e instanceof IvoraError)) throw e;
@@ -735,7 +787,8 @@ export async function loadStation(
   const staffToken = token?.idToken ?? null;
   const freeToken = free?.idToken ?? null;
   const stalledIds = stalledOf(sync.sessions);
-  const txs = [...sync.sessions, ...ended].map(asTransaction);
+  const endedInView = ended.filter((t) => atHostSite(sites, t.siteKey));
+  const txs = [...sync.sessions, ...endedInView].map(asTransaction);
   const shown = txs.filter(
     (t) => running(t) || afterSince(since, s.id, t.started_at),
   );
@@ -764,8 +817,10 @@ export async function loadStation(
         afterSince(since, s.id, ended[ended.length - 1].startedAt)
           ? ended[ended.length - 1].transactionId
           : null,
+      // Ivora's faults carry no site, so a cleared one can't be attributed: a host user
+      // gets the charger's open faults (its state now) and no fault history.
       faults: faults
-        .filter((f) => f.open || afterSince(since, s.id, f.opened_at))
+        .filter((f) => f.open || since === null)
         .map((f) => faultView(f, s)),
       commands: views,
       sessionsComplete: sync.complete,
@@ -1105,6 +1160,10 @@ async function commandInScope(d: LiveDeps, actor: Staff, c: LiveCommand) {
   if (actor.role !== HOST_ROLE) return;
   const s = await d.ivora.getStation(c.stationId);
   if (!may(actor, c.action, s.location_id ?? null)) throw notAllowed();
+  // And recorded at one of their sites: a command the charger got elsewhere is not
+  // theirs to read or send again.
+  if (!atHostSite(await hostSitesOf(d.ivora), c.siteId))
+    throw new IvoraError(404, "not_found", "Not found.");
 }
 
 /**
@@ -1227,11 +1286,19 @@ async function runningAt(
   d: LiveDeps,
   stationId: number,
 ): Promise<Transaction[]> {
-  const sync = await syncActiveSessions(d, [stationId], { fresh: true });
+  const sync = await syncSessionsInView(d, [stationId], { fresh: true });
   if (!sync.complete)
     throw new LiveError(
       "not_ready",
       "Ivora could not confirm which sessions are running on this charger just now. Try again in a moment; nothing was sent.",
+    );
+  // A session on this charger that is not in a host user's view (it carries no key of
+  // their sites) can't be named in a confirmation, so nothing that could end or
+  // collide with it is sent: no command at all while one is running.
+  if (sync.hidden.some((t) => t.active))
+    throw new LiveError(
+      "not_ready",
+      "A session that is not in your view is running on this charger, so no command is sent from here. Ask the operator.",
     );
   return sync.sessions.map(asTransaction).filter(running);
 }

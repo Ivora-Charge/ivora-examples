@@ -88,10 +88,23 @@ export async function loadHostAccess(
       .eq("operator_id", operatorId)
       .eq("host_id", hostId),
   );
+  const siteIds = (sites ?? []).map((s) => Number(s.location_id));
+  const { data: keys } = siteIds.length
+    ? check(
+        await svc
+          .from("cpo_sites")
+          .select("location_id, id")
+          .eq("operator_id", operatorId)
+          .in("location_id", siteIds),
+      )
+    : { data: [] };
   return {
     id: host.id,
     name: host.name,
-    siteIds: (sites ?? []).map((s) => Number(s.location_id)),
+    siteIds,
+    siteKeys: Object.fromEntries(
+      (keys ?? []).map((k) => [Number(k.location_id), k.id as string]),
+    ),
     siteSince: Object.fromEntries(
       (sites ?? []).map((s) => [
         Number(s.location_id),
@@ -174,6 +187,28 @@ export function createSupabaseHostStore(): HostStore {
           p_location_id: locationId,
           p_host_id: hostId,
         }),
+      );
+    },
+    async ensureSite(actor, locationId) {
+      const { data } = check(
+        await svc().rpc("cpo_ensure_site", {
+          p_operator_id: actor.operatorId,
+          p_actor_id: actor.userId,
+          p_location_id: locationId,
+        }),
+      );
+      if (typeof data !== "string") throw new Error("Site key not stored");
+      return data;
+    },
+    async siteKeys(operatorId) {
+      const { data } = check(
+        await svc()
+          .from("cpo_sites")
+          .select("location_id, id")
+          .eq("operator_id", operatorId),
+      );
+      return Object.fromEntries(
+        (data ?? []).map((r) => [Number(r.location_id), r.id as string]),
       );
     },
     async faultRecipients(locationId, stationId) {

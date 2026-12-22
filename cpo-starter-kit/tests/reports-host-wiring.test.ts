@@ -44,9 +44,13 @@ const hostUser: Staff = {
     name: "Sample Host",
     siteIds: [10],
     siteSince: { 10: SINCE },
+    siteKeys: { 10: "site-key-10" },
     permissions: NO_PERMISSIONS,
   },
 };
+
+/** What Ivora copies onto a session or bill that starts at site 10. */
+const AT_10 = { cpo_site_id: "site-key-10" };
 
 const checkout = (reference: string, at: string): ReportCheckout => ({
   id: reference,
@@ -91,13 +95,28 @@ function deps(): ReportsDeps {
       truncated: false,
     }),
     listAllLocations: async () => ({
-      data: [{ id: 10, name: "Site 10", time_zone: "UTC" }],
+      data: [
+        {
+          id: 10,
+          name: "Site 10",
+          time_zone: "UTC",
+          metadata: { cpo_site_id: "site-key-10" },
+        },
+      ],
       truncated: false,
     }),
     listSessions: async () => ({
       data: [
-        { id: 1, station_id: 7, started_at: AFTER },
-        { id: 2, station_id: 7, started_at: BEFORE },
+        { id: 1, station_id: 7, started_at: AFTER, location_metadata: AT_10 },
+        { id: 2, station_id: 7, started_at: BEFORE, location_metadata: AT_10 },
+        // After the assignment, but with no site key and with another site's.
+        { id: 3, station_id: 7, started_at: AFTER, location_metadata: {} },
+        {
+          id: 4,
+          station_id: 7,
+          started_at: AFTER,
+          location_metadata: { cpo_site_id: "another-site" },
+        },
       ] as SessionListItem[],
       next_cursor: null,
     }),
@@ -105,9 +124,11 @@ function deps(): ReportsDeps {
       data: [
         ["bill_after", AFTER],
         ["bill_before", BEFORE],
+        ["bill_no_key", AFTER],
       ].map(([id, at]) => ({
         id,
         station_id: 7,
+        location_metadata: id === "bill_no_key" ? {} : AT_10,
         created_at: at,
         transaction_id: null,
         status: "open",
@@ -179,8 +200,11 @@ describe("a host user's assignment times reach the Reports page and export", () 
     expect(ids("ivoraSessions", "rows")).toEqual([1]);
     expect(ids("ivoraBills", "bills")).toEqual(["bill_after"]);
     expect(filters.length).toBeGreaterThan(0);
-    for (const f of filters)
+    for (const f of filters) {
       expect(f.stationSince).toEqual({ 7: Date.parse(SINCE) });
+      // And their host with its sites in order, for the kit's own checkouts.
+      expect(f.host).toEqual({ id: "host-1", locationIds: [10] });
+    }
   });
 
   it("limits the CSV export", async () => {
@@ -191,7 +215,10 @@ describe("a host user's assignment times reach the Reports page and export", () 
     const csv = await res.text();
     expect(csv).toContain("ck_after");
     expect(csv).not.toContain("ck_before");
-    for (const f of filters)
+    for (const f of filters) {
       expect(f.stationSince).toEqual({ 7: Date.parse(SINCE) });
+      // And their host with its sites in order, for the kit's own checkouts.
+      expect(f.host).toEqual({ id: "host-1", locationIds: [10] });
+    }
   });
 });

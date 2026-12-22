@@ -22,6 +22,9 @@ import { PGlite } from "@electric-sql/pglite";
 // host-commands-since.test.ts). The services (loadReportsContext, loadLive,
 // loadStation) and the stores (reports, live commands, station sites) are the real
 // ones; only the Ivora client is a fake, whose station list says where the charger is.
+// The fake also keeps each location's metadata (a PATCH merges, as the API does) and
+// copies it onto every session and bill when it starts, so the last part of this file
+// tests attribution by the site key (`cpo_site_id`) each row carries.
 
 vi.mock("next/headers", () => ({
   cookies: async () => ({ getAll: () => [], set: () => undefined }),
@@ -36,7 +39,7 @@ import {
   recordStationSite,
   type StationWatchDeps,
 } from "@/lib/server/hosts/station-watch";
-import type { IvoraClient } from "@/lib/server/ivora";
+import { IvoraError, type IvoraClient } from "@/lib/server/ivora";
 import { loadLive, loadStation, type LiveDeps } from "@/lib/server/live";
 import { createSupabaseLiveStore } from "@/lib/server/live/supabase";
 import {
@@ -45,7 +48,21 @@ import {
   type ReportsDeps,
 } from "@/lib/server/reports";
 import { createSupabaseReportsStore } from "@/lib/server/reports/supabase";
-import { observeStationSince, stationSinceOf } from "@/lib/server/scope";
+import {
+  forStaff,
+  observeStationSince,
+  stationSinceOf,
+} from "@/lib/server/scope";
+import {
+  assignSite,
+  HostError,
+  loadHosts,
+  writeSiteKeys,
+  type HostDeps,
+} from "@/lib/server/hosts";
+import { createSupabaseHostStore } from "@/lib/server/hosts/supabase";
+import { SITE_KEY, writeSiteKey } from "@/lib/server/hosts/site-keys";
+import { createLiveClient } from "@/lib/server/ivora/live";
 import { serviceClient } from "@/lib/server/supabase";
 import type { Staff } from "@/lib/server/team/types";
 
@@ -57,19 +74,53 @@ let hostB: string;
 
 // ---- PostgREST, answered from PGlite ----
 
-const CASTS: Record<string, string> = {
-  operator_id: "uuid",
-  station_id: "bigint",
-  requested_at: "timestamptz",
-};
-const OPS: Record<string, string> = { eq: "=", gte: ">=" };
+/** The tables the stores read directly, with the column types of each (for casts). */
+const TABLES = [
+  "cpo_live_commands",
+  "cpo_hosts",
+  "cpo_host_sites",
+  "cpo_active_sessions",
+  "cpo_active_marks",
+  "cpo_sites",
+  "cpo_staff_tokens",
+  "cpo_free_tokens",
+];
+const types: Record<string, Record<string, string>> = {};
+async function typesOf(table: string) {
+  if (!types[table]) {
+    const { rows } = await pg.query<{ column_name: string; udt_name: string }>(
+      "select column_name, udt_name from information_schema.columns where table_schema='public' and table_name=$1",
+      [table],
+    );
+    types[table] = Object.fromEntries(
+      rows.map((r) => [r.column_name, r.udt_name]),
+    );
+  }
+  return types[table];
+}
+const OPS: Record<string, string> = { eq: "=", gte: ">=", gt: ">", lt: "<" };
 
 /** `col.op.value` -> SQL with the value as a parameter; anything else is refused. */
-function condition(text: string, params: unknown[]): string {
+function condition(
+  text: string,
+  params: unknown[],
+  cols: Record<string, string>,
+): string {
   const [, col, op, value] = /^([a-z_]+)\.([a-z]+)\.(.*)$/.exec(text) ?? [];
-  if (!CASTS[col] || !OPS[op]) throw new Error(`unsupported: ${text}`);
+  if (!cols[col]) throw new Error(`unsupported: ${text}`);
+  if (op === "is" && value === "null") return `${col} is null`;
+  if (op === "in") {
+    params.push(
+      value
+        .replace(/^\(|\)$/g, "")
+        .split(",")
+        .filter(Boolean),
+    );
+    return `${col} = any($${params.length}::${cols[col]}[])`;
+  }
+  if (!OPS[op]) throw new Error(`unsupported: ${text}`);
   params.push(value);
-  return `${col} ${OPS[op]} $${params.length}::${CASTS[col]}`;
+  return `${col} ${OPS[op]} $${params.length}::${cols[col]}`;
 }
 
 /** Splits at commas outside parentheses. */
@@ -89,11 +140,15 @@ function topLevel(s: string): string[] {
   return out;
 }
 
-function logic(text: string, params: unknown[]): string {
+function logic(
+  text: string,
+  params: unknown[],
+  cols: Record<string, string>,
+): string {
   const m = /^(and|or)\((.*)\)$/.exec(text);
-  if (!m) return condition(text, params);
+  if (!m) return condition(text, params, cols);
   return `(${topLevel(m[2])
-    .map((p) => logic(p, params))
+    .map((p) => logic(p, params, cols))
     .join(m[1] === "and" ? " and " : " or ")})`;
 }
 
@@ -112,8 +167,6 @@ const plain = (rows: Record<string, unknown>[]) =>
     ),
   );
 
-const SCALAR = new Set(["cpo_report_totals_at", "cpo_report_totals"]);
-
 async function answer(request: Request): Promise<unknown> {
   const url = new URL(request.url);
   const rpc = /\/rest\/v1\/rpc\/([a-z_]+)$/.exec(url.pathname);
@@ -124,20 +177,34 @@ async function answer(request: Request): Promise<unknown> {
       `select * from public.${rpc[1]}(${keys.map((k, i) => `${k} => $${i + 1}`).join(", ")})`,
       keys.map((k) => args[k]),
     );
-    return SCALAR.has(rpc[1]) ? rows[0][rpc[1]] : plain(rows);
+    // A function that returns one value has one column, named like the function.
+    const scalar =
+      rows.length === 1 &&
+      Object.keys(rows[0]).length === 1 &&
+      rpc[1] in rows[0];
+    return scalar ? rows[0][rpc[1]] : plain(rows);
   }
-  if (!url.pathname.endsWith("/rest/v1/cpo_live_commands"))
-    throw new Error(`unsupported: ${url.pathname}`);
+  const table = /\/rest\/v1\/([a-z_]+)$/.exec(url.pathname)?.[1] ?? "";
+  if (!TABLES.includes(table) || request.method !== "GET")
+    throw new Error(`unsupported: ${request.method} ${url.pathname}`);
+  const cols = await typesOf(table);
   const params: unknown[] = [];
   const where: string[] = [];
+  let order = "";
   for (const [k, v] of url.searchParams) {
-    if (k === "or") where.push(logic(`or${v}`, params));
-    else if (CASTS[k]) where.push(condition(`${k}.${v}`, params));
+    if (k === "or") where.push(logic(`or${v}`, params, cols));
+    else if (k === "order") {
+      const [, col, dir] = /^([a-z_]+)\.(asc|desc)/.exec(v) ?? [];
+      if (!cols[col]) throw new Error(`unsupported order: ${v}`);
+      order = `order by ${col} ${dir}`;
+    } else if (cols[k]) where.push(condition(`${k}.${v}`, params, cols));
+    else if (k !== "select" && k !== "limit")
+      throw new Error(`unsupported: ${k}=${v}`);
   }
   const limit = Number(url.searchParams.get("limit") ?? 1000);
   const { rows } = await pg.query<Record<string, unknown>>(
-    `select * from cpo_live_commands ${where.length ? `where ${where.join(" and ")}` : ""}
-     order by requested_at desc limit ${limit}`,
+    `select * from ${table} ${where.length ? `where ${where.join(" and ")}` : ""}
+     ${order} limit ${limit}`,
     params,
   );
   return plain(rows);
@@ -154,6 +221,76 @@ const where: Record<number, number | null> = {
   [MOVING]: SITE_A,
   [STAYS_AT_B]: SITE_B,
 };
+
+/**
+ * Each location's metadata in the fake Ivora, kept as the API keeps it: a PATCH merges
+ * the pairs sent and leaves every other key (see mergeLocationMetadata below).
+ */
+const meta: Record<number, Record<string, string>> = {};
+const SITES: Record<number, string> = {
+  [SITE_A]: "Sample Site A",
+  [SITE_B]: "Sample Site B",
+};
+/** Sites added by the site key tests below (assigned to no host until they say so). */
+const SITE_C = 30;
+const SITE_D = 40;
+const SITE_E = 50;
+const place = (id: number) => ({
+  id,
+  name: SITES[id],
+  time_zone: "UTC",
+  metadata: { ...(meta[id] ?? {}) },
+});
+
+/** Sessions and their bills in the fake Ivora, newest first. */
+interface FakeSession {
+  id: number;
+  name: string;
+  station_id: number;
+  started_at: string;
+  ended_at: string | null;
+  active: boolean;
+  location_metadata: Record<string, string>;
+}
+const sessions: FakeSession[] = [];
+/**
+ * A session starts on a charger now, however it was started (a driver's tap, an RFID
+ * card, a roaming partner): Ivora copies the metadata of the charger's location onto
+ * it and onto its bill, and never changes that copy.
+ */
+function charge(name: string, station: number, o: { active?: boolean } = {}) {
+  const at = new Date().toISOString();
+  const site = where[station];
+  sessions.unshift({
+    id: 5000 + sessions.length,
+    name,
+    station_id: station,
+    started_at: at,
+    ended_at: o.active ? null : at,
+    active: Boolean(o.active),
+    location_metadata: { ...(site === null ? {} : (meta[site] ?? {})) },
+  });
+}
+const billOf = (s: FakeSession) => ({
+  id: `bill-${s.name}`,
+  station_id: s.station_id,
+  connector_id: s.station_id * 10 + 1,
+  tariff_id: 9401,
+  hold_minor: 0,
+  currency: "USD",
+  status: "final" as const,
+  total_minor: 100,
+  transaction_id: s.id,
+  created_at: s.started_at,
+  finalized_at: s.started_at,
+  usage: null,
+  location_metadata: { ...s.location_metadata },
+});
+type Q = { station_id?: number };
+const matching = (q: Q = {}) =>
+  sessions.filter(
+    (x) => q.station_id === undefined || x.station_id === q.station_id,
+  );
 
 const ivora = {
   mode: "demo",
@@ -175,14 +312,35 @@ const ivora = {
     connectors: [],
   }),
   listAllLocations: async () => ({
-    data: [
-      { id: SITE_A, name: "Sample Site A", time_zone: "UTC" },
-      { id: SITE_B, name: "Sample Site B", time_zone: "UTC" },
-    ],
+    data: Object.keys(SITES).map((id) => place(Number(id))),
     truncated: false,
   }),
+  getLocation: async (id: number) => place(id),
+  // Like `PATCH /locations/{id}` with only `metadata`: a merge, key by key.
+  mergeLocationMetadata: async (
+    id: number,
+    pairs: Record<string, string | null>,
+  ) => {
+    await tick();
+    const next = { ...(meta[id] ?? {}) };
+    for (const [k, v] of Object.entries(pairs))
+      if (v === null || v === "") delete next[k];
+      else next[k] = v;
+    meta[id] = next;
+    return place(id);
+  },
   listFaults: async () => [],
-  listTransactions: async () => [],
+  listTransactions: async (q?: Q) => matching(q),
+  listSessions: async (q: Q) => ({ data: matching(q), next_cursor: null }),
+  listBills: async (q: Q) => ({
+    data: matching(q).map(billOf),
+    next_cursor: null,
+  }),
+  getTransaction: async (id: number) => {
+    const found = sessions.find((x) => x.id === id);
+    if (!found) throw new IvoraError(404, "not_found", "Not found.");
+    return found;
+  },
 } as unknown as IvoraClient;
 
 const base = {
@@ -195,8 +353,14 @@ const owner = (): Staff => ({ ...base, operatorId: operator, role: "owner" });
 
 /** A host user, with the site assignment times the database holds now. */
 async function hostUser(hostId: string): Promise<Staff> {
-  const { rows } = await pg.query<{ location_id: number; assigned_at: Date }>(
-    "select location_id, assigned_at from cpo_host_sites where operator_id=$1 and host_id=$2",
+  const { rows } = await pg.query<{
+    location_id: number;
+    assigned_at: Date;
+    key: string | null;
+  }>(
+    `select hs.location_id, hs.assigned_at, s.id as key from cpo_host_sites hs
+     left join cpo_sites s on s.operator_id = hs.operator_id and s.location_id = hs.location_id
+     where hs.operator_id=$1 and hs.host_id=$2`,
     [operator, hostId],
   );
   return {
@@ -209,6 +373,10 @@ async function hostUser(hostId: string): Promise<Staff> {
       siteIds: rows.map((r) => Number(r.location_id)),
       siteSince: Object.fromEntries(
         rows.map((r) => [Number(r.location_id), r.assigned_at.toISOString()]),
+      ),
+      // As loadHostAccess reads them: the kit's key of each of the host's sites.
+      siteKeys: Object.fromEntries(
+        rows.filter((r) => r.key).map((r) => [Number(r.location_id), r.key!]),
       ),
       permissions: NO_PERMISSIONS,
     },
@@ -251,11 +419,22 @@ async function activity(
       [op, station, station * 10 + 1, at],
     )
   ).rows[0].id;
+  // What the kit records when each starts: the checkout its site and that site's host
+  // (the real cpo_snapshot_checkout_host), the command the key of the site it was
+  // sent at (as cpo_record_command_site does).
+  const site = where[station];
+  if (site !== null)
+    await pg.query("select public.cpo_snapshot_checkout_host($1,$2,$3)", [
+      op,
+      checkout,
+      site,
+    ]);
   const command = (
     await pg.query<{ id: string }>(
-      `insert into cpo_live_commands(operator_id,request_id,station_id,action,mode,phase,requested_at)
-       values ($1,gen_random_uuid(),$2,'reset','soft','accepted',$3) returning id`,
-      [op, station, at],
+      `insert into cpo_live_commands(operator_id,request_id,station_id,action,mode,phase,requested_at,site_id)
+       values ($1,gen_random_uuid(),$2,'reset','soft','accepted',$3,
+         (select id from cpo_sites where operator_id=$1 and location_id=$4)) returning id`,
+      [op, station, at, site],
     )
   ).rows[0].id;
   made[name] = { checkout, command };
@@ -368,6 +547,15 @@ beforeAll(async () => {
       "insert into cpo_host_sites(operator_id, location_id, host_id, assigned_at) values ($1,$2,$3,'2020-01-01T00:00:00Z')",
       [operator, site, h],
     );
+  // Both sites have their key, in the kit and on their Ivora location (as after an
+  // assignment), next to a key another tool keeps there.
+  for (const site of [SITE_A, SITE_B]) {
+    const key = await one(
+      "insert into cpo_sites(operator_id, location_id) values ($1,$2) returning id",
+      [operator, site],
+    );
+    meta[site] = { cpo_site_id: key, other_tool: `kept-${site}` };
+  }
   // History from before the kit ever saw the charger anywhere.
   await activity("ancient", MOVING, "2021-06-01T10:00:00Z");
   await activity("unseen", MOVING);
@@ -621,8 +809,9 @@ describe("a round trip nobody looked at", () => {
     expect(await sees(await hostUser(hostA), ROUND)).toEqual(GONE);
   });
 
-  it("the limit: a trip that no sweep, event or page saw leaves the record as it was", async () => {
-    // What the sweep and the webhook close: with neither, the start stays the old one.
+  it("a trip that no sweep, event or page saw: the record stays, and host A still sees nothing of host B's stay", async () => {
+    // With neither the sweep nor a webhook, the start stays the old one. What happened
+    // at host B's site is still not host A's: each row records the site it was at.
     await recordStationSite(watch(), VIA_WEBHOOK);
     const first = (await record(VIA_WEBHOOK)).first_seen_at.getTime();
     await tick();
@@ -631,9 +820,9 @@ describe("a round trip nobody looked at", () => {
     await tick();
     where[VIA_WEBHOOK] = SITE_A;
     expect((await record(VIA_WEBHOOK)).first_seen_at.getTime()).toBe(first);
-    expect(await sees(await hostUser(hostA), VIA_WEBHOOK)).toEqual(
-      all("w-unseen"),
-    );
+    expect(await sees(await hostUser(hostA), VIA_WEBHOOK)).toEqual(NOTHING);
+    expect(await sees(await hostUser(hostB), VIA_WEBHOOK)).toEqual(GONE);
+    expect(await sees(owner(), VIA_WEBHOOK)).toEqual(all("w-unseen"));
   });
 
   it("a webhook event about the charger records its site, read fresh from Ivora", async () => {
@@ -881,5 +1070,406 @@ describe("a host user's start when the record can't be used", () => {
     expect(await observeStationSince(broken, staff, stations)).toBeNull();
     expect(await observeStationSince({}, staff, stations)).toBeNull();
     log.mockRestore();
+  });
+});
+
+// ---- Attribution by site key ----
+//
+// Ivora copies a location's metadata onto each session and bill when it starts. The
+// fake above does the same (charge()), so what a host user sees below is decided by
+// the key each row carries, whatever the kit knew about the charger at the time.
+
+describe("attribution by the site key each row carries", () => {
+  const KEYED = 31;
+  const UNSEEN = 32;
+  const AT_C = 33;
+  const keyOf = async (site: number) =>
+    (
+      await pg.query<{ id: string }>(
+        "select id from cpo_sites where operator_id=$1 and location_id=$2",
+        [operator, site],
+      )
+    ).rows[0]?.id;
+  const watch = (): StationWatchDeps => ({
+    ivora,
+    stationSites: createSupabaseStationSites(),
+    operators: async () => [operator, otherOperator],
+  });
+  const hosts = (siteKeys: boolean): HostDeps => ({
+    store: createSupabaseHostStore(),
+    ivora,
+    deleteLogin: null,
+    siteKeys,
+  });
+  /** The sessions, bills and running list of one charger, through a staff's client. */
+  async function rows(staff: Staff, station: number) {
+    const c = forStaff({ ivora }, staff).ivora;
+    const of = <T extends { station_id?: number | null }>(list: T[]) =>
+      list.filter((x) => x.station_id === station);
+    const name = (id: number | null | undefined) =>
+      sessions.find((x) => x.id === id)?.name ?? String(id);
+    const [listed, bills, txs] = await Promise.all([
+      c.listSessions({}),
+      c.listBills({}),
+      c.listTransactions({}),
+    ]);
+    return {
+      sessions: of(listed.data)
+        .map((x) => name(x.id))
+        .sort(),
+      bills: of(bills.data)
+        .map((b) => name(b.transaction_id))
+        .sort(),
+      transactions: of(txs)
+        .map((x) => name(x.id))
+        .sort(),
+    };
+  }
+  const each = (...names: string[]) => ({
+    sessions: [...names].sort(),
+    bills: [...names].sort(),
+    transactions: [...names].sort(),
+  });
+  const idOf = (name: string) => sessions.find((x) => x.name === name)!.id;
+
+  beforeAll(async () => {
+    // The owner is a real staff row: the functions that change sites check it.
+    await pg.query("insert into auth.users(id, email) values ($1, $2)", [
+      base.userId,
+      base.email,
+    ]);
+    await pg.query(
+      "insert into cpo_staff(operator_id, user_id, email, role) values ($1,$2,$3,'owner')",
+      [operator, base.userId, base.email],
+    );
+    for (const [site, h] of [
+      [SITE_A, hostA],
+      [SITE_B, hostB],
+    ] as const)
+      await pg.query(
+        "update cpo_host_sites set host_id=$3, assigned_at='2020-01-01T00:00:00Z' where operator_id=$1 and location_id=$2",
+        [operator, site, h],
+      );
+    where[KEYED] = SITE_A;
+    where[UNSEEN] = SITE_A;
+    where[STAYS_AT_B] = SITE_B;
+  });
+
+  it("A -> B -> A, each move seen by the sweep: every session stays with the site it started at", async () => {
+    await recordAllStationSites(watch());
+    await tick();
+    charge("k-a1", KEYED);
+    await activity("k-a1", KEYED);
+    where[KEYED] = SITE_B;
+    await recordAllStationSites(watch());
+    await tick();
+    charge("k-b", KEYED);
+    await activity("k-b", KEYED);
+    // While the charger is at host B's site, B sees its own session only.
+    expect(await rows(await hostUser(hostB), KEYED)).toEqual(each("k-b"));
+    expect(await rows(await hostUser(hostA), KEYED)).toEqual(each());
+    where[KEYED] = SITE_A;
+    await recordAllStationSites(watch());
+    await tick();
+    charge("k-a2", KEYED);
+    await activity("k-a2", KEYED);
+    // Back at A: host A never gets B's session or bill, by the key they carry.
+    const a = await hostUser(hostA);
+    expect(await rows(a, KEYED)).toEqual(each("k-a1", "k-a2"));
+    expect(await rows(await hostUser(hostB), KEYED)).toEqual(each());
+    await expect(
+      forStaff({ ivora }, a).ivora.getTransaction(idOf("k-b")),
+    ).rejects.toMatchObject({ status: 403 });
+    // The kit's own rows: the time window still applies on top (second guard).
+    expect(await sees(a, KEYED)).toEqual(all("k-a2"));
+    expect(await sees(await hostUser(hostB), KEYED)).toEqual(GONE);
+  });
+
+  it("A -> B -> A that no sweep, event or page saw: still nothing of B's stay for A", async () => {
+    await recordStationSite(watch(), UNSEEN);
+    await tick();
+    charge("u-a1", UNSEEN);
+    await activity("u-a1", UNSEEN);
+    where[UNSEEN] = SITE_B;
+    charge("u-b", UNSEEN);
+    await activity("u-b", UNSEEN);
+    where[UNSEEN] = SITE_A;
+    charge("u-a2", UNSEEN);
+    await activity("u-a2", UNSEEN);
+    // The kit's record never changed, so the time window alone would show it all.
+    const a = await hostUser(hostA);
+    expect(await rows(a, UNSEEN)).toEqual(each("u-a1", "u-a2"));
+    expect(await sees(a, UNSEEN)).toEqual(all("u-a1", "u-a2"));
+    await expect(
+      forStaff({ ivora }, a).ivora.getTransaction(idOf("u-b")),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(await rows(await hostUser(hostB), UNSEEN)).toEqual(each());
+    expect(await sees(await hostUser(hostB), UNSEEN)).toEqual(GONE);
+  });
+
+  it("leaves operator staff as before: every row, with or without a key", async () => {
+    expect(await rows(owner(), KEYED)).toEqual(each("k-a1", "k-b", "k-a2"));
+    expect(await rows(owner(), UNSEEN)).toEqual(each("u-a1", "u-b", "u-a2"));
+    expect(await sees(owner(), KEYED)).toEqual(all("k-a1", "k-b", "k-a2"));
+    // The operator's client is the project's own: nothing is filtered by key.
+    expect(forStaff({ ivora }, owner()).ivora).toBe(ivora);
+  });
+
+  it("writes nothing to Ivora while the Site hosts module is off, and nothing on a page view", async () => {
+    SITES[SITE_C] = "Sample Site C";
+    meta[SITE_C] = { other_tool: "kept-30", billing_ref: "B-30" };
+    where[AT_C] = SITE_C;
+    const before = JSON.stringify(meta);
+    expect(await assignSite(hosts(false), owner(), SITE_C, hostA)).toEqual({
+      siteKey: "missing",
+    });
+    await expect(writeSiteKeys(hosts(false), owner())).rejects.toThrow(
+      HostError,
+    );
+    // The Hosts page reads and reports; it writes nothing either.
+    const page = await loadHosts(hosts(true), owner());
+    if (!page.ok) throw new Error(page.error);
+    expect(page.sites.find((x) => x.id === SITE_C)?.siteKey).toBe("missing");
+    expect(page.sites.find((x) => x.id === SITE_A)?.siteKey).toBe("ok");
+    expect(JSON.stringify(meta)).toBe(before);
+    // A host user may not ask for the write.
+    await expect(
+      writeSiteKeys(hosts(true), await hostUser(hostA)),
+    ).rejects.toThrow(HostError);
+    expect(JSON.stringify(meta)).toBe(before);
+  });
+
+  it("hides RFID and roaming sessions at a site without a key, also after the key is written", async () => {
+    await recordStationSite(watch(), AT_C);
+    await tick();
+    // Started by a card or a roaming partner, with no checkout in the kit: the
+    // session carries what the location carried, which is no site key.
+    charge("c-untagged", AT_C);
+    expect(await rows(await hostUser(hostA), AT_C)).toEqual(each());
+    // The owner asks for the missing keys on the Hosts page, with the module on.
+    expect(await writeSiteKeys(hosts(true), owner())).toEqual({
+      ok: 3,
+      conflicts: 0,
+      failed: 0,
+    });
+    const key = await keyOf(SITE_C);
+    expect(key).toMatch(/^[0-9a-f-]{36}$/);
+    // Merged: the kit's one pair, and every other key as it was.
+    expect(meta[SITE_C]).toEqual({
+      other_tool: "kept-30",
+      billing_ref: "B-30",
+      [SITE_KEY]: key,
+    });
+    expect(meta[SITE_A].other_tool).toBe("kept-10");
+    charge("c-tagged", AT_C);
+    // Ivora never changes a copy: the earlier session stays hidden.
+    expect(await rows(await hostUser(hostA), AT_C)).toEqual(each("c-tagged"));
+    expect(await rows(owner(), AT_C)).toEqual(each("c-untagged", "c-tagged"));
+    // Asking again writes nothing.
+    const before = JSON.stringify(meta);
+    await writeSiteKeys(hosts(true), owner());
+    expect(JSON.stringify(meta)).toBe(before);
+  });
+
+  it("assigning a site with the module on writes its key first, and only that key", async () => {
+    SITES[SITE_D] = "Sample Site D";
+    meta[SITE_D] = { other_tool: "kept-40" };
+    expect(await assignSite(hosts(true), owner(), SITE_D, hostB)).toEqual({
+      siteKey: "ok",
+    });
+    const key = await keyOf(SITE_D);
+    expect(meta[SITE_D]).toEqual({ other_tool: "kept-40", [SITE_KEY]: key });
+    // The key is the site's, not the host's: it stays when the site changes hands.
+    await assignSite(hosts(true), owner(), SITE_D, hostA);
+    await assignSite(hosts(true), owner(), SITE_D, null);
+    expect(await keyOf(SITE_D)).toBe(key);
+    expect(meta[SITE_D][SITE_KEY]).toBe(key);
+    // Nothing in it names a host.
+    expect(JSON.stringify(meta)).not.toMatch(/Sample Host|@/);
+  });
+
+  it("two writers at once: another tool's key survives, and two site keys end as one conflict", async () => {
+    SITES[SITE_E] = "Sample Site E";
+    meta[SITE_E] = { other_tool: "kept-50" };
+    const mine = "11111111-1111-4111-8111-111111111111";
+    const theirs = "22222222-2222-4222-8222-222222222222";
+    // Another tool sets its own key while the kit writes: both are kept.
+    const [state] = await Promise.all([
+      writeSiteKey(ivora, SITE_E, mine, "t1"),
+      ivora.mergeLocationMetadata(SITE_E, { billing_ref: "B-50" }, "other"),
+    ]);
+    expect(state).toBe("ok");
+    expect(meta[SITE_E]).toEqual({
+      other_tool: "kept-50",
+      billing_ref: "B-50",
+      [SITE_KEY]: mine,
+    });
+    // Two installations write different site keys at once. Ivora keeps one value per
+    // key, so one of the two is left and nothing else is lost. The installation whose
+    // key is not there finds a conflict the next time it reads (every host view reads
+    // the locations first), and does not write again.
+    delete meta[SITE_E][SITE_KEY];
+    await Promise.all([
+      writeSiteKey(ivora, SITE_E, mine, "t2"),
+      writeSiteKey(ivora, SITE_E, theirs, "t2"),
+    ]);
+    const left = meta[SITE_E][SITE_KEY];
+    expect([mine, theirs]).toContain(left);
+    expect(meta[SITE_E]).toEqual({
+      other_tool: "kept-50",
+      billing_ref: "B-50",
+      [SITE_KEY]: left,
+    });
+    const lost = left === mine ? theirs : mine;
+    expect(await writeSiteKey(ivora, SITE_E, lost, "t3")).toBe("conflict");
+    expect(await writeSiteKey(ivora, SITE_E, left, "t3")).toBe("ok");
+    expect(meta[SITE_E][SITE_KEY]).toBe(left);
+    // A location that carries another key is never written to.
+    const before = JSON.stringify(meta);
+    expect(await writeSiteKey(ivora, SITE_A, mine, "t3")).toBe("conflict");
+    expect(JSON.stringify(meta)).toBe(before);
+    delete SITES[SITE_E];
+    delete meta[SITE_E];
+  });
+
+  it("the live client sends only the kit's pair, as a PATCH of the location", async () => {
+    const calls: { method: string; url: string; body: unknown; key: string }[] =
+      [];
+    const client = createLiveClient({
+      apiKey: "test-key",
+      tenantId: "42",
+      baseUrl: "https://api.example.test/v1",
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const r = new Request(input, init);
+        calls.push({
+          method: r.method,
+          url: r.url,
+          body: r.method === "GET" ? null : await r.json(),
+          key: r.headers.get("idempotency-key") ?? "",
+        });
+        return Response.json({
+          id: SITE_A,
+          name: "Sample Site A",
+          metadata: { [SITE_KEY]: "k" },
+        });
+      }) as typeof fetch,
+    });
+    await client.mergeLocationMetadata(
+      SITE_A,
+      { [SITE_KEY]: "k" },
+      "idem-key-1",
+    );
+    expect(calls).toEqual([
+      {
+        method: "PATCH",
+        url: "https://api.example.test/v1/tenants/42/locations/10",
+        body: { metadata: { [SITE_KEY]: "k" } },
+        key: "idem-key-1",
+      },
+    ]);
+  });
+
+  it("a site whose location carries another key: hidden from its host, and staff are told", async () => {
+    await recordAllStationSites(watch());
+    await tick();
+    charge("b-ok", STAYS_AT_B);
+    await activity("b-ok", STAYS_AT_B);
+    const b = await hostUser(hostB);
+    expect(await rows(b, STAYS_AT_B)).toEqual(each("b-ok"));
+    expect(await sees(b, STAYS_AT_B)).toEqual(all("b-ok"));
+    // Someone changes the key on the Ivora location (another installation, or by hand).
+    const kept = meta[SITE_B][SITE_KEY];
+    meta[SITE_B][SITE_KEY] = "33333333-3333-4333-8333-333333333333";
+    charge("b-other", STAYS_AT_B);
+    expect(await rows(b, STAYS_AT_B)).toEqual(each());
+    expect(await sees(b, STAYS_AT_B)).toEqual(NOTHING);
+    // Staff see everything, and the Hosts page says which site is in conflict.
+    expect(await rows(owner(), STAYS_AT_B)).toEqual(each("b-ok", "b-other"));
+    const page = await loadHosts(hosts(true), owner());
+    if (!page.ok) throw new Error(page.error);
+    expect(page.sites.find((x) => x.id === SITE_B)?.siteKey).toBe("conflict");
+    // The kit does not overwrite it.
+    const before = JSON.stringify(meta);
+    expect((await writeSiteKeys(hosts(true), owner())).conflicts).toBe(1);
+    expect(JSON.stringify(meta)).toBe(before);
+    // The same key on two locations (a copied location) is a conflict for both.
+    meta[SITE_B][SITE_KEY] = meta[SITE_A][SITE_KEY];
+    expect(await rows(await hostUser(hostA), KEYED)).toEqual(each());
+    expect(await rows(b, STAYS_AT_B)).toEqual(each());
+    meta[SITE_B][SITE_KEY] = kept;
+    expect(await rows(b, STAYS_AT_B)).toEqual(each("b-ok"));
+    expect(await rows(await hostUser(hostA), KEYED)).toEqual(
+      each("k-a1", "k-a2"),
+    );
+  });
+
+  it("records the site on a new command, and shows a host only commands of their sites", async () => {
+    const store = createSupabaseLiveStore();
+    const claim = async (name: string, at?: { siteId: number | null }) => {
+      const { command } = await store.claim(
+        owner(),
+        {
+          requestId: crypto.randomUUID(),
+          stationId: STAYS_AT_B,
+          action: "reset",
+          connectorId: null,
+          transactionId: null,
+          mode: "soft",
+          confirmedSessions: [],
+        },
+        at,
+      );
+      await store.record(operator, command.id, { phase: "accepted" });
+      made[name] = { checkout: "", command: command.id };
+      return command;
+    };
+    await tick();
+    const here = await claim("c-here", { siteId: SITE_B });
+    expect(here.siteId).toBe(await keyOf(SITE_B));
+    // A command with no site recorded (an older row, or a site without a key).
+    expect((await claim("c-nowhere")).siteId ?? null).toBeNull();
+    // One recorded at another site, as after the charger moved here from it.
+    const moved = await claim("c-elsewhere", { siteId: SITE_A });
+    expect(moved.siteId).toBe(await keyOf(SITE_A));
+    const b = await sees(await hostUser(hostB), STAYS_AT_B);
+    expect(b.live).toEqual(["b-ok", "c-here"]);
+    expect(b.station).toEqual(["b-ok", "c-here"]);
+    const o = await sees(owner(), STAYS_AT_B);
+    for (const name of ["b-ok", "c-here", "c-nowhere", "c-elsewhere"])
+      expect(o.station).toContain(name);
+  });
+
+  it("records the site key of a tracked session, and closes the new objects to browser roles", async () => {
+    await pg.query(
+      "select public.cpo_track_session_at(9001, $1, 1, 1, 'x', now(), null, null, true, $2)",
+      [STAYS_AT_B, "key-of-site"],
+    );
+    const { rows: tracked } = await pg.query<{ site_key: string | null }>(
+      "select site_key from cpo_active_sessions where transaction_id = 9001",
+    );
+    expect(tracked[0].site_key).toBe("key-of-site");
+    await pg.query(
+      "delete from cpo_active_sessions where transaction_id = 9001",
+    );
+    for (const role of ["anon", "authenticated"]) {
+      await pg.exec(`set role ${role}`);
+      try {
+        for (const sql of [
+          "select * from cpo_sites",
+          `select public.cpo_ensure_site('${operator}', '${base.userId}', 10)`,
+          `select public.cpo_record_command_site('${operator}', gen_random_uuid(), 10)`,
+          `select * from public.cpo_host_report_totals('${operator}', '${hostA}', '{10}', '{7}', array[now()], now(), now(), null, null)`,
+        ])
+          await expect(pg.query(sql)).rejects.toThrow(/permission denied/);
+      } finally {
+        await pg.exec("reset role");
+      }
+    }
+    // Only an owner or manager gets a site its key.
+    await expect(
+      pg.query("select public.cpo_ensure_site($1, gen_random_uuid(), 10)", [
+        operator,
+      ]),
+    ).rejects.toThrow(/cpo_not_allowed/);
   });
 });

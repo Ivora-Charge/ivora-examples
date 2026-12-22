@@ -19,6 +19,7 @@ import { HOST_ROLE } from "../../roles";
 import type { StationSiteStore } from "../hosts/station-sites";
 import {
   afterSince,
+  hostSitesOf,
   narrow,
   observeStationSince,
   type SiteScope,
@@ -312,11 +313,15 @@ export function stationContext(
 export const reportFilter = (
   staff: Staff,
   context: Pick<ReportsContext, "query" | "stationIds"> &
-    Partial<Pick<ReportsContext, "stationSince">>,
+    Partial<Pick<ReportsContext, "stationSince" | "hostSites">>,
 ): ReportFilter => ({
   operatorId: staff.operatorId,
   stationIds: context.stationIds ?? (staff.role === HOST_ROLE ? [] : null),
   stationSince: context.stationSince ?? (staff.role === HOST_ROLE ? {} : null),
+  host:
+    staff.role === HOST_ROLE
+      ? { id: staff.host?.id ?? "", locationIds: context.hostSites ?? [] }
+      : null,
   ...queryFilter(context.query),
 });
 
@@ -547,6 +552,9 @@ async function sessionStart(
     return (await ivora.getTransaction(transactionId)).started_at;
   } catch (e) {
     if (e instanceof IvoraError && e.status === 404) return null;
+    // A session that is not attributed to one of the host's sites: the client refuses
+    // it, and its bill is left out (no start, so not in their history).
+    if (e instanceof IvoraError && e.code === "not_in_scope") return null;
     throw e;
   }
 }
@@ -639,6 +647,11 @@ export interface ReportsContext {
    * to their host and when the charger joined that site. Null for operator staff.
    */
   stationSince: Record<number, number> | null;
+  /**
+   * A host user's sites in order (location IDs): those whose Ivora location carries
+   * the kit's site key. Rows are attributed to these only. Null for operator staff.
+   */
+  hostSites: number[] | null;
   /** The URL named a charger that is not in view (another host's, or none): 404. */
   unknownStation: boolean;
   /** A host user's view: no project-wide figures (GET /stats has no site filter). */
@@ -673,6 +686,7 @@ export async function loadReportsContext(
       d.ivora.listAllLocations(),
     ]);
     const stationSince = await observeStationSince(d, staff, stations.data);
+    const hostSites = await hostSitesOf(d.ivora);
     const tz = reportTimeZone(profile?.timeZone ?? null, locations.data);
     const { query, error } = parseReportQuery(params, tz.zone, d.now());
     return {
@@ -682,6 +696,7 @@ export async function loadReportsContext(
         query,
         stationIds: scope ? stations.data.map((s) => s.id) : null,
         stationSince,
+        hostSites: hostSites ? [...hostSites.keys()] : null,
         unknownStation:
           query.stationId !== null &&
           !stations.data.some((s) => s.id === query.stationId),

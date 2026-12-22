@@ -20,6 +20,7 @@ function query(table: string) {
   const q = {
     select: () => q,
     eq: (k: string, v: unknown) => (filters.push((r) => r[k] === v), q),
+    in: (k: string, v: unknown[]) => (filters.push((r) => v.includes(r[k])), q),
     is: (k: string, v: unknown) => (
       filters.push((r) => (r[k] ?? null) === v),
       q
@@ -76,7 +77,16 @@ import type { Staff } from "@/lib/server/team/types";
 
 const NOW = Date.parse("2026-10-21T15:30:00Z");
 const OP = "op-1";
-const HOST = "host-1";
+const HOST = "00000000-0000-4000-8000-0000000000a1";
+// The kit's site keys: what each site's Ivora location carries as cpo_site_id, and
+// what Ivora copies onto the sessions and bills that start there.
+const KEY_10 = "00000000-0000-4000-8000-000000000010";
+const KEY_20 = "00000000-0000-4000-8000-000000000020";
+const KEY_OF: Record<number, string> = { 10: KEY_10, 20: KEY_20, 30: "other" };
+const SITE_OF: Record<number, number> = { 7: 10, 8: 20, 9: 30 };
+const carried = (station: number) => ({
+  cpo_site_id: KEY_OF[SITE_OF[station]],
+});
 // Site 10 (charger 7) moved to the host on Oct 10; site 20 (charger 8) on Sep 1.
 // Site 30 (charger 9) is another host's.
 const SINCE_7 = Date.parse("2026-10-10T00:00:00Z");
@@ -89,7 +99,8 @@ const session = (id: number, station: number, at: string): SessionListItem =>
     started_at: at,
     ended_at: at,
     active: false,
-  }) as SessionListItem;
+    location_metadata: carried(station),
+  }) as unknown as SessionListItem;
 const bill = (id: string, station: number, at: string): Bill =>
   ({
     id,
@@ -98,7 +109,8 @@ const bill = (id: string, station: number, at: string): Bill =>
     status: "final",
     currency: "USD",
     total_minor: 500,
-  }) as Bill;
+    location_metadata: carried(station),
+  }) as unknown as Bill;
 
 function fakeIvora() {
   const calls = { sessions: [] as Row[], bills: [] as Row[] };
@@ -114,9 +126,9 @@ function fakeIvora() {
     }),
     listAllLocations: async () => ({
       data: [
-        { id: 10, name: "Site 10", time_zone: "UTC" },
-        { id: 20, name: "Site 20", time_zone: "UTC" },
-        { id: 30, name: "Site 30", time_zone: "UTC" },
+        { id: 10, name: "Site 10", time_zone: "UTC", metadata: carried(7) },
+        { id: 20, name: "Site 20", time_zone: "UTC", metadata: carried(8) },
+        { id: 30, name: "Site 30", time_zone: "UTC", metadata: carried(9) },
       ],
       truncated: false,
     }),
@@ -194,8 +206,16 @@ describe("a host user's report history starts at each site's assignment", () => 
         assigned_at: "2026-01-01T00:00:00Z",
       },
     ];
+    db.tables.cpo_sites = [
+      { operator_id: OP, location_id: 10, id: KEY_10 },
+      { operator_id: OP, location_id: 20, id: KEY_20 },
+      { operator_id: OP, location_id: 30, id: "other" },
+      { operator_id: "op-2", location_id: 10, id: "another-operator" },
+    ];
     const host = await loadHostAccess(fake as never, OP, HOST);
     expect(host?.siteIds.sort()).toEqual([10, 20]);
+    // Only their own sites' keys, of their own operator.
+    expect(host?.siteKeys).toEqual({ 10: KEY_10, 20: KEY_20 });
     expect(host?.permissions).toEqual(NO_PERMISSIONS);
     return {
       userId: "00000000-0000-4000-8000-0000000000h1",
@@ -233,15 +253,19 @@ describe("a host user's report history starts at each site's assignment", () => 
 
     // Your sessions: the kit's report functions get the start of each charger.
     db.rpc = (name) =>
-      name === "cpo_report_totals_at" ? { checkouts: 0 } : [];
+      name === "cpo_host_report_totals" ? { checkouts: 0 } : [];
     const sessions = await loadSessions(d, reportFilter(me, c), 1, c.places);
     expect(sessions.ok).toBe(true);
-    const report = db.rpcs.filter((x) => x.name.startsWith("cpo_report_"));
+    // A host user's lists go through the host functions only, with their host and
+    // its sites in order.
+    const report = db.rpcs.filter((x) => /^cpo_(host_)?report_/.test(x.name));
     expect(report.map((x) => x.name).sort()).toEqual([
-      "cpo_report_checkouts_at",
-      "cpo_report_totals_at",
+      "cpo_host_report_checkouts",
+      "cpo_host_report_totals",
     ]);
     for (const { args } of report) {
+      expect(args.p_host_id).toBe(HOST);
+      expect((args.p_location_ids as number[]).sort()).toEqual([10, 20]);
       const ids = args.p_station_ids as number[];
       expect(
         (args.p_station_since as string[]).map((s) => Date.parse(s)),
@@ -255,7 +279,9 @@ describe("a host user's report history starts at each site's assignment", () => 
     });
     expect(csv.ok).toBe(true);
     if (csv.ok) await new Response(csv.body).text();
-    const exported = db.rpcs.find((x) => x.name === "cpo_report_checkouts_at");
+    const exported = db.rpcs.find(
+      (x) => x.name === "cpo_host_report_checkouts",
+    );
     expect(exported?.args.p_station_since).toHaveLength(2);
 
     // All sessions and Bills: Ivora's lists, cut per charger, read from the earliest.
@@ -345,6 +371,7 @@ describe("what a charger without an assignment time shows a host user", () => {
     operatorId: OP,
     stationIds: [7, 8],
     stationSince: { 7: SINCE_7 },
+    host: { id: HOST, locationIds: [10] },
     fromMs: 0,
     toMs: NOW,
     stationId: null,
@@ -353,7 +380,7 @@ describe("what a charger without an assignment time shows a host user", () => {
 
   it("asks the report functions for none of its checkouts", async () => {
     db.rpc = (name) =>
-      name === "cpo_report_totals_at" ? { checkouts: 0 } : [];
+      name === "cpo_host_report_totals" ? { checkouts: 0 } : [];
     const store = createSupabaseReportsStore(() => NOW);
     await store.totals(filter);
     await store.list(filter, { limit: 10 });
@@ -363,6 +390,20 @@ describe("what a charger without an assignment time shows a host user", () => {
     ]);
   });
 
+  it("asks the database for nothing without a host or a site in order", async () => {
+    const store = createSupabaseReportsStore(() => NOW);
+    for (const host of [
+      undefined,
+      null,
+      { id: HOST, locationIds: [] },
+      { id: "", locationIds: [10] },
+    ]) {
+      expect(await store.list({ ...filter, host }, { limit: 10 })).toEqual([]);
+      expect((await store.totals({ ...filter, host })).checkouts).toBe(0);
+    }
+    expect(db.rpcs).toEqual([]);
+  });
+
   it("limits a host user's filter even when no start times were passed", () => {
     const staff = { role: HOST_ROLE, operatorId: OP } as Staff;
     const query = { fromMs: 0, toMs: NOW, stationId: null, status: "all" };
@@ -370,6 +411,12 @@ describe("what a charger without an assignment time shows a host user", () => {
       typeof reportFilter
     >[1];
     expect(reportFilter(staff, context).stationSince).toEqual({});
+    // And to their host's sites in order: none were passed, so none.
+    expect(reportFilter(staff, context).host).toEqual({
+      id: "",
+      locationIds: [],
+    });
+    expect(reportFilter({ ...staff, role: "owner" }, context).host).toBeNull();
     expect(
       reportFilter({ ...staff, role: "owner" }, context).stationSince,
     ).toBeNull();
@@ -426,13 +473,19 @@ describe("bills are dated by their session's start", () => {
 });
 
 describe("a charger's Live page for a newly assigned host", () => {
-  const tx = (id: number, started: string, active = false) => ({
+  const tx = (
+    id: number,
+    started: string,
+    active = false,
+    key: string | null = KEY_10,
+  ) => ({
     id,
     station_id: 7,
     connector_id: 71,
     active,
     started_at: started,
     ended_at: active ? null : started,
+    location_metadata: key ? { cpo_site_id: key } : {},
   });
   const fault = (id: string, openedAt: string, open: boolean) => ({
     id,
@@ -457,7 +510,7 @@ describe("a charger's Live page for a newly assigned host", () => {
       truncated: false,
     }),
     listAllLocations: async () => ({
-      data: [{ id: 10, name: "Site 10" }],
+      data: [{ id: 10, name: "Site 10", metadata: { cpo_site_id: KEY_10 } }],
       truncated: false,
     }),
     listFaults: async () => [
@@ -466,6 +519,10 @@ describe("a charger's Live page for a newly assigned host", () => {
       fault("old", "2026-10-09T00:00:00Z", false),
     ],
     listTransactions: async () => [
+      // After the assignment, but not attributed to the host's site: one with no site
+      // key (an RFID session before the key was written) and one with another site's.
+      tx(5, "2026-10-13T00:00:00Z", false, null),
+      tx(4, "2026-10-13T00:00:00Z", false, "another-site"),
       tx(3, "2026-10-12T00:00:00Z"),
       tx(2, "2026-10-09T00:00:00Z"),
       tx(1, "2026-10-09T00:00:00Z", true),
@@ -504,21 +561,28 @@ describe("a charger's Live page for a newly assigned host", () => {
       name: "Sample Host",
       siteIds: [10],
       siteSince: { 10: new Date(SINCE_7).toISOString() },
+      siteKeys: { 10: KEY_10 },
       permissions: NO_PERMISSIONS,
     },
   };
 
-  it("leaves out ended sessions and cleared faults from before the assignment", async () => {
-    // The running session and the open fault are the charger's state now.
+  it("leaves out ended sessions from before the assignment, sessions of other sites and every cleared fault", async () => {
+    // The running session and the open fault are the charger's state now. A cleared
+    // fault carries no site in Ivora, so none is shown, whenever it opened.
     expect(await view(host)).toEqual({
       sessions: [1, 3],
-      faults: ["new", "old-open"],
+      faults: ["old-open"],
     });
+  });
+
+  it("shows nothing attributed while the host's site has no key", async () => {
+    const noKey = { ...host, host: { ...host.host!, siteKeys: {} } };
+    expect(await view(noKey)).toEqual({ sessions: [], faults: ["old-open"] });
   });
 
   it("keeps operator staff's history whole", async () => {
     expect(await view({ ...base, role: "owner" })).toEqual({
-      sessions: [1, 2, 3],
+      sessions: [1, 2, 3, 4, 5],
       faults: ["new", "old-open", "old"],
     });
   });

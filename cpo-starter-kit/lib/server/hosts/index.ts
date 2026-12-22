@@ -25,8 +25,11 @@ export function hostStore(): HostStore {
 /** What the Hosts page and its actions use. */
 export async function getHosts(): Promise<HostDeps> {
   const store = hostStore();
+  // Imported here: the module switches read the signed-in user (and, live, Supabase).
+  const { moduleOn } = await import("../modules");
+  const siteKeys = await moduleOn("network");
   if (store.mode === "demo")
-    return { store, ivora: getIvora(), deleteLogin: null };
+    return { store, ivora: getIvora(), deleteLogin: null, siteKeys };
   // Imported here so demo mode never loads the Supabase Auth admin client.
   const { getTeam } = await import("../team");
   const accounts = getTeam().accounts;
@@ -34,5 +37,6 @@ export async function getHosts(): Promise<HostDeps> {
     store,
     ivora: getIvora(),
     deleteLogin: accounts ? (id) => accounts.deleteUser(id) : null,
+    siteKeys,
   };
 }

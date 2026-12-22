@@ -62,6 +62,14 @@ export interface HostAccess {
    * site, or the charger, was theirs. A site missing here shows no history.
    */
   siteSince?: Record<number, string>;
+  /**
+   * The kit's key per site (by location ID), from the kit's database: the value of
+   * `cpo_site_id` the site's Ivora location should carry. A host user sees only
+   * sessions and bills that carry the key of one of their sites, and only while the
+   * location still carries it (lib/server/hosts/site-keys.ts). A site missing here
+   * shows no rows.
+   */
+  siteKeys?: Record<number, string>;
   permissions: HostPermissions;
 }
 
