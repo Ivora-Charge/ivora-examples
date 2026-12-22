@@ -1,6 +1,6 @@
 # Design: a fixed core plus switchable modules
 
-**Status:** design for review. This document changes no code, no migration and no environment variable. Implementation starts only after review, in the tickets proposed at the end. Host network fees, payout status, the checkout's host record and monthly host statements are being built separately, as part of Site hosts, in [#106](https://github.com/Ivora-Charge/ivora-examples/pull/106) (migration `202611170001_host_fees.sql`, `lib/server/network/`, `lib/network-fee.ts`, `lib/statement.ts`). This design builds on that work and does not specify it again; the Host payouts module adds only live direct charges on top of it.
+**Status:** design, not yet built. This document changes no code, no migration and no environment variable. The implementation is planned in the steps listed at the end. Host network fees, payout status, the checkout's host record and monthly host statements are being built separately, as part of Site hosts, in [#106](https://github.com/Ivora-Charge/ivora-examples/pull/106) (migration `202611170001_host_fees.sql`, `lib/server/network/`, `lib/network-fee.ts`, `lib/statement.ts`). This design builds on that work and does not specify it again; the Host payouts module adds only live direct charges on top of it.
 
 The CPO Starter Kit covers what an operator's own staff do every day. Optional features become **modules** that an owner turns on or off in the kit's settings. The kit is not a copy of the Ivora dashboard: anything about the operator's own account with Ivora, the platform provider (its platform billing, API keys, team access to the dashboard), stays in the dashboard and never comes into the kit. The operator's **own** Stripe account is a different matter: it is the operator's business, and the Host payouts module uses it directly (see [Host payouts](#host-payouts)).
 
@@ -226,7 +226,7 @@ For each core area and module: the Ivora dashboard feature it corresponds to and
 
 **In the public API but not used by the kit or any module yet** (candidates for later work, not gaps): `PUT /stations/{station_id}/evses/{evse_number}/connectors/{connector_id}/tariff`, `PUT /locations/{location_id}/default-tariff` and `PUT /default-tariff` (Ivora-side tariff assignment, `tariffs:write`; the kit keeps its own assignments today); `PUT /locations/{location_id}/tax`; `POST /payment/stripe/v1/tenants/{tenant_id}/payments/{payment_id}/refund`; `GET` and `POST /stations/{station_id}/configuration` (`stations:admin`); `POST /stations/{station_id}/charging-profiles` (smart charging, which is the fleet-depot template's job); `PUT /stations/{station_id}/evses/{evse_number}/display` and display messages; `GET /go-live`.
 
-**Kit documentation to correct (found while checking):** the README's permission tables name `billing:write` for creating and retiring tariffs, but the published API now asks for `tariffs:write` there; and the README's Pricing limits say the public API can't set a connector's tariff, which the endpoint above now does. Both belong in the first implementation ticket.
+**Kit documentation to correct (found while checking):** the README's permission tables name `billing:write` for creating and retiring tariffs, but the published API now asks for `tariffs:write` there; and the README's Pricing limits say the public API can't set a connector's tariff, which the endpoint above now does. Both belong in the first implementation step.
 
 ## Public API gaps
 
@@ -266,7 +266,7 @@ Today four of the eight module features are always on, one is behind `FLEET_MODU
 - Turning Site hosts on (seeded or by an owner) starts writing the `cpo_host` tags; until each host's chargers are tagged, its reads use the per-charger queries, so host views look the same during the upgrade.
 - The release notes for the version that ships the switches tell owners to review Settings → Modules and list what each switch hides.
 
-## Proposed implementation tickets
+## Implementation steps
 
 Each is one pull request in this template only. None changes the public API.
 
@@ -287,9 +287,9 @@ Each is one pull request in this template only. None changes the public API.
 8. **Promotions module.** Card discounts (`rules.group_discounts` with `id_tokens`) and merchant validation codes (`rules.merchant_validation`) on a tariff, previews with adjustments, a validation code at checkout passed to `POST /bills`, the list of tariffs that still carry discounts. Money logic: integer minor units, tests for every adjustment and for checkout with and without a code.
    Paths: `cpo-starter-kit/app/(staff)/pricing/`, `cpo-starter-kit/lib/server/pricing/`, `cpo-starter-kit/app/(driver)/`, `cpo-starter-kit/lib/server/checkout/`, `cpo-starter-kit/tests/`, `cpo-starter-kit/e2e/`, `cpo-starter-kit/README.md`
 
-Tickets 2 to 8 depend on ticket 1; ticket 2 also depends on #106 being merged. Ticket 4 should land before ticket 2 if both are in progress, so payouts bills are tagged from the start, but ticket 2 does not need it. Ticket 6 builds on ticket 5's command helpers.
+Steps 2 to 8 depend on step 1; step 2 also depends on #106 being merged. Step 4 should land before step 2 if both are in progress, so payouts bills are tagged from the start, but step 2 does not need it. Step 6 builds on step 5's command helpers.
 
-## Open questions for review
+## Open questions
 
 - **Owners only:** should managers also be allowed to change switches that neither change a charger nor move money (Site hosts, Roaming, Station status emails)? This design says owners only, for one simple rule.
 - **Remote commands off on new deployments** hides the chargers' remote start and stop test, a step many operators use when installing. Alternatively the test could stay core as a technician tool. This design follows the rule that anything that can change a charger is off by default.

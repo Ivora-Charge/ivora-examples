@@ -1,8 +1,8 @@
 # Guest charging, Amendment 1a: the guest token is pushed to a roaming hub before the start
 
-A change to [section 1 of Amendment 1](AMENDMENT-1.md#1-the-guest-token) (decision 4 of the [design](README.md#decisions-for-the-owner)), for peers that are roaming hubs. Everything else in the design and in Amendment 1 stays.
+A change to [section 1 of Amendment 1](AMENDMENT-1.md#1-the-guest-token) (decision 4 of the [design](README.md#decisions)), for peers that are roaming hubs. Everything else in the design and in Amendment 1 stays.
 
-**Status: design only.** The owner decided the change on 1 December 2026; the owner accepts how it is worked out here by merging this page. Nothing described is built.
+**Status: accepted amendment (1 December 2026).** This page works out how the change is made; review changes to it with extra care.
 
 Contents: [Why](#why) · [Decided](#what-is-decided) · [Data sharing](#what-the-hub-learns) · [The push](#1-the-push-before-the-start) · [The end of a charge](#2-the-end-of-a-charge) · [Authorization](#3-real-time-authorization) · [Per-peer settings](#4-the-per-peer-settings) · [To confirm](#5-to-confirm-on-a-first-test-charge) · [Builds](#6-what-changes-in-the-builds) · [What this replaces](#what-this-replaces)
 
@@ -102,7 +102,7 @@ With each hub. These join the confirmations of Amendment 1 and replace its first
 
 Added to, or replacing, the lists of [Amendment 1, section 12](AMENDMENT-1.md#12-what-changes-in-the-builds).
 
-**SQD-169, guest foundations**
+**Build 2, guest foundations**
 
 - Replaces "not pushed" and "No push before start": the token takes the peer's type, and this build makes the push functions of sections [1](#1-the-push-before-the-start) and [2](#2-the-end-of-a-charge).
 - The migration, in addition to Amendment 1's (column names are proposals):
@@ -117,10 +117,10 @@ Added to, or replacing, the lists of [Amendment 1, section 12](AMENDMENT-1.md#12
 - The two peer settings in the store: read, and save by compare-and-set with the audit row.
 - Proof: a guest token of either type reaches no peer by the trigger, the catch-ups, the mode switch, the expiry sweep or an admin action, and is not listed; it is pushed to the charge's peer alone, in both hub push modes; two `APP_USER` tokens for one guest; the authorization answers, including during the push, from another peer, and after the end.
 
-**SQD-170, guest start and payment**
+**Build 3, guest start and payment**
 
 - The first step reads the peer's settings, fixes them on the charge, and refuses before the card page when a push is needed and the peer has no Tokens Receiver.
-- The confirm pushes and waits as in [section 1](#1-the-push-before-the-start); the end reason `token_push_failed` and its words. The app's string follows with the others in SQD-172.
+- The confirm pushes and waits as in [section 1](#1-the-push-before-the-start); the end reason `token_push_failed` and its words. The app's string follows with the others in build 5.
 - Every end of a charge invalidates a pushed token as in [section 2](#2-the-end-of-a-charge), and the minute sweep covers what was missed.
 - The two settings on the peer's page in the admin, with the sentence about what the peer receives.
 - Proof:
@@ -134,4 +134,4 @@ Added to, or replacing, the lists of [Amendment 1, section 12](AMENDMENT-1.md#12
 
 ## What this replaces
 
-In Amendment 1: for hub peers, "not pushed" in summary point 1 and section 1, and the paragraph "Push before start: only if needed", including its switch that is off by default; the first row of its confirmations table; and the token bullet of SQD-169. In the design: for hub peers, "not pushed" in decision 4 and [Token type](README.md#token-type), and the sentence of [Server changes](README.md#what-changes-on-the-server) about the functions that skip a type. Where this page differs from either, this page governs.
+In Amendment 1: for hub peers, "not pushed" in summary point 1 and section 1, and the paragraph "Push before start: only if needed", including its switch that is off by default; the first row of its confirmations table; and the token bullet of build 2. In the design: for hub peers, "not pushed" in decision 4 and [Token type](README.md#token-type), and the sentence of [Server changes](README.md#what-changes-on-the-server) about the functions that skip a type. Where this page differs from either, this page governs.

@@ -2,15 +2,15 @@
 
 A driver starts and pays for a charge **without an account and without signing in**, on the web build and on phones.
 
-**Amended by [Amendment 1](AMENDMENT-1.md)** (1 December 2026): the guest token is decided (decision 4, [Token type](#token-type)), and decision 6 becomes an operator setting, "Settlement mode", with a session limit. Where this page and the amendment differ on cost above the hold, the saved card, decision 12 or the builds, the amendment is the later text; it waits for the owner too. [Amendment 1a](AMENDMENT-1a.md) changes decision 4 for roaming hub peers: the guest token is pushed to the hub before each start.
+**Amended by [Amendment 1](AMENDMENT-1.md)** (1 December 2026): the guest token is decided (decision 4, [Token type](#token-type)), and decision 6 becomes an operator setting, "Settlement mode", with a session limit. Where this page and the amendment differ on cost above the hold, the saved card, decision 12 or the builds, the amendment is the later text; it is accepted too. [Amendment 1a](AMENDMENT-1a.md) changes decision 4 for roaming hub peers: the guest token is pushed to the hub before each start.
 
-**Status: built in five builds, off by default.** The owner accepted the decisions as recommended in this brief and its amendments; builds 1 to 5 are the server side and the [driver app's screens](../../app/README.md#charging-without-an-account). The mockup files here are still only drawings: no page, route, migration or test of the app uses them. Guest charging stays off (`GUEST_CHARGING` unset) until ["Before switching it on"](#proposed-builds) is done, and switching it on is the owner's decision. Sample data only; every name, address, price and ID is invented.
+**Status: built in five builds, off by default.** The maintainers accepted the decisions as recommended in this brief and its amendments; builds 1 to 5 are the server side and the [driver app's screens](../../app/README.md#charging-without-an-account). The mockup files here are still only drawings: no page, route, migration or test of the app uses them. Guest charging stays off (`GUEST_CHARGING` unset) until ["Before switching it on"](#proposed-builds) is done, and switching it on is the operator's decision. Sample data only; every name, address, price and ID is invented.
 
 The design follows the repository's [neutrality policy](../../../docs/neutrality.md): standard OCPI and the deployer's own Stripe account only, deployed and branded by whoever forks it, no fee added by the template, and no account with Ivora or anyone else for the driver.
 
 Open [`index.html`](index.html) in a browser. Each screen is one self-contained file that asks the network for nothing, so it opens offline, from a phone or a file share. Keep the ten `.html` files in one folder. The dark strip at the top is the mockup's own control (states, light and dark) and is not part of the design. The "Show the next step" buttons stand in for what happens by itself.
 
-Contents: [Summary](#summary) · [Decisions](#decisions-for-the-owner) · [Today](#what-a-start-needs-today) · [Guest](#the-guest) · [Card step](#the-card-step) · [Start states](#start-states) · [Wording](#wording-before-the-card) · [Session and link](#the-session-page-and-finding-it-again) · [Token](#token-type) · [Limits](#limits-blocks-and-abuse) · [Retention](#retention) · [Server changes](#what-changes-on-the-server) · [Builds](#proposed-builds) · [Open questions](#open-questions) · [Screens](#screens)
+Contents: [Summary](#summary) · [Decisions](#decisions) · [Today](#what-a-start-needs-today) · [Guest](#the-guest) · [Card step](#the-card-step) · [Start states](#start-states) · [Wording](#wording-before-the-card) · [Session and link](#the-session-page-and-finding-it-again) · [Token](#token-type) · [Limits](#limits-blocks-and-abuse) · [Retention](#retention) · [Server changes](#what-changes-on-the-server) · [Builds](#proposed-builds) · [Open questions](#open-questions) · [Screens](#screens)
 
 ## Summary
 
@@ -23,7 +23,7 @@ Contents: [Summary](#summary) · [Decisions](#decisions-for-the-owner) · [Today
 7. **Off by default** for every deployment until its operator switches it on.
 8. The browser card step also lets **signed-in web drivers add a card**, which ends today's "save a card in the phone app" dead end. It is independent and can ship first.
 
-## Decisions for the owner
+## Decisions
 
 Each has a recommendation; the mockups show the recommended answer.
 
@@ -187,7 +187,7 @@ OCPI 2.2.1 says ([Tokens](https://github.com/ocpi/ocpi/blob/release-2.2.1-bugfix
 - The eMSP may use tokens in START_SESSION that it never pushed, and must have authorised them before sending: our hold is that authorisation. Pushing either type, with `whitelist: NEVER`, is recommended, not required.
 - For both types the CPO is not to ask real-time authorization for a START_SESSION's token on an OCPP charger.
 
-**Decided (owner, 1 December 2026; [Amendment 1](AMENDMENT-1.md#1-the-guest-token)):** build to OCPI 2.2.1 without waiting for the roaming hub. Each charge gets a random one-time `AD_HOC_USER` token, `NEVER`, expiring with the charge, sent in START_SESSION, **not pushed and not listed** by the Tokens Sender. A "push before start" step is added only if a hub's QA refuses the token.
+**Decided (1 December 2026; [Amendment 1](AMENDMENT-1.md#1-the-guest-token)):** build to OCPI 2.2.1 without waiting for the roaming hub. Each charge gets a random one-time `AD_HOC_USER` token, `NEVER`, expiring with the charge, sent in START_SESSION, **not pushed and not listed** by the Tokens Sender. A "push before start" step is added only if a hub's QA refuses the token.
 
 To confirm with the roaming hub on a first test charge. These are confirmations, not blockers; what follows from each answer is in the amendment:
 
@@ -266,7 +266,7 @@ An outline for the builds, not a contract.
 
 ## Proposed builds
 
-Five pull requests, in order. All are money or sign-in changes, so the owner merges each. Guest charging stays off until the last is in and the checklist is done.
+Five pull requests, in order. All are money or sign-in changes, so review each with extra care. Guest charging stays off until the last is in and the checklist is done.
 
 | Build | What                                                                                                                            | Needs                                                                                                            | Proof                                                                                                                             |
 | ----- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
@@ -280,7 +280,7 @@ Five pull requests, in order. All are money or sign-in changes, so the owner mer
 
 ## Open questions
 
-- The [decisions](#decisions-for-the-owner), and those of [Amendment 1](AMENDMENT-1.md#decisions-for-the-owner). The [hub's confirmations](#token-type) no longer hold up a build.
+- The [decisions](#decisions), and those of [Amendment 1](AMENDMENT-1.md#decisions). The [hub's confirmations](#token-type) no longer hold up a build.
 - To verify in Stripe test mode before build 3: the hosted page's wording for a manual capture with our message under it; that no other payment method or one-click sign-up appears; that a decline there raises `payment_intent.payment_failed` with our IDs; the setup-mode event (build 1).
 - Whether guests who typed an email should later be offered an account that takes over their charges (not designed).
 - Receipts here are not tax invoices. A network that must issue one needs its own step.
