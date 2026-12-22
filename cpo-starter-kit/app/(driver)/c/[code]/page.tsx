@@ -59,7 +59,7 @@ async function Content({ params }: { params: Promise<{ code: string }> }) {
   const ids = await driverRequestIds();
   // Sessions first: reading them settles them, which may free the connector.
   const sessions = await driverSessions(d, code, ids);
-  const page = await loadChargePage(d, code, config.operatorName, ids);
+  const page = await loadChargePage(d, code, config.driverName, ids);
   const simulate = demo ? (await cookieDemoCheckout().load()).simulate : null;
   const live = sessions.some((s) => s.live);
 

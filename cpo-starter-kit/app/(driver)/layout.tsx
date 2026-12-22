@@ -13,7 +13,7 @@ export default function DriverLayout({ children }: { children: ReactNode }) {
       <header className="driver-bar">
         <p className="driver-operator">
           <Logo size={28} />
-          <span>{config.operatorName}</span>
+          <span>{config.driverName}</span>
         </p>
         <ThemeToggle />
       </header>

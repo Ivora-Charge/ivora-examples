@@ -239,3 +239,20 @@ test("demo: screenshots of Reports for the README (SCREENSHOT=1, desktop)", asyn
     });
   }
 });
+
+test("demo: /reports logs no console errors or page errors (no hydration mismatch)", async ({
+  page,
+}) => {
+  const problems: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error") problems.push(`console: ${m.text()}`);
+  });
+  page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+  await page.goto("/reports");
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Reports" }),
+  ).toBeVisible();
+  // Hydration finishes after the load event; give it a beat, then check.
+  await page.waitForLoadState("networkidle");
+  expect(problems).toEqual([]);
+});

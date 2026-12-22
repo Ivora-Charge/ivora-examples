@@ -259,7 +259,8 @@ export function generatedDriverText(def: TariffDefinition): string {
         : `idle fee ${m(def.idleMinorPerMinute)} per minute plugged in but not charging`,
     );
   const text = parts.join("; ");
-  return `${text.charAt(0).toUpperCase()}${text.slice(1)}. Times are ${def.timeZone} local time.`;
+  const zone = def.timeZone === "UTC" ? "UTC" : `the ${def.timeZone} time zone`;
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}. Times are in ${zone}.`;
 }
 
 export const driverText = (def: TariffDefinition) =>

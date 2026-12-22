@@ -50,7 +50,7 @@ export async function startSessionAction(
   const id = idOf(form);
   if (isDemo() || !id) return { error: "Reload the page and try again." };
   try {
-    await startSessionById(getCheckout(), id, config.operatorName);
+    await startSessionById(getCheckout(), id, config.driverName);
   } catch (e) {
     revalidatePath(`/s/${id}`);
     return failure(e);

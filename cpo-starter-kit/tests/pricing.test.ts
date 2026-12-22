@@ -245,7 +245,7 @@ describe("tariff elements", () => {
     expect(input.tariff_alt_text).toEqual([
       {
         language: "en",
-        text: "$0.35 per kWh; $0.45 per kWh Mon–Fri 16:00–21:00; $1.00 session fee; idle fee $0.40 per minute plugged in but not charging, after the first 10 idle minutes. Times are UTC local time.",
+        text: "$0.35 per kWh; $0.45 per kWh Mon–Fri 16:00–21:00; $1.00 session fee; idle fee $0.40 per minute plugged in but not charging, after the first 10 idle minutes. Times are in UTC.",
       },
     ]);
     // The simulation takes the same definition without the hold or reference.
@@ -278,7 +278,7 @@ describe("tariff elements", () => {
     expect(
       generatedDriverText({ ...PAID, idleGraceMinutes: 0, periods: [] }),
     ).toBe(
-      "$0.35 per kWh; $1.00 session fee; idle fee $0.40 per minute plugged in but not charging. Times are UTC local time.",
+      "$0.35 per kWh; $1.00 session fee; idle fee $0.40 per minute plugged in but not charging. Times are in UTC.",
     );
   });
 
