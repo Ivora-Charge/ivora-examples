@@ -109,6 +109,8 @@ test("driver: a slow poll that was in flight at Stop cannot undo the receipt", a
     timeout: 15_000,
   });
   tapped = true;
+  // Guard against a vacuous pass: at least one stale poll must be in flight.
+  expect(pendingBeforeTap).toBeGreaterThan(0);
   settled();
   await page.getByRole("button", { name: "Stop charging" }).click();
   await expect(page.getByRole("heading", { name: "Receipt" })).toBeVisible();

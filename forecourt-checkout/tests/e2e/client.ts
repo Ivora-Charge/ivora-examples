@@ -14,6 +14,9 @@ export function ownLoginQuota() {
       info.repeatEachIndex,
       info.retry,
     ].join("|");
-    await context.setExtraHTTPHeaders({ "x-forwarded-for": `e2e:${id}` });
+    // The server keeps only the text after the last comma of this header, so a
+    // comma in a test title would let tests share one bucket across projects.
+    const key = id.replaceAll(",", ";");
+    await context.setExtraHTTPHeaders({ "x-forwarded-for": `e2e:${key}` });
   });
 }
