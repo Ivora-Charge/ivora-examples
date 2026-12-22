@@ -538,7 +538,17 @@ test("a report reload after an action shows the Month chosen while it was in fli
   await page.getByRole("tab", { name: "Sessions" }).click();
   await expect(page.getByRole("heading", { name: "Cost" })).toBeVisible();
   const panel = page.getByRole("tabpanel");
-  const before = await panel.textContent();
+  // What last month looks like, then back to this month.
+  const thisMonth = await panel.textContent();
+  const lastRead = page.waitForRequest((r) =>
+    r.url().includes("/api/reports?"),
+  );
+  await page.getByLabel("Month").selectOption("last");
+  const lastKey = new URL((await lastRead).url()).searchParams.get("month");
+  await expect(panel).not.toHaveText(thisMonth!);
+  const lastMonth = await panel.textContent();
+  await page.getByLabel("Month").selectOption("this");
+  await expect(panel).toHaveText(thisMonth!);
   await page.getByRole("tab", { name: "Overview" }).click();
 
   // Hold the action's answer while the operator switches Month.
@@ -552,14 +562,27 @@ test("a report reload after an action shows the Month chosen while it was in fli
     await gate;
     await route.fallback();
   });
+  // The read for last month is answered only after the action has ended, so
+  // it overlapped the action and is dropped.
+  await page.route("**/api/reports?*", async (route) => {
+    if (
+      !route
+        .request()
+        .url()
+        .includes("month=" + lastKey)
+    )
+      return route.fallback();
+    const response = await route.fetch();
+    await gate;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await route.fulfill({ response }).catch(() => {});
+  });
   await page.getByRole("button", { name: "Advance 1 h" }).click();
   await inFlight;
   await page.getByRole("tab", { name: "Sessions" }).click();
   await page.getByLabel("Month").selectOption("last");
-  // Let the read for last month, sent during the action, be answered and dropped.
-  await page.waitForTimeout(500);
   release();
   // The reload that follows the action must read last month, well before the
   // ten-second report poll would.
-  await expect(panel).not.toHaveText(before!, { timeout: 5_000 });
+  await expect(panel).toHaveText(lastMonth!, { timeout: 5_000 });
 });
