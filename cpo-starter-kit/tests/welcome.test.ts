@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { readFileSync } from "node:fs";
 
 // The landing page and the root layout around it, rendered as a signed-out visitor
 // sees them. They must read no session and no operator data beyond the public
@@ -77,7 +78,38 @@ describe("/welcome", () => {
     for (const t of ["Set up in an afternoon", "Run your chargers", "Get paid"])
       expect(html).toContain(t);
     expect(html).toContain("<dt>Drivers</dt>");
-    expect(html).not.toContain("RFID cards");
+    // "See how it works" jumps to the steps; the picture is hidden from screen readers.
+    expect(html).toContain('href="#flows"');
+    expect(html).toContain('id="flows"');
+    expect(html).toContain('<div class="shot-frame" aria-hidden="true">');
+  });
+
+  it("lists only the always-on sections, and says the optional ones live in Settings", () => {
+    const html = render();
+    for (const t of [
+      "Overview",
+      "Chargers",
+      "Live",
+      "Pricing",
+      "Reports",
+      "Team",
+    ])
+      expect(html).toContain(`<strong>${t}</strong>`);
+    // Hosts and Cards are optional modules, off by default: not listed as inside.
+    expect(html).not.toContain("<strong>Hosts</strong>");
+    expect(html).not.toContain("<strong>Cards</strong>");
+    expect(html).toContain(
+      "Optional modules (site hosts, fleet and RFID cards, roaming, remote commands and more) are turned on in Settings.",
+    );
+    // Its own list class: .module-list belongs to Settings > Modules.
+    expect(html).toContain('<ul class="inside-list">');
+    expect(html).not.toContain("module-list");
+  });
+
+  it("leaves the Settings > Modules list styles alone", () => {
+    const css = readFileSync("app/globals.css", "utf8");
+    // One .module-list rule (Settings > Modules), and no landing rule on its items.
+    expect(css.match(/^\.module-list\b[^{]*{/gm)).toEqual([".module-list {"]);
   });
 });
 

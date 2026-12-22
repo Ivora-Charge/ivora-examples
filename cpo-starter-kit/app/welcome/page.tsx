@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { isDemo, config } from "@/lib/server/env";
-import { MODULES } from "@/lib/modules";
+import { moduleBySlug } from "@/lib/modules";
 import { brand } from "@/brand/brand";
 import { Icon } from "@/brand/icons";
 import { Logo } from "@/brand/Logo";
@@ -17,14 +17,30 @@ const FLOWS = [
   {
     icon: "chargers",
     title: "Run your chargers",
-    text: "Add, test and print stickers; watch sessions live.",
+    text: "Add and test chargers, print QR stickers; watch sessions live.",
   },
   {
     icon: "pricing",
     title: "Get paid",
-    text: "Set prices; drivers scan and pay by card. Reports show the rest.",
+    text: "Set prices; drivers scan and pay by card. Reports show what was collected.",
   },
 ];
+
+/**
+ * The sections every operator has, whatever the module switches say. Listed by name
+ * rather than filtered from MODULES: some optional sections (Hosts) carry no optional
+ * flag there, and this page reads no operator data, so it cannot ask the switches.
+ */
+const ALWAYS_ON = [
+  "overview",
+  "onboarding",
+  "chargers",
+  "live",
+  "pricing",
+  "reports",
+  "team",
+  "settings",
+].map(moduleBySlug);
 
 const WHO = [
   ["A small operator", "A car park, a hotel or a few retail sites."],
@@ -111,8 +127,6 @@ export default function Page() {
       Sign in
     </Link>
   );
-  // The always-on sections only: this page reads no operator data, so no module switch.
-  const modules = MODULES.filter((m) => !m.optional);
   return (
     <>
       <PublicHeader toggle>{cta}</PublicHeader>
@@ -178,8 +192,8 @@ export default function Page() {
           </div>
           <div className="card">
             <h2>What is inside</h2>
-            <ul className="module-list">
-              {modules.map((m) => (
+            <ul className="inside-list">
+              {ALWAYS_ON.map((m) => (
                 <li key={m.slug}>
                   <Icon name={m.slug} />
                   <span>
@@ -189,6 +203,10 @@ export default function Page() {
                 </li>
               ))}
             </ul>
+            <p className="muted">
+              Optional modules (site hosts, fleet and RFID cards, roaming,
+              remote commands and more) are turned on in Settings.
+            </p>
           </div>
         </section>
 
