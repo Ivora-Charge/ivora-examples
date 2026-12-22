@@ -305,7 +305,9 @@ export function createDemoLiveStore(cookie: DemoLiveCookie): LiveStore {
           (t) =>
             !t.active &&
             t.stationId === stationId &&
-            (o.before === undefined || t.transactionId < o.before),
+            (o.before === undefined || t.transactionId < o.before) &&
+            (!o.sites || o.sites.includes(t.siteKey ?? "")) &&
+            (o.sinceMs == null || Date.parse(t.startedAt ?? "") >= o.sinceMs),
         )
         .sort((a, b) => b.transactionId - a.transactionId)
         .slice(0, o.limit ?? 20);

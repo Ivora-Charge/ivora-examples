@@ -95,6 +95,23 @@ export interface TrackedSession {
   siteKey?: string | null;
 }
 
+/** One page of a station's ended sessions. */
+export interface EndedQuery {
+  /** Only sessions with a transaction ID below this. */
+  before?: number;
+  limit?: number;
+  /**
+   * A host user's site keys: only sessions that carry one of them, cut before the
+   * limit. An empty list, none. Unset or null (operator staff): no site filter.
+   */
+  sites?: string[] | null;
+  /**
+   * A host user's start on this charger (ms): only sessions that started at or after
+   * it, cut before the limit. Unset or null (operator staff): no start.
+   */
+  sinceMs?: number | null;
+}
+
 /** A station's tracker mark (cpo_active_marks). */
 export interface TrackerMark {
   /** The highest transaction ID the scan is done with. */
@@ -213,7 +230,7 @@ export interface LiveStore {
    */
   listEndedSessions(
     stationId: number,
-    o?: { before?: number; limit?: number },
+    o?: EndedQuery,
   ): Promise<TrackedSession[]>;
   /** One tracked session, running or ended. */
   getTrackedSession(transactionId: number): Promise<TrackedSession | null>;

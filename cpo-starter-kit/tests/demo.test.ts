@@ -160,7 +160,14 @@ describe("demo mode", () => {
     expect((await ivora.listAllStations()).data).toHaveLength(stations.length);
     expect((await ivora.listAllLocations()).truncated).toBe(false);
 
-    const r = await loadOverview();
+    const r = await loadOverview({
+      userId: "u1",
+      email: "owner@example.com",
+      role: "owner",
+      operatorId: "demo-operator",
+      operatorName: "Sample Co",
+      demo: true,
+    });
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.overview.mode).toBe("demo");
 

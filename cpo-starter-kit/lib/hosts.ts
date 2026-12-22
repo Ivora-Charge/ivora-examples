@@ -189,3 +189,23 @@ export function commandRights(
 
 export const anyCommand = (c: CommandRights) =>
   c.start || c.stop || c.reset || c.unlock;
+
+/**
+ * What the Hosts page says after a site was assigned, by how its key ended in Ivora
+ * (lib/server/hosts/site-keys.ts). Null: the site went back to the operator, so no key
+ * was needed. Only "ok" means the host's users will see what happens there.
+ */
+export function siteSavedText(
+  siteKey: "ok" | "missing" | "conflict" | null,
+): string {
+  switch (siteKey) {
+    case null:
+      return "Site saved.";
+    case "ok":
+      return "Site saved. Its key is on the Ivora location, so the host's users see what starts there from now on.";
+    case "missing":
+      return "Site assigned, but its key is not on the Ivora location, so the host's users see no sessions, bills, commands or checkouts there yet. Turn on Site hosts in Settings → Modules if it is off, then write the missing site keys on this page.";
+    case "conflict":
+      return "Site assigned, but its Ivora location carries a different site key (cpo_site_id), which was left as it is. The host's users see nothing of this site until that is resolved in Ivora.";
+  }
+}

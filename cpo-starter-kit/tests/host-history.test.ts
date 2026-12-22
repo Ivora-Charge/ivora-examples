@@ -566,11 +566,13 @@ describe("a charger's Live page for a newly assigned host", () => {
     },
   };
 
-  it("leaves out ended sessions from before the assignment, sessions of other sites and every cleared fault", async () => {
-    // The running session and the open fault are the charger's state now. A cleared
-    // fault carries no site in Ivora, so none is shown, whenever it opened.
+  it("leaves out sessions from before the assignment, running or ended, sessions of other sites and every cleared fault", async () => {
+    // Session 1 is still running but started before the site was assigned to this
+    // host (it was handed over mid-session): it stays hidden. The open fault is the
+    // charger's state now. A cleared fault carries no site in Ivora, so none is shown,
+    // whenever it opened.
     expect(await view(host)).toEqual({
-      sessions: [1, 3],
+      sessions: [3],
       faults: ["old-open"],
     });
   });

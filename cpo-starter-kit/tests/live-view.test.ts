@@ -19,8 +19,8 @@ import {
   encodeDemoLive,
   memoryDemoLive,
 } from "@/lib/server/live/demo";
+import { handleEvent } from "@/lib/server/live/events";
 import {
-  handleEvent,
   isStaffSession,
   loadLive,
   loadStation,

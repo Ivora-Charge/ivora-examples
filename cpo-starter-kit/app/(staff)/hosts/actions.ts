@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import type { ActionState } from "@/lib/action-state";
-import { HOST_PERMISSIONS } from "@/lib/hosts";
+import { HOST_PERMISSIONS, siteSavedText } from "@/lib/hosts";
 import { HOST_ROLE } from "@/lib/roles";
 import { actionError } from "@/lib/server/action-errors";
 import { requireRole } from "@/lib/server/auth";
@@ -148,14 +148,17 @@ export async function assignSiteAction(
 ): Promise<ActionState> {
   try {
     const actor = await requireRole("manager");
-    await assignSite(
+    const r = await assignSite(
       await getHosts(),
       actor,
       str(form, "siteId"),
       str(form, "hostId") ?? "",
     );
     refresh();
-    return { ok: `Site saved.${demoNote()}`, savedAt: Date.now() };
+    return {
+      ok: `${siteSavedText(r.siteKey)}${demoNote()}`,
+      savedAt: Date.now(),
+    };
   } catch (e) {
     return actionError(e, "site assign");
   }

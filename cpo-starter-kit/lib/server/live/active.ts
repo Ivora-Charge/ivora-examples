@@ -9,7 +9,7 @@ import type {
   Transaction,
 } from "../ivora/types";
 import { siteKeyOf } from "../hosts/site-keys";
-import type { LiveStore, TrackedSession } from "./types";
+import type { EndedQuery, LiveStore, TrackedSession } from "./types";
 
 /**
  * The sessions that are running now. Ivora's `GET /transactions` filters by `active`
@@ -369,14 +369,15 @@ export async function syncActiveSessions(
 
 /**
  * One page of a station's ended sessions (the last day), newest first, below
- * `before` if set. The demo reads them from its simulated list.
+ * `before` if set, and for a host user only those of their sites since their start
+ * (`sites`, `sinceMs`: see ./view.ts). The demo reads them from its simulated list.
  */
 export async function endedSessions(
   d: Pick<ActiveDeps, "ivora" | "now"> & {
     store: Pick<LiveStore, "listEndedSessions">;
   },
   stationId: number,
-  o: { before?: number; limit?: number } = {},
+  o: EndedQuery = {},
 ): Promise<TrackedSession[]> {
   if (d.ivora.mode === "demo")
     return (await d.ivora.listTransactions({ limit: 100 }))
@@ -384,7 +385,10 @@ export async function endedSessions(
         (t) =>
           !running(t) &&
           t.station_id === stationId &&
-          (o.before === undefined || t.id < o.before),
+          (o.before === undefined || t.id < o.before) &&
+          (!o.sites ||
+            o.sites.includes(siteKeyOf(t.location_metadata) ?? "")) &&
+          (o.sinceMs == null || Date.parse(t.started_at ?? "") >= o.sinceMs),
       )
       .map(toTracked(nowOf(d)))
       .sort((a, b) => b.transactionId - a.transactionId)

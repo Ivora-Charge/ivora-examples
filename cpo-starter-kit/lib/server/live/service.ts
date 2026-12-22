@@ -18,27 +18,15 @@ import {
   type Transaction,
 } from "../ivora";
 import type { StationSiteStore } from "../hosts/station-sites";
-import {
-  afterSince,
-  atHostSite,
-  hostSitesOf,
-  narrow,
-  observeStationSince,
-  trackerIvora,
-  type HostSites,
-  type SiteScope,
-} from "../scope";
+import { narrow, type SiteScope } from "../scope";
 import type { Staff } from "../team/types";
 import {
   asTransaction,
-  endedSessions,
   stalled,
-  syncActiveSessions,
-  trackTransaction,
   trackTransactionById,
   waitAfter429,
-  type ActiveSync,
 } from "./active";
+import { liveView, type LiveView, type ViewSync } from "./view";
 import {
   COMMAND_ACTIONS,
   LiveError,
@@ -56,6 +44,9 @@ import {
 // re-reads; sending an uncertain command again is a separate action, allowed within a
 // minute of the first send and after a fresh session check, with the same key, so it
 // happens at most once. Logs carry error codes and request IDs only.
+//
+// Commands and tracked sessions are read through ./view.ts only (liveView), never from
+// the store here: that is where a host user's site and time filters are applied.
 
 export interface LiveDeps {
   store: LiveStore;
@@ -463,17 +454,18 @@ function commandView(
 /**
  * Re-reads the operation of pending commands that have one (no command is sent), so a
  * page load shows answers that arrived without a webhook. A few per load, within the
- * API's rate limit.
+ * API's rate limit. Only the commands given are read, and nothing is listed here: true
+ * tells the caller to read its list again, through the same view as before.
  */
 async function refreshPending(
   d: LiveDeps,
   operatorId: string,
   commands: LiveCommand[],
-): Promise<LiveCommand[]> {
+): Promise<boolean> {
   const due = commands
     .filter((c) => c.phase === "pending" && c.operationId)
     .slice(0, REFRESH_LIMIT);
-  if (!due.length) return commands;
+  if (!due.length) return false;
   await Promise.all(
     due.map(async (c) => {
       try {
@@ -487,7 +479,7 @@ async function refreshPending(
       }
     }),
   );
-  return d.store.listCommands(operatorId, { limit: COMMAND_LIMIT });
+  return true;
 }
 
 /** Ended sessions per page of a charger's session list. */
@@ -515,43 +507,6 @@ export function resetForgetForTests() {
   forgotAt = 0;
 }
 
-/** A host user's site keys for the commands query; null for operator staff. */
-const siteKeys = (sites: HostSites | null) =>
-  sites ? [...new Set(sites.values())] : null;
-
-export interface ViewSync extends ActiveSync {
-  /**
-   * Running sessions on these chargers that are not in the viewer's view: they carry
-   * no key of one of a host user's sites. Never shown; a command that would end one
-   * is refused. Always empty for operator staff.
-   */
-  hidden: TrackedSession[];
-}
-
-/**
- * The running sessions of these chargers, for whoever `d.ivora` is narrowed to. The
- * tracker reads every session of the chargers (the table it fills is shared by all
- * viewers and records each session's site key); a host user is then shown only those
- * that carry the key of one of their sites.
- */
-export async function syncSessionsInView(
-  d: Pick<LiveDeps, "store" | "ivora" | "now">,
-  stationIds: number[],
-  o: { fresh?: boolean } = {},
-): Promise<ViewSync> {
-  const sites = await hostSitesOf(d.ivora);
-  const sync = await syncActiveSessions(
-    { ...d, ivora: trackerIvora(d.ivora) },
-    stationIds,
-    o,
-  );
-  return {
-    ...sync,
-    sessions: sync.sessions.filter((t) => atHostSite(sites, t.siteKey)),
-    hidden: sync.sessions.filter((t) => !atHostSite(sites, t.siteKey)),
-  };
-}
-
 const stalledOf = (list: TrackedSession[]) =>
   new Set(list.filter(stalled).map((t) => t.transactionId));
 
@@ -564,30 +519,30 @@ export async function loadLive(
   // A host user sees only their host's sites (strictly); operator staff may filter.
   const { d, scope } = narrow(deps, staff, o.filter ?? null);
   let locations, stations, txs: Transaction[], commands, token, free;
-  let sync: ActiveSync;
+  let sync: ViewSync;
   try {
-    // A host user's commands are those recorded at one of their sites.
-    const sites = await hostSitesOf(d.ivora);
-    [locations, stations, commands, token, free] = await Promise.all([
+    [locations, stations, token, free] = await Promise.all([
       d.ivora.listAllLocations(),
       d.ivora.listAllStations(),
-      d.store.listCommands(staff.operatorId, {
-        limit: COMMAND_LIMIT,
-        sites: siteKeys(sites),
-      }),
       d.store.getStaffToken(staff.operatorId),
       d.store.getFreeToken(staff.operatorId),
     ]);
     // Only the whole list says which stations are gone.
     if (!stations.truncated && !scope) await forgetRemoved(d, stations.data);
-    sync = await syncSessionsInView(
-      d,
-      stations.data.map((s) => s.id),
-    );
+    // A host user's commands and sessions: those of their sites, since each charger
+    // was theirs (the later of the site's assignment and the charger joining it).
+    const view = await liveView(d, staff, stations.data);
+    const recent = () => view.commands({ limit: COMMAND_LIMIT });
+    commands = await recent();
+    sync = await view.sessions(stations.data.map((s) => s.id));
     txs = sync.sessions.map(asTransaction);
-    // After a 429 the sync stopped; the operations wait for the next load too.
-    if (sync.retryAfter === null)
-      commands = await refreshPending(d, staff.operatorId, commands);
+    // After a 429 the sync stopped; the operations wait for the next load too. The
+    // list is then read again the same way it was read first.
+    if (
+      sync.retryAfter === null &&
+      (await refreshPending(d, staff.operatorId, commands))
+    )
+      commands = await recent();
   } catch (e) {
     if (!(e instanceof IvoraError)) throw e;
     logIvora("live view", e);
@@ -596,14 +551,8 @@ export async function loadLive(
   const now = nowOf(d);
   const staffToken = token?.idToken ?? null;
   const byId = new Map(stations.data.map((s) => [s.id, s]));
-  // The operator's commands, limited to the chargers in view, and for a host user to
-  // those requested since the charger was theirs: the later of their site's assignment
-  // and the charger joining that site (the same start as sessions).
+  // The operator's commands, limited to the chargers in view.
   if (scope) commands = commands.filter((c) => byId.has(c.stationId));
-  const since = await observeStationSince(d, staff, stations.data);
-  commands = commands.filter((c) =>
-    afterSince(since, c.stationId, c.requestedAt),
-  );
   const stalledIds = stalledOf(sync.sessions);
   const sessions = txs
     .filter(running)
@@ -725,7 +674,8 @@ export async function loadStation(
   // does not exist.
   const { d } = narrow(deps, staff);
   let s: Station,
-    sync: ActiveSync,
+    view: LiveView,
+    sync: ViewSync,
     ended: TrackedSession[],
     faults: Fault[],
     locations,
@@ -741,43 +691,33 @@ export async function loadStation(
     logIvora("live station", e);
     return { ok: false, error: describeError(e), retryAfter: retryAfter(e) };
   }
-  // A host user's history on this charger starts when it became theirs (the later of
-  // their site's assignment and the charger joining that site): ended sessions by their
-  // start, cleared faults by when they opened, commands by when they were requested.
-  // Running sessions and open faults are the charger's state now, which they need to
-  // operate it.
-  const since = await observeStationSince(d, staff, [s]);
-  let sites: HostSites | null;
   try {
-    // And only what is attributed to one of their sites: sessions by the site key they
-    // carry, commands by the site recorded with them.
-    sites = await hostSitesOf(d.ivora);
-    const commandQuery = {
-      stationId,
-      limit: 10,
-      since,
-      sites: siteKeys(sites),
-    };
+    // A host user's history on this charger starts when it became theirs (the later of
+    // their site's assignment and the charger joining that site), and holds only what
+    // is attributed to one of their sites: sessions, running or ended, by the site key
+    // they carry and their start; commands by the site recorded with them and when
+    // they were requested. Open faults are the charger's state now, which they need to
+    // operate it.
+    view = await liveView(d, staff, [s]);
+    const recent = () => view.commands({ stationId, limit: 10 });
     [faults, locations, commands, token, free] = await Promise.all([
       d.ivora.listFaults(stationId, { limit: 20 }),
       d.ivora.listAllLocations(),
-      d.store.listCommands(staff.operatorId, commandQuery),
+      recent(),
       d.store.getStaffToken(staff.operatorId),
       d.store.getFreeToken(staff.operatorId),
     ]);
     // Last, so a 429 in it stops this load's Ivora reads without failing the page.
-    sync = await syncSessionsInView(d, [stationId]);
-    ended = await endedSessions(d, stationId, {
+    sync = await view.sessions([stationId]);
+    ended = await view.ended(stationId, {
       before: o.endedBefore,
       limit: ENDED_PAGE,
     });
     if (
       sync.retryAfter === null &&
-      commands.some((c) => c.phase === "pending" && c.operationId)
-    ) {
-      await refreshPending(d, staff.operatorId, commands);
-      commands = await d.store.listCommands(staff.operatorId, commandQuery);
-    }
+      (await refreshPending(d, staff.operatorId, commands))
+    )
+      commands = await recent();
   } catch (e) {
     if (!(e instanceof IvoraError)) throw e;
     logIvora("live station", e);
@@ -787,11 +727,8 @@ export async function loadStation(
   const staffToken = token?.idToken ?? null;
   const freeToken = free?.idToken ?? null;
   const stalledIds = stalledOf(sync.sessions);
-  const endedInView = ended.filter((t) => atHostSite(sites, t.siteKey));
-  const txs = [...sync.sessions, ...endedInView].map(asTransaction);
-  const shown = txs.filter(
-    (t) => running(t) || afterSince(since, s.id, t.started_at),
-  );
+  // Both lists are the view's: nothing outside it reaches the page.
+  const txs = [...sync.sessions, ...ended].map(asTransaction);
   const active = txs
     .filter(running)
     .map((t) => sessionView(t, s, staffToken, freeToken, stalledIds));
@@ -806,21 +743,21 @@ export async function loadStation(
       station: stationView(s, active),
       siteName:
         locations.data.find((l) => l.id === s.location_id)?.name ?? null,
-      recent: shown.map((t) => ({
+      recent: txs.map((t) => ({
         ...sessionView(t, s, staffToken, freeToken, stalledIds),
         active: running(t),
         endedAt: t.ended_at,
       })),
-      // No older page once this one reaches back past a host user's start.
+      // The cursor is the last session shown, so it names nothing outside the view;
+      // a host user's pages end where their history does.
       endedBefore:
-        ended.length === ENDED_PAGE &&
-        afterSince(since, s.id, ended[ended.length - 1].startedAt)
+        ended.length === ENDED_PAGE
           ? ended[ended.length - 1].transactionId
           : null,
       // Ivora's faults carry no site, so a cleared one can't be attributed: a host user
       // gets the charger's open faults (its state now) and no fault history.
       faults: faults
-        .filter((f) => f.open || since === null)
+        .filter((f) => f.open || !view.host)
         .map((f) => faultView(f, s)),
       commands: views,
       sessionsComplete: sync.complete,
@@ -1128,12 +1065,8 @@ async function settle(
   await d.store.record(operatorId, id, fromOperation(op));
 }
 
-async function reload(
-  d: LiveDeps,
-  operatorId: string,
-  id: string,
-): Promise<LiveCommand> {
-  const c = await d.store.getCommand(operatorId, id);
+async function reload(view: LiveView, id: string): Promise<LiveCommand> {
+  const c = await view.command(id);
   if (!c)
     throw new LiveError(
       "not_found",
@@ -1160,9 +1093,9 @@ async function commandInScope(d: LiveDeps, actor: Staff, c: LiveCommand) {
   if (actor.role !== HOST_ROLE) return;
   const s = await d.ivora.getStation(c.stationId);
   if (!may(actor, c.action, s.location_id ?? null)) throw notAllowed();
-  // And recorded at one of their sites: a command the charger got elsewhere is not
-  // theirs to read or send again.
-  if (!atHostSite(await hostSitesOf(d.ivora), c.siteId))
+  // And recorded at one of their sites, since the charger was theirs: a command the
+  // charger got elsewhere, or before, is not theirs to read or send again.
+  if (!(await liveView(d, actor, [s])).owns(c))
     throw new IvoraError(404, "not_found", "Not found.");
 }
 
@@ -1186,7 +1119,8 @@ export async function sendCommand(
   const s = await d.ivora.getStation(input.stationId);
   // The switch for this action, on this charger's own site (as Ivora reports it now).
   if (!may(actor, input.action, s.location_id ?? null)) throw notAllowed();
-  const txs = await runningAt(d, s.id);
+  const view = await liveView(d, actor, [s]);
+  const txs = await runningAt(view, s.id);
   const connector = input.connectorId
     ? s.connectors.find((c) => c.id === input.connectorId)
     : undefined;
@@ -1266,15 +1200,17 @@ export async function sendCommand(
     { siteId: s.location_id ?? null },
   );
   // The same tap again (a double click, a resubmitted form): show the command it
-  // already made. Read-only: the first request is still sending it.
-  if (!created) return command;
+  // already made, as the view has it. Read-only: the first request is still sending it.
+  if (!created) return reload(view, command.id);
   await send(d, actor.operatorId, command, staffToken);
   // A stop names its session: read it again so the Live counts follow at once.
   if (input.action === "stop")
     await trackTransactionById(d, input.transactionId!).catch((e) => {
       if (!(e instanceof IvoraError)) throw e;
     });
-  return reload(d, actor.operatorId, command.id);
+  // The actor's own command. If its site could not be recorded it is not in a host
+  // user's view, so they get it as it was claimed.
+  return (await view.command(command.id)) ?? command;
 }
 
 /**
@@ -1283,17 +1219,17 @@ export async function sendCommand(
  * session, so the command is refused rather than sent on a guess.
  */
 async function runningAt(
-  d: LiveDeps,
+  view: LiveView,
   stationId: number,
 ): Promise<Transaction[]> {
-  const sync = await syncSessionsInView(d, [stationId], { fresh: true });
+  const sync = await view.sessions([stationId], { fresh: true });
   if (!sync.complete)
     throw new LiveError(
       "not_ready",
       "Ivora could not confirm which sessions are running on this charger just now. Try again in a moment; nothing was sent.",
     );
   // A session on this charger that is not in a host user's view (it carries no key of
-  // their sites) can't be named in a confirmation, so nothing that could end or
+  // their sites, or started before the charger was theirs) can't be named in a confirmation, so nothing that could end or
   // collide with it is sent: no command at all while one is running.
   if (sync.hidden.some((t) => t.active))
     throw new LiveError(
@@ -1309,12 +1245,13 @@ const ageOf = (d: LiveDeps, c: LiveCommand) =>
 /** Closes a pending command as unknown: staff check the charger and start a new one. */
 async function closeUnknown(
   d: LiveDeps,
+  view: LiveView,
   operatorId: string,
   c: LiveCommand,
   error: string,
 ): Promise<LiveCommand> {
   await d.store.record(operatorId, c.id, { phase: "unknown", error });
-  return reload(d, operatorId, c.id);
+  return reload(view, c.id);
 }
 
 /**
@@ -1330,13 +1267,14 @@ export async function recheckCommand(
 ): Promise<LiveCommand> {
   if (!mayCommand(actor)) throw notAllowed();
   const { d } = narrow(deps, actor);
-  const c = await reload(d, actor.operatorId, id);
+  const view = await liveView(d, actor, []);
+  const c = await reload(view, id);
   await commandInScope(d, actor, c);
   if (c.phase !== "pending") return c;
   const age = ageOf(d, c);
   if (!c.operationId)
     return age > RESEND_WINDOW_MS
-      ? closeUnknown(d, actor.operatorId, c, LATE)
+      ? closeUnknown(d, view, actor.operatorId, c, LATE)
       : c;
   let changes: CommandChanges;
   try {
@@ -1350,11 +1288,12 @@ export async function recheckCommand(
   else if (age > PENDING_MAX_MS)
     return closeUnknown(
       d,
+      view,
       actor.operatorId,
       c,
       "Ivora did not confirm this command within 15 minutes. Check the charger before sending it again.",
     );
-  return reload(d, actor.operatorId, c.id);
+  return reload(view, c.id);
 }
 
 /**
@@ -1372,23 +1311,25 @@ export async function resendCommand(
 ): Promise<LiveCommand> {
   if (!mayCommand(actor)) throw notAllowed();
   const { d } = narrow(deps, actor);
-  const c = await reload(d, actor.operatorId, id);
+  const view = await liveView(d, actor, []);
+  const c = await reload(view, id);
   await commandInScope(d, actor, c);
   if (c.phase !== "pending") return c;
   // It reached Ivora: there is an answer to read, nothing to send.
   if (c.operationId) return recheckCommand(d, actor, id);
   if (ageOf(d, c) > RESEND_WINDOW_MS)
-    return closeUnknown(d, actor.operatorId, c, LATE);
+    return closeUnknown(d, view, actor.operatorId, c, LATE);
   const s = await d.ivora.getStation(c.stationId);
-  const txs = await runningAt(d, s.id);
+  const txs = await runningAt(await liveView(d, actor, [s]), s.id);
   // Read again after the session check: the minute may have passed meanwhile.
   if (ageOf(d, c) > RESEND_WINDOW_MS)
-    return closeUnknown(d, actor.operatorId, c, LATE);
+    return closeUnknown(d, view, actor.operatorId, c, LATE);
   const confirmed = new Set(c.confirmedSessions);
   const unconfirmed = sessionsEnded(c, txs).filter((t) => !confirmed.has(t.id));
   if (unconfirmed.length)
     return closeUnknown(
       d,
+      view,
       actor.operatorId,
       c,
       `Not sent again: it would now end ${unconfirmed.map((t) => describeSession(t, s)).join(" and ")}, which was not confirmed. Check the charger, then send a new command and confirm the session by name.`,
@@ -1402,6 +1343,7 @@ export async function resendCommand(
     )
       return closeUnknown(
         d,
+        view,
         actor.operatorId,
         c,
         `Not sent again: the connector is ${connector?.status ?? "gone"} now, so the first send may have started it, or a driver is using it. Check the charger before starting it again.`,
@@ -1412,111 +1354,5 @@ export async function resendCommand(
       ? ((await d.store.getStaffToken(actor.operatorId))?.idToken ?? null)
       : null;
   await send(d, actor.operatorId, c, staffToken);
-  return reload(d, actor.operatorId, c.id);
-}
-
-// ---- Webhooks ----
-
-/** The delivery body: compact JSON with id, type, tenant_id, resource_id and data. */
-export interface IvoraEvent {
-  id: string;
-  type: string;
-  tenant_id: number;
-  resource_id?: string;
-  created_at?: string;
-  station_id?: number | null;
-  data: Record<string, unknown>;
-}
-
-/** The webhook events the kit subscribes to (scripts/ivora-webhook.mjs). */
-export const WEBHOOK_EVENTS = [
-  "station.connected",
-  "station.disconnected",
-  "station.booted",
-  "connector.status_changed",
-  "station.fault_opened",
-  "station.fault_cleared",
-  "charging_session.status_changed",
-  "operation.completed",
-  "meter.sampled",
-] as const;
-
-export function eventStation(e: IvoraEvent): number | null {
-  const v = e.station_id ?? e.data.station_id;
-  return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null;
-}
-
-/**
- * The transaction an event names, if it carries one: a charger event's
- * `transaction_id` (meter.sampled) or `transaction` object's `id`, or a
- * charging_session event's `session.usage.transaction_id` (its resource_id is the
- * session's own ID, not a transaction). Only a hint: it is read from the API before use.
- */
-export function eventTransaction(e: IvoraEvent): number | null {
-  const tx = e.data.transaction as { id?: unknown } | undefined;
-  const session = e.data.session as
-    { usage?: { transaction_id?: unknown } | null } | undefined;
-  const v = e.data.transaction_id ?? tx?.id ?? session?.usage?.transaction_id;
-  return typeof v === "number" && Number.isInteger(v) && v > 0 ? v : null;
-}
-
-/**
- * True for a meter.sampled about a session the kit read less than METER_REREAD_MS ago,
- * or one it knows ended: no read is needed.
- */
-async function meterNewsOnly(
-  d: LiveDeps,
-  e: IvoraEvent,
-  transactionId: number,
-) {
-  if (e.type !== "meter.sampled") return false;
-  const t = await d.store.getTrackedSession(transactionId);
-  return Boolean(
-    t && (!t.active || nowOf(d) - Date.parse(t.checkedAt) < METER_REREAD_MS),
-  );
-}
-
-/**
- * A meter.sampled (every minute or so per session) re-reads a session the kit already
- * tracks at most this often: the energy shown can lag by that much, the start and end
- * come with their own events.
- */
-export const METER_REREAD_MS = 5 * 60_000;
-
-/**
- * Processes a verified, new event after it was acknowledged. The event is only a cue:
- * an operation.completed re-reads its operation from the API before a command records
- * it, and every other event just tells open Live pages to re-read the API.
- */
-export async function handleEvent(d: LiveDeps, e: IvoraEvent): Promise<void> {
-  if (e.type === "operation.completed") {
-    const op = e.data.operation as { id?: unknown } | undefined;
-    const opId = typeof op?.id === "string" ? op.id : null;
-    const found = opId ? await d.store.findByOperation(opId) : null;
-    if (found) {
-      const changes = fromOperation(await d.ivora.getOperation(opId!));
-      if (changes.phase !== "pending")
-        await d.store.record(found.operatorId, found.command.id, changes);
-    }
-  }
-  // A session event is news about one session: read it and keep it (or its end).
-  // Best effort: the next scan or refresh repairs a read that failed, and it must not
-  // hold back the rest of the event's work.
-  const transactionId = eventTransaction(e);
-  if (transactionId) {
-    try {
-      if (await meterNewsOnly(d, e, transactionId)) {
-        // Read recently, or ended: nothing new to learn.
-      } else {
-        const tx = await d.ivora.getTransaction(transactionId);
-        const station = eventStation(e);
-        if (station == null || tx.station_id === station)
-          await trackTransaction(d, tx);
-      }
-    } catch (err) {
-      if (!(err instanceof IvoraError && err.status === 404))
-        logIvora("webhook session", err);
-    }
-  }
-  await d.store.markProcessed(e.id);
+  return reload(view, c.id);
 }

@@ -1439,6 +1439,163 @@ describe("attribution by the site key each row carries", () => {
       expect(o.station).toContain(name);
   });
 
+  it("a pending command being re-read: host A's Live page lists again with the same filter (A -> B -> A, no sweep)", async () => {
+    const PENDING = 34;
+    where[PENDING] = SITE_A;
+    await recordStationSite(watch(), PENDING);
+    await tick();
+    // The charger's stay at host B's site, which no sweep, event or page saw.
+    where[PENDING] = SITE_B;
+    await activity("p-b", PENDING);
+    // A command with no site recorded (an older row, or a site without a key).
+    const raw = async (
+      name: string,
+      phase: string,
+      operation: string | null,
+    ) => {
+      const { rows } = await pg.query<{ id: string }>(
+        `insert into cpo_live_commands(operator_id,request_id,station_id,action,mode,phase,operation_id,site_id)
+         values ($1,gen_random_uuid(),$2,'reset','soft',$3,$4,
+           (select id from cpo_sites where operator_id=$1 and location_id=$5)) returning id`,
+        [operator, PENDING, phase, operation, where[PENDING]],
+      );
+      made[name] = { checkout: "", command: rows[0].id };
+    };
+    where[PENDING] = null;
+    await raw("p-nowhere", "accepted", null);
+    // Back at host A's site, where host A sends a command the charger has not
+    // answered yet: the page re-reads its operation and lists the commands again.
+    where[PENDING] = SITE_A;
+    await raw("p-a", "pending", "op-pending-a");
+    let status = "dispatching";
+    const asked: string[] = [];
+    const d: LiveDeps = {
+      ...live(),
+      ivora: {
+        ...ivora,
+        getOperation: async (id: string) => {
+          asked.push(id);
+          return {
+            id,
+            status,
+            result:
+              status === "succeeded" ? { charger_status: "Accepted" } : null,
+          };
+        },
+      } as unknown as IvoraClient,
+      store: {
+        ...live().store,
+        record: createSupabaseLiveStore().record,
+      } as LiveDeps["store"],
+    };
+    const shown = async (staff: Staff) => {
+      const page = await loadLive(d, staff);
+      if (!page.ok) throw new Error(page.error);
+      const station = await loadStation(d, staff, PENDING);
+      if (!station.ok) throw new Error(station.error);
+      const of = (list: { id: string; phase: string }[]) =>
+        list.map((c) => `${nameOf("command", c.id)}:${c.phase}`).sort();
+      return {
+        live: of(page.live.commands.filter((c) => c.stationId === PENDING)),
+        station: station.detail ? of(station.detail.commands) : null,
+      };
+    };
+    // The kit's record of the charger never changed, so the time window alone would
+    // show host A everything. Only its own command is listed, before and after the
+    // re-read, on both pages.
+    const a = await hostUser(hostA);
+    expect(await shown(a)).toEqual({
+      live: ["p-a:pending"],
+      station: ["p-a:pending"],
+    });
+    // The branch under test ran: the pending command's operation was read each time.
+    expect(asked).toEqual(["op-pending-a", "op-pending-a"]);
+    // Host B, whose site the charger left, has nothing.
+    expect(await shown(await hostUser(hostB))).toEqual({
+      live: [],
+      station: null,
+    });
+    expect(asked).toHaveLength(2);
+    // The answer arrives: it is recorded, and the list read after it is still A's.
+    status = "succeeded";
+    expect(await shown(a)).toEqual({
+      live: ["p-a:accepted"],
+      station: ["p-a:accepted"],
+    });
+    // Operator staff see all three, as before.
+    expect((await shown(owner())).station).toEqual([
+      "p-a:accepted",
+      "p-b:accepted",
+      "p-nowhere:accepted",
+    ]);
+  });
+
+  it("a site handed to another host mid-session: the new host does not get the session still running", async () => {
+    const HANDED = 35;
+    where[HANDED] = SITE_A;
+    await recordStationSite(watch(), HANDED);
+    await tick();
+    charge("h-running", HANDED, { active: true });
+    const nameOfSession = (id: number) =>
+      sessions.find((x) => x.id === id)?.name ?? String(id);
+    const running = async (staff: Staff) => {
+      const page = await loadLive(live(), staff);
+      if (!page.ok) throw new Error(page.error);
+      const station = await loadStation(live(), staff, HANDED);
+      if (!station.ok) throw new Error(station.error);
+      return {
+        live: page.live.sessions
+          .filter((x) => x.stationId === HANDED)
+          .map((x) => nameOfSession(x.id))
+          .sort(),
+        station:
+          station.detail?.recent.map((x) => nameOfSession(x.id)).sort() ?? null,
+        charging: page.live.counts.charging,
+      };
+    };
+    const assign = (hostId: string, at: string) =>
+      pg.query(
+        `update cpo_host_sites set host_id=$3, assigned_at=${at} where operator_id=$1 and location_id=$2`,
+        [operator, SITE_A, hostId],
+      );
+    expect(await running(await hostUser(hostA))).toMatchObject({
+      live: ["h-running"],
+      station: ["h-running"],
+    });
+    await tick();
+    // The operator hands site A to host B. The site keeps its key, so the session
+    // carries the key of a site that is now host B's; only its start says whose it was.
+    await assign(hostB, "now()");
+    try {
+      const b = await hostUser(hostB);
+      expect(b.host!.siteKeys?.[SITE_A]).toBe(await keyOf(SITE_A));
+      const before = await running(b);
+      expect(before).toMatchObject({ live: [], station: [] });
+      await tick();
+      charge("h-new", HANDED, { active: true });
+      const after = await running(b);
+      expect(after).toMatchObject({ live: ["h-new"], station: ["h-new"] });
+      // The count of sessions charging follows what is listed.
+      expect(after.charging).toBe(before.charging + 1);
+      // Host A no longer has the site at all; operator staff see both.
+      expect(await running(await hostUser(hostA))).toMatchObject({
+        live: [],
+        station: null,
+      });
+      expect(await running(owner())).toMatchObject({
+        live: ["h-new", "h-running"],
+        station: ["h-new", "h-running"],
+      });
+    } finally {
+      await assign(hostA, "'2020-01-01T00:00:00Z'");
+      for (const s of sessions)
+        if (s.station_id === HANDED) {
+          s.active = false;
+          s.ended_at = s.started_at;
+        }
+    }
+  });
+
   it("records the site key of a tracked session, and closes the new objects to browser roles", async () => {
     await pg.query(
       "select public.cpo_track_session_at(9001, $1, 1, 1, 'x', now(), null, null, true, $2)",

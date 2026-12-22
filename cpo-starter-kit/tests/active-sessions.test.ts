@@ -20,14 +20,16 @@ import {
 import { createDemoLiveStore, memoryDemoLive } from "@/lib/server/live/demo";
 import {
   ENDED_PAGE,
-  handleEvent,
   loadLive,
   loadStation,
-  METER_REREAD_MS,
   resetForgetForTests,
-  type IvoraEvent,
   type LiveDeps,
 } from "@/lib/server/live/service";
+import {
+  handleEvent,
+  METER_REREAD_MS,
+  type IvoraEvent,
+} from "@/lib/server/live/events";
 import {
   mergeSeed,
   SEED_MARGIN,

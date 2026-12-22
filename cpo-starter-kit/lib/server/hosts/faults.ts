@@ -1,5 +1,5 @@
 import "server-only";
-import { eventStation, type IvoraEvent } from "../live/service";
+import { eventStation, type IvoraEvent } from "../live/events";
 import type { IvoraClient } from "../ivora";
 import { faultEmail, MailerError, type Mailer } from "../mail";
 import type { HostStore } from "./types";

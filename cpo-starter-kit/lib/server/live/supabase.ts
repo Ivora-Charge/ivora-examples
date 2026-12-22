@@ -327,6 +327,16 @@ export function createSupabaseLiveStore(): LiveStore {
         .order("transaction_id", { ascending: false })
         .limit(o.limit ?? 20);
       if (o.before !== undefined) q = q.lt("transaction_id", o.before);
+      if (o.sites) {
+        // Site keys are the kit's own UUIDs; anything else matches no row.
+        const sites = o.sites.filter((k) => /^[0-9a-f-]{36}$/i.test(k));
+        if (!sites.length) return [];
+        q = q.in("site_key", sites);
+      }
+      if (o.sinceMs != null) {
+        if (!Number.isFinite(o.sinceMs)) return [];
+        q = q.gte("started_at", new Date(o.sinceMs).toISOString());
+      }
       const { data } = check(await q);
       return tracked(data as SessionRow[] | null);
     },

@@ -253,7 +253,7 @@ describe("webhook registration script", () => {
       registrationKey: (url: string, existing: number) => string;
       EVENTS: string[];
     };
-    const { WEBHOOK_EVENTS } = await import("@/lib/server/live/service");
+    const { WEBHOOK_EVENTS } = await import("@/lib/server/live/events");
     expect(m.EVENTS).toEqual([...WEBHOOK_EVENTS]);
     expect(m.endpointUrl(undefined, "https://ops.example.com/")).toBe(
       "https://ops.example.com/api/webhooks/ivora",
