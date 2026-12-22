@@ -38,6 +38,10 @@ export async function GET(request: Request) {
  * HEAD /reports/export: the same auth result, filter checks and headers as GET, with
  * no body. Declared so Next.js does not answer HEAD by running GET, which would start
  * the CSV stream; this one never reads session rows.
+ *
+ * HEAD does not count the rows, so it answers 200 in cases where GET may answer 422
+ * (too many rows), 502 (database error) or 504 (out of time). A 200 from HEAD says the
+ * request is allowed and its filters are valid, not that the export will succeed.
  */
 export async function HEAD(request: Request) {
   return exportCsv(request, true);
