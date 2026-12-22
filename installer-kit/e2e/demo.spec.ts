@@ -91,6 +91,41 @@ test("demo: site, charger, connection, test, config, price and hand-over", async
   await expect(page.getByText(/connector\s+2/)).toBeVisible();
 });
 
+test("demo: the price field starts from the stored tariff, in its currency", async ({
+  page,
+}) => {
+  await page.goto("/commission");
+  await page.getByLabel("Site name").fill("Sample Depot (demo)");
+  await page.getByLabel("Street address").fill("1 Example Way");
+  await page.getByLabel("City").fill("Springfield");
+  await page.getByRole("button", { name: "Create site" }).click();
+  const created = page.waitForResponse("**/api/chargers");
+  await page.getByRole("button", { name: "Add charger" }).click();
+  const { charger } = await (await created).json();
+
+  // A tariff already stored for this charger, in another currency than the
+  // site's USD: 30 JPY per kWh (JPY has no decimals).
+  const stored = await page.request.post(`/api/chargers/${charger.id}/tariff`, {
+    data: { minorPerKwh: 30, currency: "JPY" },
+    headers: { origin: new URL(page.url()).origin },
+  });
+  expect(stored.status()).toBe(200);
+
+  // The wizard re-reads the charger while it boots and while a test runs.
+  await expect(page.getByText("Charger connected and booted")).toBeVisible({
+    timeout: 15_000,
+  });
+  await page.getByRole("button", { name: "Start test session" }).click();
+  await page.waitForTimeout(1500);
+  await page.getByRole("button", { name: "Stop test session" }).click();
+  await expect(page.getByText(/^Passed/)).toBeVisible();
+
+  // Not the 35-minor-unit default (USD "0.35"): the stored 30 JPY.
+  await expect(page.getByLabel("Currency")).toHaveValue("JPY");
+  await expect(page.getByLabel("Price per kWh (JPY)")).toHaveValue("30");
+  await expect(page.getByText("¥30 per kWh")).toBeVisible();
+});
+
 test("demo: a CAD site prices in CA$ with the currency next to the field", async ({
   page,
 }) => {

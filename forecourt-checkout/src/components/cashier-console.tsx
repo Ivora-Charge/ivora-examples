@@ -49,10 +49,11 @@ const asError = (e: unknown): ErrorInfo =>
       };
 
 /**
- * Phone widths, where the chargers stack in one column and the panel opens
- * far below the tapped tile. Tablets and desktops keep their layout.
+ * Phone and small-tablet widths (up to 700px). The panel opens below the whole charger grid, which at these
+ * widths is one column on a phone and about three on a small tablet, so it can land out of sight. Tapping a
+ * charger here focuses the panel and scrolls it into view. Wider screens keep the page where it is.
  */
-const NARROW = "(max-width: 600px)";
+const NARROW = "(max-width: 700px)";
 
 /** Most sale IDs the console sends back on a poll (MAX_KNOWN_SALES on the server). */
 const MAX_KNOWN = 24;
