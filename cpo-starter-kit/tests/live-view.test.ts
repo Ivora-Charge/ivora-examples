@@ -1,6 +1,7 @@
 import { deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Role } from "@/lib/roles";
+import { NO_PERMISSIONS } from "@/lib/hosts";
+import { HOST_ROLE, type Role } from "@/lib/roles";
 import { SYNC_INTERVAL_MS } from "@/lib/server/live/active";
 import { createLiveClient } from "@/lib/server/ivora/live";
 import type {
@@ -1134,5 +1135,64 @@ describe("live view (live API mocked)", () => {
     expect(decodeDemoLive(forged).commands).toEqual([]);
     const list: LiveCommand[] = await store.listCommands(OPERATOR);
     expect(list.every((c) => (c.error ?? "").length <= 600)).toBe(true);
+  });
+
+  // SQD-209: a host user's recent commands start at the site's assignment, like their
+  // sessions and faults; operator staff keep every command.
+  it("cuts a host user's recent commands at the site's assignment", async () => {
+    const { d } = deps();
+    const old = await d.store.claim(technician, {
+      requestId: rid(),
+      stationId: 70,
+      action: "reset",
+      connectorId: null,
+      transactionId: null,
+      mode: "soft",
+      confirmedSessions: [],
+    });
+    await d.store.record(OPERATOR, old.command.id, {
+      phase: "failed",
+      error: "Stop session 1 failed",
+    });
+    vi.setSystemTime(T0 + 3_600_000);
+    const since = new Date(T0 + 1_800_000).toISOString();
+    const fresh = await d.store.claim(technician, {
+      requestId: rid(),
+      stationId: 70,
+      action: "reset",
+      connectorId: null,
+      transactionId: null,
+      mode: "soft",
+      confirmedSessions: [],
+    });
+    await d.store.record(OPERATOR, fresh.command.id, { phase: "failed" });
+    const host: Staff = {
+      ...staff("viewer"),
+      role: HOST_ROLE,
+      host: {
+        id: "host-1",
+        name: "Sample Host",
+        siteIds: [5],
+        siteSince: { 5: since },
+        permissions: NO_PERMISSIONS,
+      },
+    };
+    const live = await loadLive(d, host);
+    const page = await loadStation(d, host, 70);
+    const ids = (list: { id: string }[]) => list.map((c) => c.id);
+    expect(live.ok && ids(live.live.commands)).toEqual([fresh.command.id]);
+    expect(page.ok && page.detail && ids(page.detail.commands)).toEqual([
+      fresh.command.id,
+    ]);
+    // Operator staff keep the whole history.
+    const all = await loadLive(d, manager);
+    const allPage = await loadStation(d, manager, 70);
+    expect(all.ok && ids(all.live.commands)).toEqual([
+      fresh.command.id,
+      old.command.id,
+    ]);
+    expect(
+      allPage.ok && allPage.detail && ids(allPage.detail.commands),
+    ).toEqual([fresh.command.id, old.command.id]);
   });
 });

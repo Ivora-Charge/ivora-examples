@@ -11,6 +11,7 @@ import {
   type LiveCommand,
   type LiveStore,
 } from "./types";
+import { afterSince } from "../scope";
 import { mergeSeed } from "./transactions";
 
 // Demo commands: each visitor's own, in their own cookie (see demo-cookie.ts), so
@@ -167,6 +168,7 @@ export function createDemoLiveStore(cookie: DemoLiveCookie): LiveStore {
       const all = newestFirst((await cookie.load()).commands);
       return all
         .filter((c) => !o.stationId || c.stationId === o.stationId)
+        .filter((c) => afterSince(o.since ?? null, c.stationId, c.requestedAt))
         .slice(0, o.limit ?? 15);
     },
     async getCommand(_operatorId, id) {
