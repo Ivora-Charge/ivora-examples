@@ -590,7 +590,7 @@ describe("the name drivers pay, on the setup checklist", () => {
     expect(todo.state).toBe("todo");
     expect(todo.detail).toBe(PAYEE_NAME_TODO);
     expect(todo.detail).toBe(
-      "Set your business name (Setup) or OPERATOR_NAME; drivers can't pay until it is set.",
+      "Set your business name in Company details or OPERATOR_NAME; drivers can't pay until it is set.",
     );
     const done = setupChecklist(o, stripe, 0, undefined, "bp pulse").find(
       (i) => i.key === "payee",
