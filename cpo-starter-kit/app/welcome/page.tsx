@@ -42,6 +42,14 @@ const ALWAYS_ON = [
   "settings",
 ].map(moduleBySlug);
 
+/**
+ * Landing wording where the shared summary in lib/modules.ts promises more than every
+ * operator has: remote commands are an optional module, so the Live line leaves them out.
+ */
+const LANDING_SUMMARY: Record<string, string> = {
+  live: "A map and list of chargers with live status, faults and sessions.",
+};
+
 const WHO = [
   ["A small operator", "A car park, a hotel or a few retail sites."],
   ["Owner and staff", "On a laptop, each with the access their role needs."],
@@ -198,7 +206,9 @@ export default function Page() {
                   <Icon name={m.slug} />
                   <span>
                     <strong>{m.label}</strong>
-                    <span className="muted">{m.summary}</span>
+                    <span className="muted">
+                      {LANDING_SUMMARY[m.slug] ?? m.summary}
+                    </span>
                   </span>
                 </li>
               ))}

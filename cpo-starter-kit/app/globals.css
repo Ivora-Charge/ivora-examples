@@ -1795,8 +1795,19 @@ main.public-main {
   .feature-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
-  .landing-pair {
+  /* Desktop: "Who it is for" as a row of three, "What is inside" full width in two columns. */
+  .who-list {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-4);
+  }
+  .who-list div {
+    padding: 0;
+    border-top: 0;
+  }
+  .inside-list {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-3) var(--space-6);
   }
 }
 @media (min-width: 64rem) {
