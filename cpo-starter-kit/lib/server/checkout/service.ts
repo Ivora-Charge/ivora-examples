@@ -401,7 +401,7 @@ async function resolve(
   // demo mode falls back to the brand. Staff see this on the setup checklist too.
   if (kind === "paid" && !d.brandFallback && !found.operatorName) {
     console.error(
-      "cpo-starter-kit: card payments are blocked: set your business name (Setup) or OPERATOR_NAME, so drivers see who they pay",
+      "cpo-starter-kit: card payments are blocked: set your business name in Company details or OPERATOR_NAME, so drivers see who they pay",
     );
     return fail(paymentsNotSetUp());
   }

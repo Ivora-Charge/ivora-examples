@@ -12,7 +12,7 @@ export interface ChecklistItem {
 
 /** Why live card payments are refused while there is no usable business name. */
 export const PAYEE_NAME_TODO =
-  "Set your business name (Setup) or OPERATOR_NAME; drivers can't pay until it is set.";
+  "Set your business name in Company details or OPERATOR_NAME; drivers can't pay until it is set.";
 
 /**
  * The home page's setup checklist. `chargers` is the number of chargers in the Ivora

@@ -71,9 +71,9 @@ export default async function Page({
       )}
       {!payee && (
         <p className="notice no-print" role="note">
-          Set your business name (
-          <Link href="/onboarding?step=company">Setup</Link>) or OPERATOR_NAME;
-          drivers can&apos;t pay until it is set.
+          Set your business name in{" "}
+          <Link href="/onboarding?step=company">Company details</Link> or
+          OPERATOR_NAME; drivers can&apos;t pay until it is set.
         </p>
       )}
       {stickers.length === 0 ? (

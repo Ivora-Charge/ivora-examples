@@ -61,18 +61,28 @@ export const DRIVER_FALLBACK_NAME = "the site operator";
 export const OPERATOR_PLACEHOLDER = "Your charging network";
 
 /**
- * Whether a name can be shown to drivers as who they pay: not blank, and not the kit's
- * template brand (brand.name) or the staff placeholder, compared case-insensitively.
+ * The brand name the kit ships with (brand/brand.ts before an operator renames it).
+ * A literal on purpose: an operator who renames the brand to their own business
+ * ("Harbour Charging") may use that same name as who drivers pay.
+ */
+export const SHIPPED_BRAND_NAME = "Ampleaf";
+
+/** The names the kit ships with, which never count as a business name. */
+const SHIPPED_NAMES = [SHIPPED_BRAND_NAME, OPERATOR_PLACEHOLDER].map((n) =>
+  n.toLowerCase(),
+);
+
+/**
+ * Whether a name can be shown to drivers as who they pay: not blank, and not one of
+ * the names the kit ships with (the template brand "Ampleaf" or the staff placeholder),
+ * trimmed and compared case-insensitively. Never compared with the current brand.name:
+ * a rebranded kit's own name is a real business name.
  */
 export function isUsableDriverName(
   name: string | null | undefined,
 ): name is string {
   const n = name?.trim().toLowerCase();
-  if (!n) return false;
-  return (
-    n !== brand.name.trim().toLowerCase() &&
-    n !== OPERATOR_PLACEHOLDER.toLowerCase()
-  );
+  return Boolean(n) && !SHIPPED_NAMES.includes(n!);
 }
 
 /**
