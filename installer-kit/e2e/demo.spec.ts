@@ -149,3 +149,77 @@ test("demo: a CAD site prices in CA$ with the currency next to the field", async
   await page.getByRole("button", { name: "Add to report" }).click();
   await expect(page.getByText("CA$0.40 / kWh")).toBeVisible();
 });
+
+test("demo: a slow status poll in flight at a price save cannot bring the old price back", async ({
+  page,
+}) => {
+  await page.goto("/commission");
+  await page.getByLabel("Site name").fill("Sample Depot (demo)");
+  await page.getByLabel("Street address").fill("1 Example Way");
+  await page.getByLabel("City").fill("Springfield");
+  await page.getByRole("button", { name: "Create site" }).click();
+  await page.getByRole("button", { name: "Add charger" }).click();
+  await expect(page.getByText("Charger connected and booted")).toBeVisible({
+    timeout: 15_000,
+  });
+
+  // Hold every status poll answer back 3 s; a poll sent before the save then
+  // lands after the save's response.
+  let saved = false;
+  let staleLanded: () => void = () => {};
+  const stale = new Promise<void>((resolve) => (staleLanded = resolve));
+  let freshLanded: () => void = () => {};
+  const fresh = new Promise<void>((resolve) => (freshLanded = resolve));
+  await page.route(/\/api\/chargers\/[^/]+$/, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    const sentBeforeSave = !saved;
+    const response = await route.fetch();
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await route.fulfill({ response }).catch(() => {});
+    if (saved) (sentBeforeSave ? staleLanded : freshLanded)();
+  });
+
+  await page.getByRole("button", { name: "Start test session" }).click();
+  await expect(page.getByText(/Test charging/)).toBeVisible();
+  // Save only once a poll is on the wire, so its answer is the stale one.
+  await page.waitForRequest(
+    (r) => r.method() === "GET" && /\/api\/chargers\/[^/]+$/.test(r.url()),
+  );
+  await page.getByLabel("Price per kWh (USD)").fill("0.40");
+  saved = true;
+  await page.getByRole("button", { name: "Add to report" }).click();
+  // The hand-over summary shows the price the server holds.
+  const price = page.getByText("$0.40 / kWh");
+  await expect(price).toBeVisible();
+
+  // From here, record whether the summary ever goes back to "no price".
+  await page.evaluate(() => {
+    const w = window as unknown as { priceLost: boolean };
+    w.priceLost = false;
+    new MutationObserver(() => {
+      if (!document.body.textContent?.includes("$0.40 / kWh"))
+        w.priceLost = true;
+    }).observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+  });
+
+  // The stale answer lands after the save; a later (correct) one lands after
+  // it, so by then any flash of the old state has already happened.
+  await stale;
+  await fresh;
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+  await expect(price).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { priceLost: boolean }).priceLost,
+    ),
+  ).toBe(false);
+});

@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { brand as copy } from "../../brand/brand";
 import { describe } from "@/lib/status";
 import {
@@ -207,9 +207,18 @@ export default function Wizard({
   const tariff = parsed !== null && parsed <= MAX_MINOR_PER_KWH ? parsed : null;
   const [, setTick] = useState(0);
 
+  // Bumped when an action starts and again when it ends, so a status poll that
+  // overlapped one is dropped: its answer predates the action's response and
+  // would put the old charger (price, test, config) back. A poll is also
+  // dropped when a newer poll has already been applied.
+  const actions = useRef(0);
+  const pollsSent = useRef(0);
+  const pollsApplied = useRef(0);
+
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
     setError(undefined);
+    actions.current++;
     try {
       await f();
     } catch (e) {
@@ -219,6 +228,7 @@ export default function Wizard({
           : { error: "network_error", message: String(e) },
       );
     } finally {
+      actions.current++;
       setBusy(false);
     }
   };
@@ -259,9 +269,19 @@ export default function Wizard({
     if (!charger || (charger.state === "booted" && !testRunning)) return;
     const t = setInterval(() => {
       setTick((n) => n + 1);
+      const actionsAtStart = actions.current;
+      const mine = ++pollsSent.current;
+      const stale = () =>
+        actions.current !== actionsAtStart || mine < pollsApplied.current;
       api<Charger>(`/api/chargers/${charger.id}`)
-        .then(setCharger)
-        .catch((e) => e instanceof RequestError && setError(e.detail));
+        .then((c) => {
+          if (stale()) return;
+          pollsApplied.current = mine;
+          setCharger(c);
+        })
+        .catch((e) => {
+          if (e instanceof RequestError && !stale()) setError(e.detail);
+        });
     }, 2000);
     return () => clearInterval(t);
   }, [charger?.id, charger?.state, testRunning]);

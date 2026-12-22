@@ -4,6 +4,7 @@ import { StyleSheet, Text, View } from "react-native";
 import { i18n, t } from "../i18n";
 import { ApiError, getCharge, getChargeSession, stopCharge } from "../lib/api";
 import { problemText, stopText } from "../lib/charge-words";
+import { pollGuard } from "../lib/poll-guard";
 import {
   oneRequest,
   phaseOf,
@@ -47,17 +48,22 @@ export function LiveCharge({
   const [now, setNow] = useState(Date.now());
   // One request ID per stop, kept until the server answers for sure (see oneRequest).
   const stopRequest = useState(oneRequest)[0];
+  // Drops a poll's answer that a stop overlapped or a newer poll has passed.
+  const guard = useState(pollGuard)[0];
 
   const phase = phaseOf(charge, state, stopping);
   const over = phase === "finished" || phase === "failed";
 
   const refresh = useCallback(async () => {
+    const poll = guard.begin();
     try {
       if (charge.command.pending) {
         const next = await getCharge(token, charge.command.id);
+        if (!poll.accept()) return;
         setCharge((c0) => ({ ...c0, ...next }));
       } else {
         const next = await getChargeSession(token, charge.command.id);
+        if (!poll.accept()) return;
         setState(next);
         if (next.session && !next.session.open) setStopping(false);
       }
@@ -65,7 +71,7 @@ export function LiveCharge({
       // Offline for a moment: the next poll tries again.
     }
     setNow(Date.now());
-  }, [token, charge.command.id, charge.command.pending]);
+  }, [guard, token, charge.command.id, charge.command.pending]);
 
   useEffect(() => {
     void refresh();
@@ -80,9 +86,11 @@ export function LiveCharge({
     try {
       const failed = (r: { command: Charge["command"] }) =>
         !r.command.pending && r.command.status !== "succeeded";
-      const res = await stopRequest.send(
-        (requestId) => stopCharge(token, charge.command.id, requestId),
-        failed,
+      const res = await guard.write(() =>
+        stopRequest.send(
+          (requestId) => stopCharge(token, charge.command.id, requestId),
+          failed,
+        ),
       );
       if (failed(res)) {
         setStopping(false);

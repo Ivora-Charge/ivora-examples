@@ -4,6 +4,7 @@ import { Linking, StyleSheet, Text, View } from "react-native";
 import { i18n, t } from "../i18n";
 import { ApiError } from "../lib/api";
 import { problemText, stopText } from "../lib/charge-words";
+import { pollGuard } from "../lib/poll-guard";
 import { oneRequest, secondsSince } from "../lib/charging";
 import { config, isOfflineDemo } from "../lib/config";
 import {
@@ -91,17 +92,22 @@ export function GuestCharge({
   const [now, setNow] = useState(Date.now());
   const stopRequest = useState(oneRequest)[0];
   const asked = useRef(false);
+  // Drops a poll's answer that a stop or card step overlapped, or a newer poll has passed.
+  const guard = useState(pollGuard)[0];
 
   const refresh = useCallback(async () => {
+    const poll = guard.begin();
     try {
       let s = await getGuestSession(id, link);
       // The card page's own reading: it also ends a demo card page past its time.
       if (s.charge.state === "card_step" && !link)
         s = { ...s, charge: await getGuestCharge(id) };
+      if (!poll.accept()) return;
       setSession(s);
       setProblem(null);
       if (s.session && !s.session.open) setStopping(false);
     } catch (e) {
+      if (poll.stale()) return;
       setProblem(
         e instanceof ApiError && e.code === "http_410"
           ? "expired"
@@ -113,19 +119,19 @@ export function GuestCharge({
       );
     }
     setNow(Date.now());
-  }, [id, link]);
+  }, [guard, id, link]);
 
   // Back from the card step: ask the server whether the hold is there. The webhook and
   // the sweep back this up, so a late or failed answer changes nothing.
   const confirm = useCallback(async () => {
     setChecking(true);
     try {
-      await confirmGuestCardStep(id);
+      await guard.write(() => confirmGuestCardStep(id));
     } catch {
       // The next poll shows what the server knows.
     }
     await refresh();
-  }, [id, refresh]);
+  }, [guard, id, refresh]);
 
   useEffect(() => {
     if (returned && !asked.current) {
@@ -253,7 +259,7 @@ export function GuestCharge({
 
   const demoPress = (action: DemoCardAction) =>
     step(async () => {
-      const res = await demoGuestCardStep(id, action);
+      const res = await guard.write(() => demoGuestCardStep(id, action));
       if (res.bank) setNote({ kind: "info", text: t("guest.card.bankNote") });
       if (action === "leave") return router.dismissTo("/charging");
       setChecking(false);
@@ -265,7 +271,7 @@ export function GuestCharge({
       const again = recallStart(id);
       if (!again)
         return setNote({ kind: "info", text: t("guest.card.noReturn") });
-      const res = await startGuestCharge(again);
+      const res = await guard.write(() => startGuestCharge(again));
       if (!res.cardStep) return refresh();
       const out = await openCardStep(
         res.cardStep,
@@ -282,7 +288,7 @@ export function GuestCharge({
 
   const cancel = () =>
     step(async () => {
-      await cancelGuestCardStep(id);
+      await guard.write(() => cancelGuestCardStep(id));
       forgetStart(id);
       setChecking(false);
       await refresh();
@@ -294,9 +300,11 @@ export function GuestCharge({
     try {
       const failed = (r: { command: { pending: boolean; status: string } }) =>
         !r.command.pending && r.command.status !== "succeeded";
-      const res = await stopRequest.send(
-        (requestId) => stopGuestCharge(id, requestId, link),
-        failed,
+      const res = await guard.write(() =>
+        stopRequest.send(
+          (requestId) => stopGuestCharge(id, requestId, link),
+          failed,
+        ),
       );
       if (failed(res)) {
         setStopping(false);
