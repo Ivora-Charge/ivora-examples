@@ -31,6 +31,19 @@ const text = (body: string, status: number) =>
  * streamed. Viewers and above; the columns are in the README.
  */
 export async function GET(request: Request) {
+  return exportCsv(request, false);
+}
+
+/**
+ * HEAD /reports/export: the same auth result, filter checks and headers as GET, with
+ * no body. Declared so Next.js does not answer HEAD by running GET, which would start
+ * the CSV stream; this one never reads session rows.
+ */
+export async function HEAD(request: Request) {
+  return exportCsv(request, true);
+}
+
+async function exportCsv(request: Request, headOnly: boolean) {
   const startedAt = Date.now();
   let staff;
   try {
@@ -54,6 +67,13 @@ export async function GET(request: Request) {
   if (r.context.queryError) return text(r.context.queryError, 400);
   if (r.context.unknownStation && r.context.hostView)
     return text("Not found.", 404);
+  const headers = {
+    "content-type": "text/csv; charset=utf-8",
+    "content-disposition": `attachment; filename="${csvFileName(r.context.query)}"`,
+    "cache-control": "private, no-store",
+    "x-content-type-options": "nosniff",
+  };
+  if (headOnly) return new Response(null, { headers });
   const csv = await sessionsCsv(
     d,
     reportFilter(staff, r.context),
@@ -61,12 +81,5 @@ export async function GET(request: Request) {
     { startedAt },
   );
   if (!csv.ok) return text(csv.error, csv.status);
-  return new Response(csv.body, {
-    headers: {
-      "content-type": "text/csv; charset=utf-8",
-      "content-disposition": `attachment; filename="${csvFileName(r.context.query)}"`,
-      "cache-control": "private, no-store",
-      "x-content-type-options": "nosniff",
-    },
-  });
+  return new Response(csv.body, { headers });
 }
