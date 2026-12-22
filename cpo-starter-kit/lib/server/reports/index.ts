@@ -1,6 +1,7 @@
 import "server-only";
 import { cookieDemoCheckout } from "../checkout/demo-cookie";
 import { isDemo } from "../env";
+import { getStationSites } from "../hosts/station-sites";
 import { getIvora } from "../ivora";
 import { getOnboarding } from "../onboarding";
 import { createDemoReportsStore } from "./demo";
@@ -28,6 +29,7 @@ export function getReports(): ReportsDeps {
           now,
         })
       : createSupabaseReportsStore(now),
+    stationSites: getStationSites(),
     now,
   };
 }

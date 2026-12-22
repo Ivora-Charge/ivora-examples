@@ -1,6 +1,7 @@
 import "server-only";
 import { describeError, getIvora, IvoraError } from "./ivora";
-import { narrow } from "./scope";
+import { getStationSites } from "./hosts/station-sites";
+import { narrow, observeStationSince } from "./scope";
 import type { Staff } from "./team/types";
 import { getLive, isFreeSession, isStaffSession, running } from "./live";
 import { asTransaction, syncActiveSessions } from "./live/active";
@@ -36,6 +37,7 @@ export type OverviewResult =
  */
 export async function loadOverview(staff?: Staff): Promise<OverviewResult> {
   const operatorId = staff?.operatorId;
+  const viewer = staff;
   const ivora = staff
     ? narrow({ ivora: getIvora() }, staff).d.ivora
     : getIvora();
@@ -44,6 +46,14 @@ export async function loadOverview(staff?: Staff): Promise<OverviewResult> {
       ivora.listAllLocations(),
       ivora.listAllStations(),
     ]);
+    // Records where the chargers are now, so a move between sites is known soon after
+    // it happens (a host user's history starts there). Changes nothing shown here.
+    if (viewer)
+      await observeStationSince(
+        { stationSites: getStationSites() },
+        viewer,
+        chargers.data,
+      );
     const live = { ...getLive(), ivora };
     const store = live.store;
     // Ivora lists transactions oldest first, so the newest page is not "now": the

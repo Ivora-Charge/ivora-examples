@@ -45,6 +45,7 @@ vi.mock("@/lib/server/supabase", () => ({
 }));
 
 import { NO_PERMISSIONS } from "@/lib/hosts";
+import { createDemoStationSites } from "@/lib/server/hosts/station-sites";
 import { HOST_ROLE } from "@/lib/roles";
 import {
   createSupabaseHostStore,
@@ -212,6 +213,9 @@ describe("a host user's report history starts at each site's assignment", () => 
       ivora,
       company: { load: async () => Promise.reject(new Error("no profile")) },
       store: createSupabaseReportsStore(() => NOW),
+      // Every charger has been at its site from the start (station-sites.test.ts
+      // covers the moves).
+      stationSites: createDemoStationSites(),
       now: () => NOW,
     };
   }
@@ -474,6 +478,7 @@ describe("a charger's Live page for a newly assigned host", () => {
       getStaffToken: async () => null,
       getFreeToken: async () => null,
     } as unknown as LiveDeps["store"],
+    stationSites: createDemoStationSites(),
     now: () => NOW,
   };
   const view = async (staff: Staff) => {

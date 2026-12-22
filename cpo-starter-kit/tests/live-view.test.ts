@@ -1,6 +1,7 @@
 import { deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NO_PERMISSIONS } from "@/lib/hosts";
+import { createDemoStationSites } from "@/lib/server/hosts/station-sites";
 import { HOST_ROLE, type Role } from "@/lib/roles";
 import { SYNC_INTERVAL_MS } from "@/lib/server/live/active";
 import { createLiveClient } from "@/lib/server/ivora/live";
@@ -306,6 +307,7 @@ function deps() {
   const d: LiveDeps = {
     store: createDemoLiveStore(cookie),
     ivora: api.ivora,
+    stationSites: createDemoStationSites(),
     now: () => api.state.clock,
     sleep: async () => {},
   };

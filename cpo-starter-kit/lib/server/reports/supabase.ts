@@ -94,7 +94,8 @@ export function toReportTotals(j: unknown): ReportTotals {
 
 /**
  * p_station_since, parallel to the station IDs. A charger without an entry gets
- * "infinity", so none of its checkouts match (the database reads null as no limit).
+ * "infinity", so none of its checkouts match (the database reads a null entry the same
+ * way since migration 202612220001; before it, null meant no limit).
  */
 const sinceArgs = (f: ReportFilter) =>
   f.stationIds && f.stationSince

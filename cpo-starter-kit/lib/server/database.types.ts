@@ -318,6 +318,18 @@ export type Database = {
         Update: { [_ in never]: never };
         Relationships: [];
       };
+      cpo_station_sites: {
+        Row: {
+          operator_id: string;
+          station_id: number;
+          location_id: number | null;
+          first_seen_at: Timestamp;
+        };
+        // Written only through cpo_observe_station_sites.
+        Insert: { [_ in never]: never };
+        Update: { [_ in never]: never };
+        Relationships: [];
+      };
       cpo_active_marks: {
         Row: {
           station_id: number;
@@ -660,6 +672,14 @@ export type Database = {
           p_connectors: Json;
         };
         Returns: undefined;
+      };
+      cpo_observe_station_sites: {
+        Args: {
+          p_operator_id: string;
+          p_station_ids: number[];
+          p_location_ids: (number | null)[];
+        };
+        Returns: Database["public"]["Tables"]["cpo_station_sites"]["Row"][];
       };
       cpo_report_checkouts_at: {
         Args: {

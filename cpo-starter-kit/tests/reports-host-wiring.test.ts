@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactElement } from "react";
 import { NO_PERMISSIONS } from "@/lib/hosts";
+import { createDemoStationSites } from "@/lib/server/hosts/station-sites";
 import type { Bill, IvoraClient, SessionListItem } from "@/lib/server/ivora";
 import { matchesFilter, totalsOf } from "@/lib/server/reports/records";
 import type { ReportsDeps } from "@/lib/server/reports/service";
@@ -121,6 +122,9 @@ function deps(): ReportsDeps {
     company: {
       load: async () => Promise.reject(new Error("no profile")),
     },
+    // Every charger has been at its site from the start (station-sites.test.ts covers
+    // the moves).
+    stationSites: createDemoStationSites(),
     store: {
       mode: "demo",
       list: async (f: ReportFilter) => matching(f),

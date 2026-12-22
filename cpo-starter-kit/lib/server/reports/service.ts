@@ -16,7 +16,13 @@ import {
 import type { OnboardingStore } from "../onboarding/types";
 import { hostFilterParam, parseHostFilter } from "../../hosts";
 import { HOST_ROLE } from "../../roles";
-import { afterSince, narrow, stationSinceOf, type SiteScope } from "../scope";
+import type { StationSiteStore } from "../hosts/station-sites";
+import {
+  afterSince,
+  narrow,
+  observeStationSince,
+  type SiteScope,
+} from "../scope";
 import type { Staff } from "../team/types";
 import { reportStatus } from "./records";
 import {
@@ -59,6 +65,11 @@ export interface ReportsDeps {
   ivora: IvoraClient;
   company: Pick<OnboardingStore, "load">;
   store: ReportsStore;
+  /**
+   * Where each charger's site is recorded (hosts/station-sites.ts). Without it a host
+   * user sees no history; operator staff see everything either way.
+   */
+  stationSites?: StationSiteStore;
   now: () => number;
 }
 
@@ -624,8 +635,8 @@ export interface ReportsContext {
    */
   stationIds: number[] | null;
   /**
-   * A host user's start time (ms) per charger: when its site was assigned to their
-   * host. Null for operator staff.
+   * A host user's start time (ms) per charger: the later of when its site was assigned
+   * to their host and when the charger joined that site. Null for operator staff.
    */
   stationSince: Record<number, number> | null;
   /** The URL named a charger that is not in view (another host's, or none): 404. */
@@ -661,6 +672,7 @@ export async function loadReportsContext(
       d.ivora.listAllStations(),
       d.ivora.listAllLocations(),
     ]);
+    const stationSince = await observeStationSince(d, staff, stations.data);
     const tz = reportTimeZone(profile?.timeZone ?? null, locations.data);
     const { query, error } = parseReportQuery(params, tz.zone, d.now());
     return {
@@ -669,7 +681,7 @@ export async function loadReportsContext(
         mode: d.ivora.mode,
         query,
         stationIds: scope ? stations.data.map((s) => s.id) : null,
-        stationSince: stationSinceOf(staff, stations.data),
+        stationSince,
         unknownStation:
           query.stationId !== null &&
           !stations.data.some((s) => s.id === query.stationId),

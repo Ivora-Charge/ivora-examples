@@ -17,7 +17,13 @@ import {
   type TokenRecord,
   type Transaction,
 } from "../ivora";
-import { afterSince, narrow, stationSinceOf, type SiteScope } from "../scope";
+import type { StationSiteStore } from "../hosts/station-sites";
+import {
+  afterSince,
+  narrow,
+  observeStationSince,
+  type SiteScope,
+} from "../scope";
 import type { Staff } from "../team/types";
 import {
   asTransaction,
@@ -50,6 +56,11 @@ import {
 export interface LiveDeps {
   store: LiveStore;
   ivora: IvoraClient;
+  /**
+   * Where each charger's site is recorded (hosts/station-sites.ts). Without it a host
+   * user sees no history; operator staff see everything either way.
+   */
+  stationSites?: StationSiteStore;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -540,9 +551,10 @@ export async function loadLive(
   const staffToken = token?.idToken ?? null;
   const byId = new Map(stations.data.map((s) => [s.id, s]));
   // The operator's commands, limited to the chargers in view, and for a host user to
-  // those requested since their site was assigned (the same start as sessions).
+  // those requested since the charger was theirs: the later of their site's assignment
+  // and the charger joining that site (the same start as sessions).
   if (scope) commands = commands.filter((c) => byId.has(c.stationId));
-  const since = stationSinceOf(staff, stations.data);
+  const since = await observeStationSince(d, staff, stations.data);
   commands = commands.filter((c) =>
     afterSince(since, c.stationId, c.requestedAt),
   );
@@ -683,11 +695,12 @@ export async function loadStation(
     logIvora("live station", e);
     return { ok: false, error: describeError(e), retryAfter: retryAfter(e) };
   }
-  // A host user's history on this charger starts when its site became theirs: ended
-  // sessions by their start, cleared faults by when they opened, commands by when they
-  // were requested. Running sessions and open faults are the charger's state now, which
-  // they need to operate it.
-  const since = stationSinceOf(staff, [s]);
+  // A host user's history on this charger starts when it became theirs (the later of
+  // their site's assignment and the charger joining that site): ended sessions by their
+  // start, cleared faults by when they opened, commands by when they were requested.
+  // Running sessions and open faults are the charger's state now, which they need to
+  // operate it.
+  const since = await observeStationSince(d, staff, [s]);
   try {
     [faults, locations, commands, token, free] = await Promise.all([
       d.ivora.listFaults(stationId, { limit: 20 }),

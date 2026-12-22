@@ -2,6 +2,11 @@ import "server-only";
 import type { HostFilter } from "@/lib/hosts";
 import { HOST_ROLE } from "@/lib/roles";
 import { IvoraError, type IvoraClient } from "./ivora";
+import type {
+  SeenStation,
+  StationSite,
+  StationSiteStore,
+} from "./hosts/station-sites";
 import type { SiteAssignment } from "./hosts/types";
 import type { Staff } from "./team/types";
 
@@ -53,25 +58,61 @@ export function staffScope(staff: Staff): SiteScope | null {
 }
 
 /**
- * A host user's start time (ms) per charger: when the charger's site was assigned to
- * their host. Null for operator staff only: a host user always gets a map, and a
- * charger it has no entry for shows no history (see afterSince).
+ * A host user's start time (ms) per charger: the later of when the charger's site was
+ * assigned to their host and when the charger joined that site (`joined`, as the kit
+ * recorded it: see hosts/station-sites.ts). Null for operator staff only: a host user
+ * always gets a map, and a charger it has no entry for shows no history (see
+ * afterSince). That is every charger without an assignment time, without a record, or
+ * recorded at another site than the one it is at now.
  */
 export function stationSinceOf(
   staff: Staff,
-  stations: { id: number; location_id?: number | null }[],
+  stations: SeenStation[],
+  joined: Record<number, StationSite>,
 ): Record<number, number> | null {
   if (staff.role !== HOST_ROLE) return null;
   const since = staff.host?.siteSince ?? {};
   const out: Record<number, number> = {};
   for (const s of stations) {
-    const at =
-      typeof s.location_id === "number"
-        ? Date.parse(since[s.location_id])
-        : NaN;
+    if (typeof s.location_id !== "number") continue;
+    const assigned = Date.parse(since[s.location_id]);
+    const j = joined[s.id];
+    if (!j || j.locationId !== s.location_id) continue;
+    const at = Math.max(assigned, j.sinceMs);
     if (Number.isFinite(at)) out[s.id] = at;
   }
   return out;
+}
+
+/**
+ * Records where these chargers are now and answers a host user's start per charger
+ * (stationSinceOf); null for operator staff, whose view has no start. Every staff page
+ * that lists chargers calls it, also for operator staff, so a move is recorded soon
+ * after it happens whoever looks first.
+ *
+ * Fail closed for a host user: without the store, or when it can't be read or written,
+ * they see no history at all. For operator staff the record is best effort and a
+ * failure changes nothing they see.
+ */
+export async function observeStationSince(
+  d: { stationSites?: StationSiteStore },
+  staff: Staff,
+  stations: SeenStation[],
+): Promise<Record<number, number> | null> {
+  const host = staff.role === HOST_ROLE;
+  let joined: Record<number, StationSite> = {};
+  try {
+    if (d.stationSites)
+      joined = await d.stationSites.observe(staff.operatorId, stations);
+    else if (host)
+      console.error("cpo-starter-kit: no station site store; history hidden");
+  } catch (e) {
+    console.error(
+      "cpo-starter-kit: station sites not recorded:",
+      e instanceof Error ? e.message : "error",
+    );
+  }
+  return stationSinceOf(staff, stations, joined);
 }
 
 /**

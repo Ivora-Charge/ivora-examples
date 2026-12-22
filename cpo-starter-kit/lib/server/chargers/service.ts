@@ -18,7 +18,8 @@ import {
   isStaffSession,
   type LiveDeps,
 } from "../live/service";
-import { narrow, type SiteScope } from "../scope";
+import type { StationSiteStore } from "../hosts/station-sites";
+import { narrow, observeStationSince, type SiteScope } from "../scope";
 import type { Staff } from "../team/types";
 import { addChargerInput, connectorNumber, editChargerInput } from "./input";
 import { generatePassword } from "./password";
@@ -46,6 +47,8 @@ export interface ChargerDeps {
   ivora: IvoraClient;
   /** The Live view's store and client: the operator's staff token lives there. */
   live: LiveDeps;
+  /** Where each charger's site is recorded, for host users' history (optional). */
+  stationSites?: StationSiteStore;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -238,6 +241,9 @@ export async function loadChargers(
     logIvora("chargers list", e);
     return { ok: false, error: describeError(e) };
   }
+  // Records where the chargers are now, so a move between sites is known soon after it
+  // happens (a host user's history starts there). Changes nothing this page shows.
+  await observeStationSince(d, staff, stations.data);
   const sites = new Map(locations.data.map((l) => [l.id, l.name]));
   const listed = new Set(stations.data.map((s) => s.id));
   // In a scope, only the records of its chargers (and of chargers still being added
@@ -843,6 +849,12 @@ export async function editCharger(
       const { code, message } = rejection(op);
       throw new IvoraError(409, code, message);
     }
+    // Once Ivora confirms the move, the charger is at its new site: a host user there
+    // starts here. Unconfirmed, the next read of the station list records it.
+    if (op.status === "succeeded")
+      await observeStationSince(d, actor, [
+        { id: r.stationId, location_id: input.locationId },
+      ]);
   }
   await d.store.update(actor, r.id, {
     label: input.label,

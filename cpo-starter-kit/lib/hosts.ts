@@ -57,8 +57,9 @@ export interface HostAccess {
   siteIds: number[];
   /**
    * When each site (by location ID) was assigned to the host, as ISO time. A host
-   * user's reports start there, so they do not see sessions from before the site was
-   * theirs. A site missing here has no start limit (demo mode).
+   * user's history on a charger starts there, or when the charger joined the site if
+   * that is later (lib/server/scope.ts), so they do not see sessions from before the
+   * site, or the charger, was theirs. A site missing here shows no history.
    */
   siteSince?: Record<number, string>;
   permissions: HostPermissions;
