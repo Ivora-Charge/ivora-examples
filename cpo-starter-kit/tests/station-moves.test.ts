@@ -31,6 +31,11 @@ vi.mock("next/headers", () => ({
 import { NO_PERMISSIONS } from "@/lib/hosts";
 import { HOST_ROLE } from "@/lib/roles";
 import { createSupabaseStationSites } from "@/lib/server/hosts/station-sites";
+import {
+  recordAllStationSites,
+  recordStationSite,
+  type StationWatchDeps,
+} from "@/lib/server/hosts/station-watch";
 import type { IvoraClient } from "@/lib/server/ivora";
 import { loadLive, loadStation, type LiveDeps } from "@/lib/server/live";
 import { createSupabaseLiveStore } from "@/lib/server/live/supabase";
@@ -267,7 +272,7 @@ const nameOf = (kind: "checkout" | "command", id: string) =>
  * list and totals (the *_at functions), Live's recent commands, and the charger's own
  * page (listCommands with the per-charger start).
  */
-async function sees(staff: Staff) {
+async function sees(staff: Staff, charger = MOVING) {
   const d = reports();
   const c = await loadReportsContext(d, staff, new URLSearchParams());
   if (!c.ok) throw new Error(c.error);
@@ -280,18 +285,20 @@ async function sees(staff: Staff) {
   const totals = await d.store.totals(filter);
   const page = await loadLive(live(), staff);
   if (!page.ok) throw new Error(page.error);
-  const station = await loadStation(live(), staff, MOVING);
+  const station = await loadStation(live(), staff, charger);
   if (!station.ok) throw new Error(station.error);
   const names = (kind: "checkout" | "command", ids: string[]) =>
     ids.map((id) => nameOf(kind, id)).sort();
   const out = {
     checkouts: names(
       "checkout",
-      rows.filter((r) => r.stationId === MOVING).map((r) => r.id),
+      rows.filter((r) => r.stationId === charger).map((r) => r.id),
     ),
     live: names(
       "command",
-      page.live.commands.filter((x) => x.stationId === MOVING).map((x) => x.id),
+      page.live.commands
+        .filter((x) => x.stationId === charger)
+        .map((x) => x.id),
     ),
     station: station.detail
       ? names(
@@ -519,6 +526,183 @@ describe("a charger that moves between two hosts' sites", () => {
     expect(after.first_seen_at.getTime()).toBeGreaterThan(before);
     // Another operator's record of the same station ID is its own.
     expect(await record(MOVING, otherOperator)).toBeUndefined();
+  });
+});
+
+// The unobserved round trip: a charger goes from host A's site to host B's and back
+// while nobody opens a page. Only the settlement sweep (recordAllStationSites) and
+// webhook events (recordStationSite) see it at host B's; the stores are the real ones.
+describe("a round trip nobody looked at", () => {
+  const ROUND = 9;
+  const VIA_WEBHOOK = 11;
+  const watch = (): StationWatchDeps => ({
+    ivora,
+    stationSites: createSupabaseStationSites(),
+    operators: async () => [operator, otherOperator],
+  });
+
+  beforeAll(async () => {
+    // Site A is host A's again, long ago, as at the start of this file.
+    await pg.query(
+      "update cpo_host_sites set host_id=$3, assigned_at='2020-01-01T00:00:00Z' where operator_id=$1 and location_id=$2",
+      [operator, SITE_A, hostA],
+    );
+    where[ROUND] = SITE_A;
+    where[VIA_WEBHOOK] = SITE_A;
+  });
+
+  it("the sweep records every charger, for every operator, with no page read", async () => {
+    await activity("r-before", ROUND);
+    await tick();
+    expect(await record(ROUND)).toBeUndefined();
+    const before = Date.now();
+    expect(await recordAllStationSites(watch())).toEqual({
+      stations: Object.keys(where).length,
+      truncated: false,
+    });
+    for (const op of [operator, otherOperator]) {
+      const r = await record(ROUND, op);
+      expect(Number(r.location_id)).toBe(SITE_A);
+      expect(r.first_seen_at.getTime()).toBeGreaterThanOrEqual(before);
+    }
+    // A second run changes nothing for a charger that stayed.
+    const first = (await record(ROUND)).first_seen_at.getTime();
+    await tick();
+    await recordAllStationSites(watch());
+    expect((await record(ROUND)).first_seen_at.getTime()).toBe(first);
+    await activity("r-a1", ROUND);
+    expect(await sees(await hostUser(hostA), ROUND)).toEqual(all("r-a1"));
+  });
+
+  it("A -> B seen only by the sweep, then back to A: A sees nothing from B's stay", async () => {
+    const atA = (await record(ROUND)).first_seen_at.getTime();
+    await tick();
+    where[ROUND] = SITE_B;
+    // No page lists the charger while it is at host B's site; the sweep runs.
+    await recordAllStationSites(watch());
+    expect(Number((await record(ROUND)).location_id)).toBe(SITE_B);
+    await tick();
+    await activity("r-b1", ROUND);
+    await tick();
+    where[ROUND] = SITE_A;
+    await recordAllStationSites(watch());
+    const back = await record(ROUND);
+    expect(Number(back.location_id)).toBe(SITE_A);
+    expect(back.first_seen_at.getTime()).toBeGreaterThan(atA);
+    // Host A's first look since before the trip: nothing of host B's stay, and
+    // nothing of its own from before (the record keeps no history of sites).
+    const a = await hostUser(hostA);
+    expect(await sees(a, ROUND)).toEqual(NOTHING);
+    await tick();
+    await activity("r-a2", ROUND);
+    expect(await sees(a, ROUND)).toEqual(all("r-a2"));
+    expect(await sees(await hostUser(hostB), ROUND)).toEqual(GONE);
+    expect(await sees(owner(), ROUND)).toEqual(
+      all("r-before", "r-a1", "r-b1", "r-a2"),
+    );
+  });
+
+  it("the mirror: B -> A -> B seen only by the sweep, B sees nothing from A's stay", async () => {
+    await tick();
+    where[ROUND] = SITE_B;
+    await recordAllStationSites(watch());
+    await tick();
+    await activity("r-b2", ROUND);
+    expect(await sees(await hostUser(hostB), ROUND)).toEqual(all("r-b2"));
+    await tick();
+    where[ROUND] = SITE_A;
+    await recordAllStationSites(watch());
+    await tick();
+    await activity("r-a3", ROUND);
+    await tick();
+    where[ROUND] = SITE_B;
+    await recordAllStationSites(watch());
+    expect(await sees(await hostUser(hostB), ROUND)).toEqual(NOTHING);
+    expect(await sees(await hostUser(hostA), ROUND)).toEqual(GONE);
+  });
+
+  it("the limit: a trip that no sweep, event or page saw leaves the record as it was", async () => {
+    // What the sweep and the webhook close: with neither, the start stays the old one.
+    await recordStationSite(watch(), VIA_WEBHOOK);
+    const first = (await record(VIA_WEBHOOK)).first_seen_at.getTime();
+    await tick();
+    where[VIA_WEBHOOK] = SITE_B;
+    await activity("w-unseen", VIA_WEBHOOK);
+    await tick();
+    where[VIA_WEBHOOK] = SITE_A;
+    expect((await record(VIA_WEBHOOK)).first_seen_at.getTime()).toBe(first);
+    expect(await sees(await hostUser(hostA), VIA_WEBHOOK)).toEqual(
+      all("w-unseen"),
+    );
+  });
+
+  it("a webhook event about the charger records its site, read fresh from Ivora", async () => {
+    const atA = (await record(VIA_WEBHOOK)).first_seen_at.getTime();
+    await tick();
+    where[VIA_WEBHOOK] = SITE_B;
+    // An event arrives while the charger is at host B's site (a session there).
+    await recordStationSite(watch(), VIA_WEBHOOK);
+    expect(Number((await record(VIA_WEBHOOK)).location_id)).toBe(SITE_B);
+    expect(Number((await record(VIA_WEBHOOK, otherOperator)).location_id)).toBe(
+      SITE_B,
+    );
+    // Only that charger: the other one's record is untouched.
+    expect(Number((await record(ROUND)).location_id)).toBe(SITE_B);
+    await tick();
+    await activity("w-b1", VIA_WEBHOOK);
+    await tick();
+    where[VIA_WEBHOOK] = SITE_A;
+    await recordStationSite(watch(), VIA_WEBHOOK);
+    expect((await record(VIA_WEBHOOK)).first_seen_at.getTime()).toBeGreaterThan(
+      atA,
+    );
+    expect(await sees(await hostUser(hostA), VIA_WEBHOOK)).toEqual(NOTHING);
+  });
+
+  it("leaves the record alone for a charger Ivora no longer has, or with no operator", async () => {
+    const { IvoraError } = await import("@/lib/server/ivora");
+    const gone = {
+      ...watch(),
+      ivora: {
+        ...ivora,
+        getStation: async () => {
+          throw new IvoraError(404, "not_found", "Not found.");
+        },
+      } as unknown as IvoraClient,
+    };
+    const before = await record(VIA_WEBHOOK);
+    await expect(recordStationSite(gone, VIA_WEBHOOK)).resolves.toBeUndefined();
+    expect(await record(VIA_WEBHOOK)).toEqual(before);
+    const read = vi.fn(ivora.listAllStations);
+    expect(
+      await recordAllStationSites({
+        ...watch(),
+        ivora: { ...ivora, listAllStations: read } as unknown as IvoraClient,
+        operators: async () => [],
+      }),
+    ).toEqual({ stations: 0, truncated: false });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("a record that can't be written is reported, after the other operators were tried", async () => {
+    const stationSites = createSupabaseStationSites();
+    const tried: string[] = [];
+    const failing = {
+      ...watch(),
+      stationSites: {
+        ...stationSites,
+        observe: async (
+          op: string,
+          list: Parameters<typeof stationSites.observe>[1],
+        ) => {
+          tried.push(op);
+          if (op === operator) throw new Error("no database");
+          return stationSites.observe(op, list);
+        },
+      },
+    };
+    await expect(recordAllStationSites(failing)).rejects.toThrow("no database");
+    expect(tried).toEqual([operator, otherOperator]);
   });
 });
 
