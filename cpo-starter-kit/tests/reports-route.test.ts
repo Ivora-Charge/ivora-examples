@@ -12,7 +12,7 @@ vi.mock("@/lib/server/auth", async (importOriginal) => {
   return { ...real, currentStaff: async () => who.staff };
 });
 
-const { GET } = await import("@/app/(staff)/reports/export/route");
+const { GET, HEAD } = await import("@/app/(staff)/reports/export/route");
 
 const staff = (role: Staff["role"]): Staff => ({
   userId: "00000000-0000-4000-8000-0000000000a1",
@@ -100,5 +100,34 @@ describe("GET /reports/export", () => {
     );
     expect(res.status).toBe(400);
     expect(await res.text()).toMatch(/Enter both dates/);
+  });
+
+  it("HEAD refuses like GET when signed out or without a role", async () => {
+    who.staff = null;
+    expect(
+      (await HEAD(new Request("http://localhost/reports/export"))).status,
+    ).toBe(401);
+    who.staff = { ...staff("viewer"), role: "none" as Staff["role"] };
+    expect(
+      (await HEAD(new Request("http://localhost/reports/export"))).status,
+    ).toBe(403);
+  });
+
+  it("HEAD answers 200 with GET's headers and generates no body", async () => {
+    who.staff = staff("viewer");
+    const url = "http://localhost/reports/export?period=90d";
+    const get = await GET(new Request(url));
+    const res = await HEAD(new Request(url));
+    expect(res.status).toBe(200);
+    expect(res.body).toBeNull();
+    expect(await res.text()).toBe("");
+    for (const h of [
+      "content-type",
+      "content-disposition",
+      "cache-control",
+      "x-content-type-options",
+    ])
+      expect(res.headers.get(h)).toBe(get.headers.get(h));
+    await get.body?.cancel();
   });
 });
