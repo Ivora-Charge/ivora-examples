@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { formatMinor, formatPerKwh, mixedCurrenciesNote } from "@/lib/money";
 import type { Report, State } from "./types";
@@ -81,14 +81,38 @@ export default function Board({ signedIn }: { signedIn: boolean }) {
     return d.toISOString().slice(0, 7);
   }, [nowIso, month]);
 
+  // Reads are answered out of order. Bumped when a post starts and again when
+  // it ends, so a read that overlapped one is dropped: its answer predates the
+  // post's reload and would briefly undo the action on screen. A read is also
+  // dropped when a newer read of the same kind was already applied. A report
+  // answer is dropped too when its month or "By" is no longer the one shown.
+  const posts = useRef(0);
+  const stateSent = useRef(0);
+  const stateApplied = useRef(0);
+  const reportSent = useRef(0);
+  const reportApplied = useRef(0);
+  const reportWanted = useRef(`${by}|${monthKey}`);
+  useEffect(() => {
+    reportWanted.current = `${by}|${monthKey}`;
+  }, [by, monthKey]);
+
   const loadState = useCallback(async () => {
+    const postsAtStart = posts.current;
+    const mine = ++stateSent.current;
+    const stale = () =>
+      posts.current !== postsAtStart || mine < stateApplied.current;
     try {
       const r = await fetch("/api/state");
+      if (stale()) return;
       if (r.status === 401) return location.reload();
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      setS(await r.json());
+      const next = await r.json();
+      if (stale()) return;
+      stateApplied.current = mine;
+      setS(next);
       setLoadError(null);
     } catch (e) {
+      if (stale()) return;
       setLoadError({
         code: e instanceof Error ? e.message : "network",
         text: "Could not load the depot.",
@@ -96,11 +120,23 @@ export default function Board({ signedIn }: { signedIn: boolean }) {
     }
   }, []);
   const loadReport = useCallback(async () => {
+    const postsAtStart = posts.current;
+    const mine = ++reportSent.current;
+    const key = `${by}|${monthKey}`;
+    const stale = () =>
+      posts.current !== postsAtStart ||
+      mine < reportApplied.current ||
+      key !== reportWanted.current;
     try {
       const rep = await fetch(`/api/reports?by=${by}&month=${monthKey}`);
+      if (stale()) return;
       if (!rep.ok) throw new Error(`HTTP ${rep.status} (report)`);
-      setReport(await rep.json());
+      const next = await rep.json();
+      if (stale()) return;
+      reportApplied.current = mine;
+      setReport(next);
     } catch (e) {
+      if (stale()) return;
       setLoadError({
         code: e instanceof Error ? e.message : "network",
         text: "Could not load the report.",
@@ -139,12 +175,19 @@ export default function Board({ signedIn }: { signedIn: boolean }) {
   }, [tv, exitTv]);
 
   async function post(url: string, body: unknown, ok = "") {
-    const r = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const j = await r.json().catch(() => ({}));
+    posts.current++;
+    let r: Response;
+    let j: Record<string, any>;
+    try {
+      r = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      j = await r.json().catch(() => ({}));
+    } finally {
+      posts.current++;
+    }
     if (!r.ok || j.error)
       setMsg({ text: j.error ?? `HTTP ${r.status}`, error: true });
     else if (j.imported !== undefined)

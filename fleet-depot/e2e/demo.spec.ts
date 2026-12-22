@@ -407,3 +407,114 @@ test("wall display opens from a direct link and keeps the visitor's night", asyn
   await page.keyboard.press("Escape");
   await expect(page).toHaveURL(/\/depot$/);
 });
+
+// A read sent before an action (or a month switch) is answered 3 s late, after
+// the reload that follows it. `acted()` marks the moment; reads sent before it
+// are the stale ones. Resolves `landed` when the first such read is delivered.
+async function delayReadsSentBeforeAction(page: Page, url: RegExp) {
+  let acted = false;
+  let landed: () => void = () => {};
+  const staleLanded = new Promise<void>((resolve) => (landed = resolve));
+  let holding: () => void = () => {};
+  const held = new Promise<void>((resolve) => (holding = resolve));
+  await page.route(url, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    if (acted) return route.fallback();
+    const response = await route.fetch();
+    holding();
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await route.fulfill({ response }).catch(() => {});
+    if (acted) landed();
+  });
+  return {
+    held,
+    acted: () => void (acted = true),
+    staleLanded,
+  };
+}
+
+const frames = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+
+test("a slow state poll sent before an action cannot undo it on screen", async ({
+  page,
+}) => {
+  await openDepot(page);
+  const poll = await delayReadsSentBeforeAction(page, /\/api\/state$/);
+  // Wait for a poll to be held back (they run every 10 s while paused).
+  await poll.held;
+  poll.acted();
+  await page.getByRole("button", { name: "Advance 1 h" }).click();
+  await expect(page.locator(".top .clock")).toHaveText("17:30");
+
+  // From here, record whether the clock ever goes back to the old time.
+  await page.evaluate(() => {
+    const w = window as unknown as { clockBack: boolean };
+    w.clockBack = false;
+    new MutationObserver(() => {
+      if (document.querySelector(".top .clock")?.textContent === "16:30")
+        w.clockBack = true;
+    }).observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+  });
+  await poll.staleLanded;
+  await frames(page);
+  await expect(page.locator(".top .clock")).toHaveText("17:30");
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { clockBack: boolean }).clockBack,
+    ),
+  ).toBe(false);
+});
+
+test("a slow report answer for the old month or grouping is not shown", async ({
+  page,
+}) => {
+  await openDepot(page);
+  const advanced = state(page);
+  await page.getByRole("button", { name: "Advance 8 h" }).click();
+  await advanced;
+  await page.getByRole("tab", { name: "Sessions" }).click();
+  await expect(page.getByRole("heading", { name: "Cost" })).toBeVisible();
+
+  // Group by driver sends a read for this month; it is answered late, after
+  // the one for last month that the next change sends.
+  const poll = await delayReadsSentBeforeAction(page, /\/api\/reports\?/);
+  const panel = page.getByRole("tabpanel");
+  const before = await panel.textContent();
+  await page.getByLabel("Group by").selectOption("driver");
+  await poll.held;
+  poll.acted();
+  await page.getByLabel("Month").selectOption("last");
+  await expect(panel).not.toHaveText(before!);
+
+  // From here, record whether the shown report ever changes again.
+  await page.evaluate(() => {
+    const panel = document.querySelector('[role="tabpanel"]')!;
+    const shown = panel.textContent;
+    const w = window as unknown as { shownOld: boolean };
+    w.shownOld = false;
+    new MutationObserver(() => {
+      if (panel.textContent !== shown) w.shownOld = true;
+    }).observe(panel, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+  });
+  await poll.staleLanded;
+  await frames(page);
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { shownOld: boolean }).shownOld,
+    ),
+  ).toBe(false);
+});
