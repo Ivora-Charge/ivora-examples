@@ -19,7 +19,7 @@
     "screenshots": "playwright test -c playwright.screens.config.ts"
   },
   "dependencies": {
-    "next": "^16.4.5",
+    "next": "^16.5.3",
     "pdf-lib": "^1.17.1",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
