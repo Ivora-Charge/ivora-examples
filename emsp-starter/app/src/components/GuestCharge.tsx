@@ -107,7 +107,8 @@ export function GuestCharge({
       setProblem(null);
       if (s.session && !s.session.open) setStopping(false);
     } catch (e) {
-      if (poll.stale()) return;
+      // A failed answer is also the newest: an older ok poll must not land after it.
+      if (!poll.accept()) return;
       setProblem(
         e instanceof ApiError && e.code === "http_410"
           ? "expired"
