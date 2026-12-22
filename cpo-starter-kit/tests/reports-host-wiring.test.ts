@@ -122,7 +122,7 @@ function deps(): ReportsDeps {
     company: {
       load: async () => Promise.reject(new Error("no profile")),
     },
-    // Every charger has been at its site from the start (station-sites.test.ts covers
+    // Every charger has been at its site from the start (station-moves.test.ts covers
     // the moves).
     stationSites: createDemoStationSites(),
     store: {

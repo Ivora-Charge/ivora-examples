@@ -213,7 +213,7 @@ describe("a host user's report history starts at each site's assignment", () => 
       ivora,
       company: { load: async () => Promise.reject(new Error("no profile")) },
       store: createSupabaseReportsStore(() => NOW),
-      // Every charger has been at its site from the start (station-sites.test.ts
+      // Every charger has been at its site from the start (station-moves.test.ts
       // covers the moves).
       stationSites: createDemoStationSites(),
       now: () => NOW,

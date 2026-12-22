@@ -17,7 +17,9 @@ export const dynamic = "force-dynamic";
 // and every read ends by CARDS_DEADLINE_MS.
 export const maxDuration = 60;
 
-/** The station list read for the chargers' sites ends this long after the sweep began. */
+// The chargers' sites (one read of the station list, a page per 100 chargers): it
+// starts only before STATION_SITES_START_MS and ends by STATION_SITES_DEADLINE_MS.
+const STATION_SITES_START_MS = 35_000;
 const STATION_SITES_DEADLINE_MS = 40_000;
 const CARDS_START_MS = 30_000;
 const CARDS_DEADLINE_MS = 45_000;
@@ -45,9 +47,11 @@ export async function GET(req: Request) {
   const checked = await settleOpenCheckouts(getCheckout(), { limit: 50 });
   let stationSites: { stations: number; truncated: boolean } | null = null;
   try {
-    stationSites = await recordAllStationSites(getStationWatch(), {
-      deadline: startedAt + STATION_SITES_DEADLINE_MS,
-    });
+    // A run whose settlement took too long leaves it to the next run.
+    if (Date.now() - startedAt < STATION_SITES_START_MS)
+      stationSites = await recordAllStationSites(getStationWatch(), {
+        deadline: startedAt + STATION_SITES_DEADLINE_MS,
+      });
   } catch (e) {
     // Settlement ran. Host users' history fails closed on a missing record, and the
     // next run records again.

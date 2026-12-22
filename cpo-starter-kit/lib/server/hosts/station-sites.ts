@@ -5,8 +5,9 @@ import { serviceClient } from "../supabase";
 // When each charger joined the site it is at now, as the kit first saw it there. Ivora
 // can move a station to another location of the same project, so a host user's history
 // on a charger starts no earlier than this (and no earlier than the site's assignment
-// to their host; see stationSinceOf in ../scope.ts). The kit learns of a move when it
-// next reads the station list for a staff page, and records it then.
+// to their host; see stationSinceOf in ../scope.ts). The kit learns of a move at the
+// next settlement sweep or webhook event about the charger (./station-watch.ts), or
+// when a staff page next reads the station list, and records it then.
 
 /** A charger as Ivora lists it now: its ID and site. */
 export interface SeenStation {
