@@ -19,7 +19,17 @@ export interface ActionState {
    * A new charger password with what the charger needs to connect. Shown once, in the
    * response to the action that set it; never stored or logged.
    */
-  secret?: { password: string; connectionUrl: string; username: string };
+  secret?: {
+    password: string;
+    /** The full address the charger connects to. */
+    connectionUrl: string;
+    /**
+     * The project address, for a charger that appends its own ID; null on the legacy
+     * address (which needs the username as well as the password).
+     */
+    connectionBaseUrl: string | null;
+    username: string;
+  };
   /**
    * A form field's name to its own error, shown under that field; `error` stays the
    * form's summary.

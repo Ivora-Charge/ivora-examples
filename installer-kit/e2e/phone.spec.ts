@@ -99,7 +99,7 @@ test("phone 390px: the whole connection URL is visible and copies; 0.35 is 35 mi
   await page.getByRole("button", { name: "Add charger" }).click();
   const { charger } = await (await created).json();
 
-  const url = page.locator("code.url");
+  const url = page.getByTestId("connection-url");
   await expect(url).toHaveText(charger.connectionUrl);
   const box = await url.evaluate((el) => ({
     right: el.getBoundingClientRect().right,

@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "../ivora/station-name";
 import { eventStation, type IvoraEvent } from "../live/service";
 import type { IvoraClient } from "../ivora";
 import { faultEmail, MailerError, type Mailer } from "../mail";
@@ -52,7 +53,7 @@ export async function notifyFault(
         faultEmail({
           to: r.email,
           hostName: r.hostName,
-          stationName: station.name,
+          stationName: stationName(station),
           fault: faultText(e),
           link: `${d.appUrl}/live/stations/${station.id}`,
         }),

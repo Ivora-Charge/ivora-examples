@@ -52,6 +52,15 @@ const station = {
   username: "ik-depot-1",
   connectors: [{ id: 701, number: 1 }],
 };
+/** A station registered with charger_id: on the project address. */
+const projectStation = {
+  ...station,
+  name: "p42-ik-depot-1",
+  charger_id: "ik-depot-1",
+  connection_url: "wss://ocpp.example.test/42/ik-depot-1",
+  connection_base_url: "wss://ocpp.example.test/42/",
+  username: "ik-depot-1",
+};
 const op = (status: string, result: object | null = {}) => ({
   id: "op_1",
   tenant_id: 42,
@@ -85,17 +94,20 @@ describe("live configuration", () => {
 
 describe("Ivora client", () => {
   it("uses tenant paths, bearer auth and no tenant header", async () => {
-    const { calls, backend } = fakeApi([{ status: 201, body: station }]);
+    const { calls, backend } = fakeApi([{ status: 201, body: projectStation }]);
     const result = await backend.createStation({
       key: "c1:station",
       reference: "installer-kit:charger:c1",
-      name: "ik-depot-1",
+      chargerId: "ik-depot-1",
       locationId: "5",
       connectors: 1,
     });
     expect(result).toEqual({
       stationId: "7",
-      connectionUrl: station.connection_url,
+      // The charger ID, not Ivora's name p42-ik-depot-1.
+      name: "ik-depot-1",
+      connectionUrl: "wss://ocpp.example.test/42/ik-depot-1",
+      connectionBaseUrl: "wss://ocpp.example.test/42/",
       username: "ik-depot-1",
     });
     const [call] = calls;
@@ -104,12 +116,67 @@ describe("Ivora client", () => {
     expect(call.headers.get("authorization")).toBe("Bearer test-key");
     expect(call.headers.get("idempotency-key")).toBe("c1:station");
     expect(call.headers.get("x-tenant-id")).toBeNull();
+    // charger_id, never name: the station gets the project address.
     expect(call.body).toEqual({
+      charger_id: "ik-depot-1",
+      location_id: 5,
+      connectors: 1,
+      external_reference: "installer-kit:charger:c1",
+    });
+  });
+
+  it("sends name (and no charger_id) only when asked to register by name", async () => {
+    const { calls, backend } = fakeApi([{ status: 201, body: station }]);
+    const result = await backend.createStation({
+      key: "c1:station-by-name",
+      reference: "installer-kit:charger:c1",
+      name: "ik-depot-1",
+      locationId: "5",
+      connectors: 1,
+    });
+    expect(result).toMatchObject({
+      name: "ik-depot-1",
+      connectionBaseUrl: null,
+    });
+    expect(calls[0].body).toEqual({
       name: "ik-depot-1",
       location_id: 5,
       connectors: 1,
       external_reference: "installer-kit:charger:c1",
     });
+  });
+
+  it("moves a station to the project address with PATCH charger_id, then reads it", async () => {
+    const { calls, backend } = fakeApi([
+      { status: 202, body: op("succeeded", null) },
+      { status: 200, body: projectStation },
+    ]);
+    const result = await backend.moveToProjectAddress(
+      "7",
+      "ik-depot-1",
+      "c1:address:1",
+    );
+    expect(calls[0]).toMatchObject({
+      method: "PATCH",
+      url: "https://api.ivoracharge.com/v1/tenants/42/stations/7",
+      body: { charger_id: "ik-depot-1" },
+    });
+    expect(calls[0].headers.get("idempotency-key")).toBe("c1:address:1");
+    expect(result).toEqual({
+      name: "ik-depot-1",
+      connectionUrl: "wss://ocpp.example.test/42/ik-depot-1",
+      connectionBaseUrl: "wss://ocpp.example.test/42/",
+      username: "ik-depot-1",
+    });
+  });
+
+  it("surfaces a refused move with Ivora's code", async () => {
+    const { backend } = fakeApi([
+      { status: 409, body: apiError("station_connected") },
+    ]);
+    await expect(
+      backend.moveToProjectAddress("7", "ik-depot-1", "c1:address:1"),
+    ).rejects.toMatchObject({ code: "station_connected" });
   });
 
   it("reuses the same idempotency key across 429 and 5xx retries", async () => {
