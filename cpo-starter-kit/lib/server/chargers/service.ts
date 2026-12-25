@@ -98,6 +98,16 @@ const MAY_EXIST = new Set([
   "external_reference_taken",
 ]);
 
+/**
+ * Gates Ivora checks for a key it has not seen before, ahead of the reference check:
+ * on a record retried with a new key they may hide a station made earlier.
+ */
+const GATED = new Set([
+  "payment_method_required",
+  "billing_suspended",
+  "self_serve_charger_cap",
+]);
+
 /** A create the API refused outright: nothing was made, so the record can go. */
 function definitelyFailed(e: unknown): boolean {
   return (
@@ -416,7 +426,18 @@ export interface AddResult {
 async function registerStation(
   d: ChargerDeps,
   r: ChargerRecord & { locationId: number },
+  retry: boolean,
 ): Promise<{ station: Station; notice: string | null }> {
+  if (retry) {
+    // An earlier attempt (perhaps by an earlier version of the kit, by name under
+    // another key) may have made the station: look before using the new key.
+    const earlier = await findEarlierStation(d, r);
+    if (earlier)
+      return {
+        station: earlier,
+        notice: earlier.charger_id ? null : ADOPTED_LEGACY_NOTICE,
+      };
+  }
   const base = {
     location_id: r.locationId,
     connectors: r.connectors,
@@ -448,6 +469,35 @@ async function registerStation(
     ),
     LEGACY_ADDRESS_NOTICE,
   );
+}
+
+/**
+ * The station an earlier create for this record made, if Ivora has one: first by our
+ * external_reference, then by the record's name (an earlier by-name create that
+ * Ivora committed without recording its reference). A station found by name is
+ * adopted only if it is this record's: our external_reference, or no reference at
+ * all and at this record's location.
+ */
+export async function findEarlierStation(
+  d: ChargerDeps,
+  r: ChargerRecord & { locationId: number },
+): Promise<Station | null> {
+  const ref = chargerReference(r.id);
+  const [byRef] = await d.ivora.listStations({
+    external_reference: ref,
+    limit: 1,
+  });
+  if (byRef?.external_reference === ref) return byRef;
+  const [byName] = await d.ivora.listStations({ name: r.name, limit: 1 });
+  if (
+    byName &&
+    byName.name === r.name &&
+    (byName.external_reference === ref ||
+      (!byName.external_reference && byName.location_id === r.locationId))
+  ) {
+    return byName;
+  }
+  return null;
 }
 
 /**
@@ -496,14 +546,17 @@ export async function addCharger(
     stationId: null,
     connectionUrl: null,
   });
-  return finishAdding(d, actor, id);
+  return finishAdding(d, actor, id, { fresh: true });
 }
 
 export async function finishAdding(
   d: ChargerDeps,
   actor: Staff,
   id: string,
+  /** fresh: the record was made in this same request, so no earlier create exists. */
+  opts: { fresh?: boolean } = {},
 ): Promise<AddResult> {
+  const retry = !opts.fresh;
   requireTechnician(actor);
   const r = await record(d, actor, id);
   if (r.locationId === null) {
@@ -534,14 +587,17 @@ export async function finishAdding(
   if (r.stationId === null) {
     let station: Station;
     try {
-      const registered = await registerStation(d, {
-        ...r,
-        locationId: r.locationId,
-      });
+      const registered = await registerStation(
+        d,
+        { ...r, locationId: r.locationId },
+        retry,
+      );
       station = registered.station;
       notice = registered.notice;
     } catch (e) {
-      if (definitelyFailed(e)) {
+      // On a retried record a gate answer may hide a station an earlier create made.
+      const gated = retry && e instanceof IvoraError && GATED.has(e.code);
+      if (definitelyFailed(e) && !gated) {
         // Refused outright (for example the name is taken). With a site the kit
         // created for it, the record stays with that site's ID, so a retry reuses
         // the site instead of creating another. Otherwise nothing exists in Ivora

@@ -765,6 +765,8 @@ export interface ListOptions {
   /** 1 to 100 (the API's maximum). */
   limit?: number;
   external_reference?: string;
+  /** Stations only: the exact OCPP connection name (Ivora's own name). */
+  name?: string;
 }
 
 /**

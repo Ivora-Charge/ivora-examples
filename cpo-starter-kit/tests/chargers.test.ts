@@ -122,12 +122,16 @@ function fakeIvora() {
       return { status: 201, body: l };
     }
     if (c.method === "GET" && p === "stations") {
-      const ref = new URL(`https://x${c.path}`).searchParams.get(
-        "external_reference",
-      );
+      const q = new URL(`https://x${c.path}`).searchParams;
+      const ref = q.get("external_reference");
+      const name = q.get("name");
       return {
         body: {
-          data: stations.filter((x) => !ref || x.external_reference === ref),
+          data: stations.filter(
+            (x) =>
+              (!ref || x.external_reference === ref) &&
+              (!name || x.name === name),
+          ),
           next_cursor: null,
         },
       };
@@ -1109,13 +1113,13 @@ describe("chargers (live API mocked)", () => {
           }
         : undefined;
     const r = await finishAdding(d, technician, id);
-    // No second station, and the record keeps the adopted one.
+    // Found by its reference before any create under the new key.
     expect(api.stations).toHaveLength(1);
-    const posts = api.calls.filter(
-      (c) => c.method === "POST" && c.path.endsWith("/stations"),
-    );
-    expect(posts).toHaveLength(1);
-    expect(posts[0].body).not.toHaveProperty("name");
+    expect(
+      api.calls.some(
+        (c) => c.method === "POST" && c.path.endsWith("/stations"),
+      ),
+    ).toBe(false);
     expect(r.charger).toMatchObject({ stationId: 81, removedAt: null });
     // Its real address: the legacy one, with the notice.
     expect(r).toMatchObject({
@@ -1124,6 +1128,142 @@ describe("chargers (live API mocked)", () => {
       username: "CPO-DEPOT-01",
       notice: ADOPTED_LEGACY_NOTICE,
     });
+  });
+
+  /** A record an earlier version left "Not registered yet" at site 5. */
+  const pendingRecord = (d: ChargerDeps) =>
+    d.store.create(technician, {
+      name: "CPO-DEPOT-01",
+      label: null,
+      locationId: 5,
+      newSite: null,
+      connectors: 1,
+      stationId: null,
+      connectionUrl: null,
+    });
+  const stationPosts = (api: ReturnType<typeof fakeIvora>) =>
+    api.calls.filter(
+      (c) => c.method === "POST" && c.path.endsWith("/stations"),
+    );
+
+  it("adopts an unclaimed station found by name at the record's site, before the new key", async () => {
+    const { d, api } = liveDeps();
+    const id = await pendingRecord(d);
+    // Committed by Ivora without its reference recorded.
+    api.stations.push({
+      id: 83,
+      location_id: 5,
+      online: false,
+      external_reference: null,
+      connectors: [{ id: 831, number: 1 }],
+      ...legacy("CPO-DEPOT-01"),
+    });
+    const r = await finishAdding(d, technician, id);
+    expect(stationPosts(api)).toHaveLength(0);
+    expect(api.calls.some((c) => c.path.includes("name=CPO-DEPOT-01"))).toBe(
+      true,
+    );
+    expect(r.charger).toMatchObject({ stationId: 83, removedAt: null });
+    expect(r).toMatchObject({
+      connectionBaseUrl: null,
+      notice: ADOPTED_LEGACY_NOTICE,
+    });
+  });
+
+  it.each([
+    ["at another site", { location_id: 6, external_reference: null }],
+    [
+      "claimed by another record",
+      { location_id: 5, external_reference: "cpo-charger-someone-else" },
+    ],
+  ])("does not adopt a station found by name %s", async (_, o) => {
+    const { d, api } = liveDeps();
+    const id = await pendingRecord(d);
+    api.stations.push({
+      id: 84,
+      online: false,
+      connectors: [{ id: 841, number: 1 }],
+      ...legacy("CPO-DEPOT-01"),
+      ...o,
+    });
+    const r = await finishAdding(d, technician, id);
+    expect(stationPosts(api)).toHaveLength(1);
+    expect(stationPosts(api)[0].key).toBe(`cpo-charger-${id}-create-cid`);
+    expect(r.charger.stationId).not.toBe(84);
+  });
+
+  it.each([
+    [402, "payment_method_required"],
+    [402, "billing_suspended"],
+    [409, "self_serve_charger_cap"],
+  ])(
+    "keeps a retried record on %s %s (it may hide an earlier station)",
+    async (status, code) => {
+      const { d, api } = liveDeps();
+      const id = await pendingRecord(d);
+      api.state.override = (c) =>
+        c.method === "POST" && c.path.endsWith("/stations")
+          ? { status, body: { error: { code, message: "m" } } }
+          : undefined;
+      await expect(finishAdding(d, technician, id)).rejects.toMatchObject({
+        code,
+      });
+      const [rec] = await d.store.list(OPERATOR);
+      expect(rec).toMatchObject({ id, stationId: null, removedAt: null });
+    },
+  );
+
+  it("still drops a fresh record on a gate refusal (nothing was made)", async () => {
+    const { d, api } = liveDeps();
+    api.state.override = (c) =>
+      c.method === "POST" && c.path.endsWith("/stations")
+        ? {
+            status: 402,
+            body: { error: { code: "payment_method_required", message: "m" } },
+          }
+        : undefined;
+    await expect(
+      addCharger(d, technician, { ...ADD, site: "5" }),
+    ).rejects.toMatchObject({ code: "payment_method_required" });
+    const [rec] = await d.store.list(OPERATOR);
+    expect(rec.removedAt).not.toBeNull();
+    // A fresh record needs no lookup before its create.
+    expect(
+      api.calls.some((c) => c.method === "GET" && c.path.includes("stations?")),
+    ).toBe(false);
+  });
+
+  it("refuses a details.resource_id station whose external_reference differs", async () => {
+    const { d, api } = liveDeps();
+    const id = await pendingRecord(d);
+    api.stations.push({
+      id: 85,
+      location_id: 5,
+      online: false,
+      external_reference: "cpo-charger-someone-else",
+      connectors: [{ id: 851, number: 1 }],
+      ...legacy("OTHER-1"),
+    });
+    api.state.override = (c) =>
+      c.method === "POST" && c.path.endsWith("/stations")
+        ? {
+            status: 409,
+            body: {
+              error: {
+                code: "external_reference_taken",
+                message: "m",
+                details: { resource_id: 85 },
+              },
+            },
+          }
+        : c.method === "GET" && c.path.includes("stations?")
+          ? { body: { data: [], next_cursor: null } }
+          : undefined;
+    await expect(finishAdding(d, technician, id)).rejects.toMatchObject({
+      code: "external_reference_taken",
+    });
+    const [rec] = await d.store.list(OPERATOR);
+    expect(rec).toMatchObject({ id, stationId: null, removedAt: null });
   });
 
   it("adopts by details.resource_id when the reference lookup finds nothing", async () => {

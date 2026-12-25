@@ -965,10 +965,9 @@ export function createDemoClient(
       });
     },
     async listStations(o = {}) {
-      return byReference(await stations(), o.external_reference).slice(
-        0,
-        o.limit ?? 100,
-      );
+      return byReference(await stations(), o.external_reference)
+        .filter((s) => o.name === undefined || s.name === o.name)
+        .slice(0, o.limit ?? 100);
     },
     getStation: station,
     async createStation(input: StationInput) {

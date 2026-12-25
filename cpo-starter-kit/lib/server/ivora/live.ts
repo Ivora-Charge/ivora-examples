@@ -271,7 +271,11 @@ export function createLiveClient(o: LiveOptions): IvoraClient {
     return s ? `?${s}` : "";
   };
   const list = (o: ListOptions = {}) =>
-    query({ limit: o.limit ?? 100, external_reference: o.external_reference });
+    query({
+      limit: o.limit ?? 100,
+      external_reference: o.external_reference,
+      name: o.name,
+    });
 
   /**
    * Follows `next_cursor` page by page, up to MAX_LIST_PAGES and one shared deadline.
