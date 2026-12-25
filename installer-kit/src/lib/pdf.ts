@@ -140,7 +140,12 @@ export async function reportPdf(opts: {
   heading("Charger");
   line("Connection name", c.name);
   line("Station ID", c.stationId);
-  line("Connection URL", c.connectionUrl);
+  if (c.connectionBaseUrl) line("Project address", c.connectionBaseUrl);
+  line(
+    c.connectionBaseUrl ? "Full address" : "Connection URL (legacy)",
+    c.connectionUrl,
+  );
+  line("Username", c.username);
   line("Vendor", c.boot?.vendor ?? "-");
   line("Model", c.boot?.model ?? "-");
   line("Firmware", c.boot?.firmware ?? "-");

@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "../ivora/station-name";
 import { whToKwhText } from "../../units";
 import {
   describeError,
@@ -229,6 +230,7 @@ export function rangeTooLargeMessage(q: ReportQuery, e: IvoraError): string {
 export async function loadStats(
   ivora: IvoraClient,
   q: ReportQuery,
+  places?: StationContext,
 ): Promise<StatsResult> {
   try {
     const stats = await ivora.getStats({
@@ -238,7 +240,19 @@ export async function loadStats(
       time_zone: q.timeZone,
       top: 5,
     });
-    return { ok: true, stats };
+    if (!places) return { ok: true, stats };
+    // Ivora's top list carries the API name (p<project id>-<charger_id> on the
+    // project address); show the same name as everywhere else in the kit.
+    return {
+      ok: true,
+      stats: {
+        ...stats,
+        top_stations: stats.top_stations.map((x) => ({
+          ...x,
+          name: places.stations.get(x.station_id)?.name ?? x.name,
+        })),
+      },
+    };
   } catch (e) {
     logFailure("stats", e);
     if (e instanceof IvoraError && e.code === "stats_range_too_large")
@@ -273,7 +287,7 @@ export function stationContext(
         return [
           s.id,
           {
-            name: s.name,
+            name: stationName(s),
             siteName: site?.name ?? null,
             timeZone: zone && isTimeZone(zone) ? zone : null,
           },
@@ -423,7 +437,7 @@ export async function loadReportsContext(
         queryError: error,
         timeZoneSource: tz.source,
         stations: stations.data
-          .map((s) => ({ id: s.id, name: s.name }))
+          .map((s) => ({ id: s.id, name: stationName(s) }))
           .sort((a, b) => a.name.localeCompare(b.name)),
         truncated: stations.truncated || locations.truncated,
         places: stationContext(stations.data, locations.data, tz.zone),

@@ -5,6 +5,7 @@ import { useActionState, useId, useState, type ReactNode } from "react";
 import { EMPTY, type ActionState } from "@/lib/action-state";
 import { Result } from "../result";
 import { addChargerAction } from "./actions";
+import { PASSWORD_ONLY_LINE } from "./address";
 
 type Action = (prev: ActionState, form: FormData) => Promise<ActionState>;
 
@@ -56,9 +57,27 @@ export function SecretBox({ secret }: { secret: ActionState["secret"] }) {
         leave this page. You can set a new one later, but never see this one
         again.
       </p>
-      <Copyable label="OCPP connection URL" value={secret.connectionUrl} />
+      {secret.connectionBaseUrl && (
+        <Copyable
+          label="Address to enter (the charger adds its own ID)"
+          value={secret.connectionBaseUrl}
+        />
+      )}
+      <Copyable
+        label={
+          secret.connectionBaseUrl
+            ? "Full address (if the charger asks for the whole URL)"
+            : "OCPP connection URL"
+        }
+        value={secret.connectionUrl}
+      />
       <Copyable label="Charge point ID (username)" value={secret.username} />
       <Copyable label="Password" value={secret.password} />
+      <p className="hint">
+        {secret.connectionBaseUrl
+          ? PASSWORD_ONLY_LINE
+          : "Legacy address: the charger must send the username as well as the password."}
+      </p>
     </section>
   );
 }
@@ -148,9 +167,10 @@ export function AddChargerForm({ sites }: { sites: SiteOption[] }) {
             aria-describedby={f("name-hint")}
           />
           <span id={f("name-hint")} className="hint">
-            3 to 36 letters, digits, - or _. Unique across Ivora; the charger
-            uses it to connect, and it can&apos;t change once the charger has
-            connected.
+            3 to 36 letters, digits, - or _: the charger&apos;s own ID, unique
+            in your Ivora project (Ivora counts p&lt;project ID&gt;- toward the
+            36). The charger connects with it on your project address, and it
+            can&apos;t change once the charger has connected.
           </span>
         </div>
         <div className="field">

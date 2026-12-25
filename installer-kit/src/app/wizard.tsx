@@ -17,11 +17,12 @@ import {
   type Site,
 } from "@/lib/types";
 import { formatKwh } from "@/lib/units";
+import { PASSWORD_ONLY_LINE } from "@/lib/address";
 
 const GENERIC_NOTES = `- Open the charger's installer app or web UI and find the OCPP / backend settings.
 - Set the protocol to OCPP 1.6J (JSON over WebSocket).
-- Central system URL: the connection URL above. If the charger has a separate "charge point ID" field, enter the base URL there without the last path segment and the connection name as the ID.
-- Security profile 1 (Basic authentication): user = connection name, password = the password above.
+- Central system URL: if the charger adds its own ID to the URL (it has a separate "charge point ID" field), enter the project address above and the charge point ID as the ID. Otherwise enter the full address.
+- Security profile 1 (Basic authentication): password = the password above. On the project address the password alone is enough; on the legacy address also set user = the charge point ID.
 - Save, reboot the charger, and come back to this page.`;
 const NOTES_KEY = "installer-kit:setup-notes";
 
@@ -35,6 +36,8 @@ type Created = {
   charger: Charger;
   password: string | null;
   passwordError?: ApiError;
+  /** Set when Ivora registered the charger by name (project addresses off). */
+  notice?: string;
   qr: { url: string; password: string | null };
 };
 
@@ -864,10 +867,30 @@ function Credentials({
   const [shown, setShown] = useState(false);
   return (
     <>
+      {created.notice && (
+        <p role="status" className="hint">
+          {created.notice}
+        </p>
+      )}
       <dl>
-        <dt>Connection URL</dt>
+        {c.connectionBaseUrl && (
+          <>
+            <dt>Address to enter (the charger adds its own ID)</dt>
+            <dd className="value">
+              <code title={c.connectionBaseUrl}>{c.connectionBaseUrl}</code>
+              <Copy value={c.connectionBaseUrl} label="project address" />
+            </dd>
+          </>
+        )}
+        <dt>
+          {c.connectionBaseUrl
+            ? "Full address"
+            : "Connection URL (legacy address)"}
+        </dt>
         <dd className="value">
-          <code title={c.connectionUrl}>{c.connectionUrl}</code>
+          <code title={c.connectionUrl} data-testid="connection-url">
+            {c.connectionUrl}
+          </code>
           <Copy value={c.connectionUrl} label="connection URL" />
         </dd>
         <dt>Charge point ID / user</dt>
@@ -913,6 +936,11 @@ function Credentials({
           )}
         </dd>
       </dl>
+      <p className="muted">
+        {c.connectionBaseUrl
+          ? PASSWORD_ONLY_LINE
+          : "Legacy address: the charger must send the user as well as the password."}
+      </p>
       {created.passwordError && <ErrorNote e={created.passwordError} />}
       {created.password && (
         <p className="muted">

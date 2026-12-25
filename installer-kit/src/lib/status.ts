@@ -35,7 +35,7 @@ export function stationState(s: {
 
 export const HINTS = {
   wrongUrl:
-    "Wrong URL: the central system URL must be exactly the connection URL above, starting with wss://. Some chargers want the base URL and the charge point ID in separate fields.",
+    "Wrong URL: a charger that adds its own ID takes the project address above, with the charge point ID in its own field; otherwise enter exactly the full address. Both start with wss://.",
   wrongPassword:
     "Wrong password: enter it as the Basic authentication (security profile 1) password, and the connection name as the charge point ID. A rejected password looks like no connection at all.",
   noNetwork:

@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "../ivora/station-name";
 import { createHash } from "node:crypto";
 import { atLeast } from "@/lib/roles";
 import { AccessDeniedError } from "../auth";
@@ -92,7 +93,7 @@ export async function loadRoaming(
     if (evse.value.data.length)
       try {
         const st = await ivora.listAllStations();
-        names = new Map(st.data.map((s) => [s.id, s.name]));
+        names = new Map(st.data.map((s) => [s.id, stationName(s)]));
       } catch {
         // Names are a convenience: the IDs still show.
       }
