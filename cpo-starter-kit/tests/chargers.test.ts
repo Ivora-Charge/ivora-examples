@@ -1012,6 +1012,45 @@ describe("chargers (live API mocked)", () => {
     expect(bodies.some((b) => b && "name" in b)).toBe(false);
   });
 
+  it.each([
+    [
+      "a thrown fetch error",
+      (): never => {
+        throw new TypeError("fetch failed");
+      },
+    ],
+    [
+      "503 outcome_unknown",
+      () => ({
+        status: 503,
+        body: { error: { code: "outcome_unknown", message: "m" } },
+      }),
+    ],
+  ])(
+    "never falls back to name on a network failure (%s): no by-name POST, record kept",
+    async (_label, fail) => {
+      const { d, api } = liveDeps();
+      api.state.override = (c) =>
+        c.method === "POST" && c.path.endsWith("/stations")
+          ? fail()
+          : undefined;
+      await expect(
+        addCharger(d, technician, { ...ADD, site: "5" }),
+      ).rejects.toBeDefined();
+      const posts = api.calls.filter(
+        (c) => c.method === "POST" && c.path.endsWith("/stations"),
+      );
+      expect(posts.length).toBeGreaterThan(0);
+      for (const p of posts) {
+        expect(p.key).toMatch(/-create-cid$/);
+        expect(p.body).toMatchObject({ charger_id: "CPO-DEPOT-01" });
+        expect(p.body).not.toHaveProperty("name");
+      }
+      const [rec] = await d.store.list(OPERATOR);
+      expect(rec).toMatchObject({ stationId: null, removedAt: null });
+    },
+  );
+
   it("shows the project address, full address and username on the charger", async () => {
     const { d } = liveDeps();
     const { charger } = await addCharger(d, technician, { ...ADD, site: "5" });
@@ -1382,6 +1421,20 @@ describe("chargers (live API mocked)", () => {
     await expect(finishAdding(d, technician, id)).rejects.toMatchObject({
       code: "unconfirmed",
     });
+    expect(stationPosts(api)).toHaveLength(0);
+    const [rec] = await d.store.list(OPERATOR);
+    expect(rec).toMatchObject({ id, stationId: null, removedAt: null });
+  });
+
+  it("keeps the record when a lookup throws an error that is not an API error", async () => {
+    const { d, api } = liveDeps();
+    const id = await pendingRecord(d);
+    vi.spyOn(d.ivora, "listStations").mockRejectedValue(
+      new TypeError("unexpected failure"),
+    );
+    await expect(finishAdding(d, technician, id)).rejects.toThrow(
+      "unexpected failure",
+    );
     expect(stationPosts(api)).toHaveLength(0);
     const [rec] = await d.store.list(OPERATOR);
     expect(rec).toMatchObject({ id, stationId: null, removedAt: null });
