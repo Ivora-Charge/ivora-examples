@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "../ivora/station-name";
 import type { z } from "zod";
 import { atLeast } from "@/lib/roles";
 import { newStickerCode } from "@/lib/sticker-codes";
@@ -242,8 +243,8 @@ function view(
     stationId: s?.id ?? r?.stationId ?? null,
     // On the project address Ivora's name is p<tenant>-<charger_id>; the charger
     // knows itself by its charger ID.
-    name: s ? (s.charger_id ?? s.name) : r!.name,
-    label: r?.label ?? (s ? (s.charger_id ?? s.name) : r!.name),
+    name: s ? stationName(s) : r!.name,
+    label: r?.label ?? (s ? stationName(s) : r!.name),
     locationId,
     siteName:
       (locationId !== null ? sites.get(locationId) : undefined) ??
@@ -258,7 +259,7 @@ function view(
     lastSeen: s?.last_seen ?? null,
     connectionUrl: s?.connection_url ?? r?.connectionUrl ?? null,
     connectionBaseUrl: s?.connection_base_url ?? null,
-    username: s?.username ?? s?.charger_id ?? s?.name ?? r?.name ?? null,
+    username: s?.username ?? (s ? stationName(s) : (r?.name ?? null)),
     canMoveToProjectAddress: !missing && canMoveToProjectAddress(s),
     passwordSet: Boolean(r?.passwordSetAt),
     connectors,
@@ -563,7 +564,7 @@ function connectionOf(s: Station | null, r: ChargerRecord) {
   return {
     connectionUrl: s?.connection_url ?? r.connectionUrl,
     connectionBaseUrl: s?.connection_base_url ?? null,
-    username: s?.username ?? s?.charger_id ?? s?.name ?? r.name,
+    username: s?.username ?? (s ? stationName(s) : r.name),
   };
 }
 

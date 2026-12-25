@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Backend, StationAddress, TransactionSnapshot } from "./backend";
 import type { LiveConfig } from "./config";
 import { HttpError, IvoraError } from "./errors";
+import { stationName } from "../station-name";
 import { stationState } from "../status";
 import { kwhTextToWh } from "../units";
 import type { ConfigKey } from "../types";
@@ -245,6 +246,7 @@ function retryAfter(response: Response): number | null {
 
 function addressOf(s: z.infer<typeof stationSchema>): StationAddress {
   return {
+    name: stationName(s),
     connectionUrl: s.connection_url,
     connectionBaseUrl: s.connection_base_url ?? null,
     username: s.username ?? s.charger_id ?? s.name,

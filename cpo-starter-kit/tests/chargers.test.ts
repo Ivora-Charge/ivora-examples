@@ -957,7 +957,8 @@ describe("chargers (live API mocked)", () => {
     [409, "station_name_taken"],
     [409, "project_urls_unavailable"],
     [409, "global_charger_url_retired"],
-    [422, "validation_error"],
+    [400, "invalid_request"],
+    [422, "invalid_request"],
     [402, "billing_suspended"],
   ])(
     "never falls back to name on any other refusal (%s %s)",

@@ -178,7 +178,8 @@ export async function addCharger(raw: unknown): Promise<AddChargerResult> {
   const c: Charger = {
     id,
     siteId: site.id,
-    name: input.name,
+    // The charger ID (or the name it was registered by), never Ivora's p<project>- name.
+    name: station.name,
     stationId: station.stationId,
     connectionUrl: station.connectionUrl,
     connectionBaseUrl: station.connectionBaseUrl,
@@ -240,6 +241,7 @@ export async function moveToProjectAddress(id: string) {
       throw new HttpError(409, code, MOVE_AFTER_CONNECT);
     throw e;
   }
+  c.name = address.name;
   c.connectionUrl = address.connectionUrl;
   c.connectionBaseUrl = address.connectionBaseUrl;
   c.username = address.username;

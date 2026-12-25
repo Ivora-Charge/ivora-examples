@@ -2,6 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import type { Backend, StationAddress, TransactionSnapshot } from "./backend";
 import { HttpError } from "./errors";
+import { stationName } from "../station-name";
 import {
   DEMO_BOOT,
   DEMO_LOCATIONS,
@@ -12,6 +13,9 @@ import {
 import type { ConfigKey } from "../types";
 
 type DemoStation = {
+  /** Like the API: p<project id>-<charger_id> on the project address, else the name. */
+  name: string;
+  charger_id: string | null;
   createdAt: string;
   connectors: number;
   config: Record<ConfigKey, string>;
@@ -24,21 +28,38 @@ const g = globalThis as unknown as {
 const stations = () => (g.__installerKitDemo ??= new Map());
 
 /** A sample project ID: demo chargers never connect anywhere. */
-const DEMO_BASE_URL = "wss://ocpp.demo.invalid/9000/";
+const DEMO_PROJECT_ID = 9000;
+const DEMO_BASE_URL = `wss://ocpp.demo.invalid/${DEMO_PROJECT_ID}/`;
 
-/** The project address shape: the base to enter, and the full URL with the ID. */
-const demoProjectAddress = (chargerId: string): StationAddress => ({
-  connectionUrl: `${DEMO_BASE_URL}${encodeURIComponent(chargerId)}`,
-  connectionBaseUrl: DEMO_BASE_URL,
-  username: chargerId,
+/** Ivora's name for a station registered with charger_id. */
+const demoApiName = (chargerId: string) => `p${DEMO_PROJECT_ID}-${chargerId}`;
+
+/** The station's identity on the project address, as the API records it. */
+const onProject = (chargerId: string) => ({
+  name: demoApiName(chargerId),
+  charger_id: chargerId,
 });
 
-/** The legacy global address shape, which needs the username. */
-const demoLegacyAddress = (name: string): StationAddress => ({
-  connectionUrl: `wss://ocpp.demo.invalid/sp1/${encodeURIComponent(name)}`,
-  connectionBaseUrl: null,
-  username: name,
-});
+/** Where a demo station connects, read from its record like the live backend. */
+function addressOf(
+  s: Pick<DemoStation, "name" | "charger_id">,
+): StationAddress {
+  return s.charger_id !== null
+    ? {
+        // The project address shape: the base to enter, and the full URL with the ID.
+        name: stationName(s),
+        connectionUrl: `${DEMO_BASE_URL}${encodeURIComponent(s.charger_id)}`,
+        connectionBaseUrl: DEMO_BASE_URL,
+        username: s.charger_id,
+      }
+    : {
+        // The legacy global address shape, which needs the username.
+        name: stationName(s),
+        connectionUrl: `wss://ocpp.demo.invalid/sp1/${encodeURIComponent(s.name)}`,
+        connectionBaseUrl: null,
+        username: s.name,
+      };
+}
 
 function station(id: string) {
   const s = stations().get(id);
@@ -78,17 +99,16 @@ export const demoBackend: Backend = {
 
   async createStation({ chargerId, name, connectors }) {
     const stationId = `demo-${randomUUID().slice(0, 8)}`;
-    stations().set(stationId, {
+    const s: DemoStation = {
+      ...(chargerId !== undefined
+        ? onProject(chargerId)
+        : { name, charger_id: null }),
       createdAt: new Date().toISOString(),
       connectors,
       config: { HeartbeatInterval: "300", MeterValueSampleInterval: "60" },
-    });
-    return {
-      stationId,
-      ...(chargerId !== undefined
-        ? demoProjectAddress(chargerId)
-        : demoLegacyAddress(name)),
     };
+    stations().set(stationId, s);
+    return { stationId, ...addressOf(s) };
   },
 
   async moveToProjectAddress(stationId, chargerId) {
@@ -99,7 +119,8 @@ export const demoBackend: Backend = {
         "station_connected",
         "The charger has already connected under its name.",
       );
-    return demoProjectAddress(chargerId);
+    Object.assign(s, onProject(chargerId));
+    return addressOf(s);
   },
 
   async setPassword(stationId) {

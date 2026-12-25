@@ -121,7 +121,11 @@ describe("demo mode", () => {
 
     const stations = await ivora.listStations();
     expect(stations.length).toBeGreaterThan(0);
-    expect(stations.every((s) => s.name.startsWith("DEMO-"))).toBe(true);
+    // Like the API: a station on the project address is named p<project id>-<charger_id>.
+    expect(stations.every((s) => s.charger_id?.startsWith("DEMO-"))).toBe(true);
+    expect(stations.every((s) => s.name === `p9000-${s.charger_id}`)).toBe(
+      true,
+    );
     expect((await ivora.getStation(stations[0].id)).id).toBe(stations[0].id);
     await expect(ivora.getStation(1)).rejects.toMatchObject({
       code: "station_not_found",

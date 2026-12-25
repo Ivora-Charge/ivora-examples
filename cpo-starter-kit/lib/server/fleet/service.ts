@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "../ivora/station-name";
 import { createHash } from "node:crypto";
 import { atLeast } from "@/lib/roles";
 import { AccessDeniedError } from "../auth";
@@ -164,7 +165,7 @@ async function privateChargers(d: FleetDeps, actor: Staff) {
     );
     if (!priv.length) return [];
     const names = new Map(
-      (await d.ivora.listAllStations()).data.map((s) => [s.id, s.name]),
+      (await d.ivora.listAllStations()).data.map((s) => [s.id, stationName(s)]),
     );
     return priv
       .filter((s) => names.has(s.stationId))
@@ -303,7 +304,10 @@ export async function loadCard(
     if (rows.length)
       try {
         names = new Map(
-          (await d.ivora.listAllStations()).data.map((s) => [s.id, s.name]),
+          (await d.ivora.listAllStations()).data.map((s) => [
+            s.id,
+            stationName(s),
+          ]),
         );
       } catch {
         // Names are a convenience: the station IDs still show.

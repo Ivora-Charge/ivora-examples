@@ -1,3 +1,4 @@
+import { PDFDocument } from "pdf-lib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   canMoveToProjectAddress,
@@ -6,10 +7,12 @@ import {
 } from "@/lib/address";
 import type { Backend } from "@/lib/server/backend";
 import { demoBackend } from "@/lib/server/demo-backend";
+import { reportPdf } from "@/lib/pdf";
 import { HttpError } from "@/lib/server/errors";
 import { IvoraClient, liveBackend } from "@/lib/server/ivora";
 import {
   addCharger,
+  chargerWithSite,
   createSite,
   moveToProjectAddress,
   setBackendForTests,
@@ -205,7 +208,8 @@ describe("registering new chargers on the project address", () => {
     [409, "station_name_taken"],
     [409, "project_urls_unavailable"],
     [409, "global_charger_url_retired"],
-    [422, "validation_error"],
+    [400, "invalid_request"],
+    [422, "invalid_request"],
     [402, "payment_method_required"],
   ])("never falls back to name on %s %s", async (status, code) => {
     const api = fakeIvora();
@@ -217,6 +221,70 @@ describe("registering new chargers on the project address", () => {
     const posts = stationPosts(api.calls);
     expect(posts).toHaveLength(1);
     expect(posts[0].body).not.toHaveProperty("name");
+  });
+
+  it.each([
+    [
+      "a lost answer (503 outcome_unknown)",
+      (): Reply => ({ status: 503, body: apiError("outcome_unknown") }),
+    ],
+    [
+      "a network failure or timeout",
+      (): Reply => {
+        throw new TypeError("fetch failed");
+      },
+    ],
+  ])(
+    "never falls back to name on an uncertain outcome: %s",
+    async (_, reply) => {
+      const api = fakeIvora();
+      api.state.override = (c) =>
+        c.method === "POST" && c.path.endsWith("/stations")
+          ? reply()
+          : undefined;
+      await expect(add()).rejects.toBeTruthy();
+      const posts = stationPosts(api.calls);
+      expect(posts.length).toBeGreaterThan(0);
+      // Every attempt (the client may retry with the same key) asked for charger_id.
+      for (const p of posts) {
+        expect(p.key).not.toMatch(/station-by-name$/);
+        expect(p.body).toMatchObject({ charger_id: "ik-depot-1" });
+        expect(p.body).not.toHaveProperty("name");
+      }
+    },
+  );
+});
+
+describe("the name the kit shows (charger_id ?? name)", () => {
+  beforeEach(() => resetStoreForTests());
+  afterEach(() => setBackendForTests(null));
+
+  it("shows the charger ID, not Ivora's p<project id>- name, in the wizard and the report", async () => {
+    const api = fakeIvora();
+    const r = await add();
+    // Ivora's own name for the station carries the project prefix.
+    expect(api.state.station?.name).toBe("p42-ik-depot-1");
+    // What the wizard shows (the charger it gets back from the kit).
+    expect(r.charger.name).toBe("ik-depot-1");
+    const { charger, site } = chargerWithSite(r.charger.id);
+    const pdf = await PDFDocument.load(
+      await reportPdf({ charger, site, stickerBase: null }),
+    );
+    expect(pdf.getTitle()).toBe("Commissioning report ik-depot-1");
+  });
+
+  it("keeps the name of a charger registered by name, and shows the charger ID after a move", async () => {
+    const api = fakeIvora();
+    api.state.override = (c) =>
+      isCreateWithChargerId(c)
+        ? { status: 409, body: apiError("project_urls_disabled") }
+        : undefined;
+    const r = await add();
+    expect(r.charger.name).toBe("ik-depot-1");
+    api.state.override = null;
+    const moved = await moveToProjectAddress(r.charger.id);
+    expect(api.state.station?.name).toBe("p42-ik-depot-1");
+    expect(moved.charger.name).toBe("ik-depot-1");
   });
 });
 
@@ -326,6 +394,8 @@ describe("demo mode shows the project address shape", () => {
       connectors: 1,
     });
     expect(s).toMatchObject({
+      // The demo keeps Ivora's name (p9000-DEMO-1); the kit shows the charger ID.
+      name: "DEMO-1",
       connectionBaseUrl: "wss://ocpp.demo.invalid/9000/",
       connectionUrl: "wss://ocpp.demo.invalid/9000/DEMO-1",
       username: "DEMO-1",

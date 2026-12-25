@@ -13,6 +13,7 @@ import { DEFAULT_CURRENCY } from "../../money";
 import { whToKwhText } from "../../units";
 import type { ReportCheckout } from "../reports/types";
 import { SAMPLE_SESSION_CARDS } from "./demo-cards";
+import { demoApiName } from "./demo-project";
 import { IvoraError } from "./errors";
 import type {
   Bill,
@@ -185,7 +186,7 @@ export function demoHistory(now: number): DemoHistory {
       transactions.push({
         id,
         station_id: c.station,
-        station_name: c.name,
+        station_name: demoApiName(c.name),
         connector_id: c.id,
         connector_number: c.number,
         active: false,

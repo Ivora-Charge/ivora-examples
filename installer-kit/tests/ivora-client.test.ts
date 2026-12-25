@@ -104,6 +104,8 @@ describe("Ivora client", () => {
     });
     expect(result).toEqual({
       stationId: "7",
+      // The charger ID, not Ivora's name p42-ik-depot-1.
+      name: "ik-depot-1",
       connectionUrl: "wss://ocpp.example.test/42/ik-depot-1",
       connectionBaseUrl: "wss://ocpp.example.test/42/",
       username: "ik-depot-1",
@@ -132,7 +134,10 @@ describe("Ivora client", () => {
       locationId: "5",
       connectors: 1,
     });
-    expect(result).toMatchObject({ connectionBaseUrl: null });
+    expect(result).toMatchObject({
+      name: "ik-depot-1",
+      connectionBaseUrl: null,
+    });
     expect(calls[0].body).toEqual({
       name: "ik-depot-1",
       location_id: 5,
@@ -158,6 +163,7 @@ describe("Ivora client", () => {
     });
     expect(calls[0].headers.get("idempotency-key")).toBe("c1:address:1");
     expect(result).toEqual({
+      name: "ik-depot-1",
       connectionUrl: "wss://ocpp.example.test/42/ik-depot-1",
       connectionBaseUrl: "wss://ocpp.example.test/42/",
       username: "ik-depot-1",

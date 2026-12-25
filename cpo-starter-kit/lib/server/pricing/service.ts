@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "../ivora/station-name";
 import type { z } from "zod";
 import type { QuotePreview } from "@/lib/action-state";
 import {
@@ -413,7 +414,7 @@ export async function loadPricing(
       const sp: StationPricing | undefined = byStation.get(st.id);
       return {
         stationId: st.id,
-        name: st.name,
+        name: stationName(st),
         siteName:
           st.location_id != null ? (sites.get(st.location_id) ?? null) : null,
         private: Boolean(sp?.private),
@@ -1090,5 +1091,5 @@ export async function setStationPricing(
     },
     { siteId },
   );
-  return { stationName: station.name };
+  return { stationName: stationName(station) };
 }

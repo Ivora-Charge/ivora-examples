@@ -19,7 +19,9 @@ import {
 } from "./demo-cards";
 import { demoHistory, demoStats } from "./demo-history";
 import { demoSimulate } from "./demo-pricing";
+import { demoApiName, DEMO_PROJECT_ID } from "./demo-project";
 import { IvoraError } from "./errors";
+import { stationName } from "./station-name";
 import type {
   Bill,
   BillProgress,
@@ -116,8 +118,6 @@ const SAMPLE_LOCATIONS: Location[] = [
   },
 ];
 
-/** A sample project ID for the demo's project address. */
-const DEMO_PROJECT_ID = 9000;
 /**
  * Clearly not a real OCPP endpoint: demo chargers never connect anywhere. The project
  * address shape: the base the charger is configured with, and its own ID appended.
@@ -129,8 +129,12 @@ const demoConnectionUrl = (chargerId: string) =>
 const demoLegacyUrl = (name: string) =>
   `wss://ocpp.demo.example/sp1/${encodeURIComponent(name)}`;
 
-/** A station registered with charger_id: on the project address. */
+/**
+ * A station registered with charger_id: on the project address. Like the API, its
+ * name is p<project id>-<charger_id>.
+ */
 const projectAddress = (chargerId: string) => ({
+  name: demoApiName(chargerId),
   charger_id: chargerId,
   connection_url: demoConnectionUrl(chargerId),
   connection_base_url: DEMO_BASE_URL,
@@ -139,6 +143,7 @@ const projectAddress = (chargerId: string) => ({
 
 /** A station registered by name: on the legacy address, which needs the username. */
 const legacyAddress = (name: string) => ({
+  name,
   charger_id: null,
   connection_url: demoLegacyUrl(name),
   connection_base_url: null,
@@ -156,7 +161,6 @@ const connectors = (stationId: number, n: number, maxPowerW: number) =>
 const SAMPLE_STATIONS: Station[] = [
   {
     id: 9101,
-    name: "DEMO-HARBOUR-01",
     ...projectAddress("DEMO-HARBOUR-01"),
     online: true,
     location_id: 9001,
@@ -168,7 +172,6 @@ const SAMPLE_STATIONS: Station[] = [
   },
   {
     id: 9102,
-    name: "DEMO-HARBOUR-02",
     ...projectAddress("DEMO-HARBOUR-02"),
     online: true,
     location_id: 9001,
@@ -183,7 +186,6 @@ const SAMPLE_STATIONS: Station[] = [
   },
   {
     id: 9103,
-    name: "DEMO-MARKET-01",
     ...projectAddress("DEMO-MARKET-01"),
     online: false,
     location_id: 9002,
@@ -201,7 +203,6 @@ const SAMPLE_STATIONS: Station[] = [
 /** Clearly a sample too: a second, Canadian site whose prices are in CAD. */
 SAMPLE_STATIONS.push({
   id: 9104,
-  name: "DEMO-WATERFRONT-01",
   ...projectAddress("DEMO-WATERFRONT-01"),
   online: true,
   location_id: 9003,
@@ -215,7 +216,6 @@ SAMPLE_STATIONS.push({
 /** The sample hotel's charger (network mode: the second sample host's site). */
 SAMPLE_STATIONS.push({
   id: 9105,
-  name: "DEMO-RIVERSIDE-01",
   ...projectAddress("DEMO-RIVERSIDE-01"),
   online: true,
   location_id: 9004,
@@ -613,7 +613,6 @@ function ownStation(
   );
   return {
     id: s.id,
-    name: s.name,
     online,
     location_id: s.location_id,
     protocol: online ? "ocpp1.6" : null,
@@ -1021,9 +1020,12 @@ export function createDemoClient(
       const all = await stations();
       const seen = byReference(all, input.external_reference)[0];
       if (seen) return seen;
-      // The demo keeps the charger's identity as the station's name.
+      // The demo keeps the charger's identity (its charger ID, else its name) in
+      // its own record; the station it returns has the API's name.
       const identity = input.charger_id ?? input.name;
-      if (all.some((s) => s.name.toLowerCase() === identity.toLowerCase()))
+      if (
+        all.some((s) => stationName(s).toLowerCase() === identity.toLowerCase())
+      )
         throw new IvoraError(
           409,
           "station_name_taken",

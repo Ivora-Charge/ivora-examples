@@ -20,6 +20,11 @@ export type StationSnapshot = {
 
 /** Where a charger connects, as Ivora reports it. */
 export type StationAddress = {
+  /**
+   * The name to show: the charger ID, else the name (stationName). Ivora's own name
+   * for a station on the project address is p<project id>-<charger_id>.
+   */
+  name: string;
   /** The full OCPP URL. */
   connectionUrl: string;
   /** The project address for a charger that appends its own ID; null on the legacy address. */

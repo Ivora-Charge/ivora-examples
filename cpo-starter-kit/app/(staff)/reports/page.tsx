@@ -118,7 +118,7 @@ async function Content({ searchParams }: { searchParams: SearchParams }) {
   };
   const [stats, sessions, ivoraSessions, ivoraBills, stripe] =
     await Promise.all([
-      scoped ? null : loadStats(d.ivora, q),
+      scoped ? null : loadStats(d.ivora, q, c.places),
       loadSessions(d, reportFilter(me, c), q.page, c.places, (rows) =>
         rowFees(getNetwork(), me, rows),
       ),
