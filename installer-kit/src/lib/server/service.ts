@@ -128,6 +128,10 @@ export const PROJECT_URLS_DISABLED = "project_urls_disabled";
  * a password alone). Only when Ivora answers with its own code that project addresses
  * are off does it register by name (the legacy address, which needs the username),
  * with a key of its own; any other refusal goes back unchanged. Never a guess.
+ *
+ * `id` is a new random ID per add, and nothing is stored before the create answers,
+ * so `<id>:station` is never sent again later with another body (no pending record
+ * finishes under an older key): it cannot hit idempotency_key_reused.
  */
 async function registerStation(
   b: Backend,
