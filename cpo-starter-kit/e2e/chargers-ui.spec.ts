@@ -155,7 +155,15 @@ test("charger page: overview first, tabs by arrow keys and ?tab=", async ({
   await expect(config).toHaveAttribute("aria-selected", "true");
   const conn = page.getByRole("region", { name: "Connection" });
   await expect(conn).toContainText("DEMO-HARBOUR-01");
-  await expect(conn).toContainText("wss://ocpp.demo.example/DEMO-HARBOUR-01");
+  await expect(conn).toContainText("wss://ocpp.demo.example/9000/");
+  await expect(conn).toContainText(
+    "wss://ocpp.demo.example/9000/DEMO-HARBOUR-01",
+  );
+  await expect(conn).toContainText("Password only is fine on this address.");
+  // Connected already: no move to the project address is offered.
+  await expect(
+    page.getByRole("button", { name: "Move to the project address" }),
+  ).toHaveCount(0);
   await expect(conn).toContainText("Password");
   await expect(conn).toContainText("Protocol");
   await page.goto("/chargers/station-9101?tab=nonsense");

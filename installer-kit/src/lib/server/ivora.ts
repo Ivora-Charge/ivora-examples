@@ -1,6 +1,6 @@
 import "server-only";
 import { z } from "zod";
-import type { Backend, TransactionSnapshot } from "./backend";
+import type { Backend, StationAddress, TransactionSnapshot } from "./backend";
 import type { LiveConfig } from "./config";
 import { HttpError, IvoraError } from "./errors";
 import { stationState } from "../status";
@@ -19,7 +19,9 @@ const stationSchema = z.object({
   vendor: nullableString,
   model: nullableString,
   last_seen: nullableString,
+  charger_id: nullableString,
   connection_url: z.string(),
+  connection_base_url: nullableString,
   username: nullableString,
   connectors: z.array(
     z.object({
@@ -105,7 +107,7 @@ export class IvoraClient {
    * outcome_unknown) reuses that same key so the action happens at most once.
    */
   async request<T>(
-    method: "GET" | "POST" | "PUT",
+    method: "GET" | "POST" | "PUT" | "PATCH",
     resource: string,
     schema: z.ZodType<T>,
     opts: { body?: unknown; key?: string } = {},
@@ -167,7 +169,7 @@ export class IvoraClient {
 
   /** Dispatch an operation and wait briefly for the charger's answer. */
   async operation(
-    method: "POST" | "PUT",
+    method: "POST" | "PUT" | "PATCH",
     resource: string,
     body: unknown,
     key: string,
@@ -241,6 +243,14 @@ function retryAfter(response: Response): number | null {
   return Number(value);
 }
 
+function addressOf(s: z.infer<typeof stationSchema>): StationAddress {
+  return {
+    connectionUrl: s.connection_url,
+    connectionBaseUrl: s.connection_base_url ?? null,
+    username: s.username ?? s.charger_id ?? s.name,
+  };
+}
+
 function chargerStatus(op: Operation) {
   const status = op.result?.charger_status;
   return typeof status === "string" ? status : null;
@@ -306,23 +316,41 @@ export function liveBackend(client: IvoraClient): Backend {
       return String(location.id);
     },
 
-    async createStation({ key, reference, name, locationId, connectors }) {
+    async createStation({ key, reference, locationId, connectors, ...id }) {
       const station = await client.create(
         "stations",
         stationSchema,
         {
-          name,
+          // Exactly one of them: charger_id (the project address) or name.
+          ...(id.chargerId !== undefined
+            ? { charger_id: id.chargerId }
+            : { name: id.name }),
           location_id: Number(locationId),
           connectors,
           external_reference: reference,
         },
         key,
       );
-      return {
-        stationId: String(station.id),
-        connectionUrl: station.connection_url,
-        username: station.username ?? station.name,
-      };
+      return { stationId: String(station.id), ...addressOf(station) };
+    },
+
+    async moveToProjectAddress(stationId, chargerId, key) {
+      // The operation's result is the updated station; read it again to be sure.
+      const op = await client.operation(
+        "PATCH",
+        `stations/${stationId}`,
+        { charger_id: chargerId },
+        key,
+      );
+      if (op.status !== "succeeded")
+        throw new HttpError(
+          503,
+          "move_unconfirmed",
+          "Ivora has not confirmed the move yet. Refresh the charger in a minute to see its address.",
+        );
+      return addressOf(
+        await client.request("GET", `stations/${stationId}`, stationSchema),
+      );
     },
 
     async setPassword(stationId, password, key) {

@@ -18,6 +18,16 @@ export type StationSnapshot = {
   }[];
 };
 
+/** Where a charger connects, as Ivora reports it. */
+export type StationAddress = {
+  /** The full OCPP URL. */
+  connectionUrl: string;
+  /** The project address for a charger that appends its own ID; null on the legacy address. */
+  connectionBaseUrl: string | null;
+  /** The Basic authentication username: the charger ID, else the name. */
+  username: string;
+};
+
 export type TransactionSnapshot = {
   transactionId: string;
   active: boolean;
@@ -39,13 +49,30 @@ export interface Backend {
   readonly demo: boolean;
   listLocations(): Promise<LocationOption[]>;
   createLocation(site: Site, key: string): Promise<string>;
-  createStation(input: {
-    key: string;
-    reference: string;
-    name: string;
-    locationId: string;
-    connectors: number;
-  }): Promise<{ stationId: string; connectionUrl: string; username: string }>;
+  /**
+   * Registers a station with exactly one of chargerId (the project address, which
+   * takes a password alone) or name (the legacy address, which needs the username).
+   */
+  createStation(
+    input: {
+      key: string;
+      reference: string;
+      locationId: string;
+      connectors: number;
+    } & (
+      { chargerId: string; name?: never } | { name: string; chargerId?: never }
+    ),
+  ): Promise<StationAddress & { stationId: string }>;
+  /**
+   * Moves a station registered by name to the project address under chargerId, only
+   * before its first connection (409 station_connected afterwards). The password
+   * set earlier moves with it.
+   */
+  moveToProjectAddress(
+    stationId: string,
+    chargerId: string,
+    key: string,
+  ): Promise<StationAddress>;
   setPassword(stationId: string, password: string, key: string): Promise<void>;
   getStation(stationId: string): Promise<StationSnapshot>;
   startCharging(

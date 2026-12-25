@@ -38,9 +38,18 @@ test("demo: add a charger, test it, print its stickers and remove it", async ({
   await expect(page.getByRole("textbox", { name: "Password" })).toHaveValue(
     /^[A-Za-z0-9]{24}$/,
   );
+  // Registered with charger_id: the project address, and the full URL with its ID.
   await expect(
-    page.getByRole("textbox", { name: "OCPP connection URL" }),
-  ).toHaveValue("wss://ocpp.demo.example/DEMO-BAY-01");
+    page.getByRole("textbox", {
+      name: "Address to enter (the charger adds its own ID)",
+    }),
+  ).toHaveValue("wss://ocpp.demo.example/9000/");
+  await expect(
+    page.getByRole("textbox", { name: /^Full address/ }),
+  ).toHaveValue("wss://ocpp.demo.example/9000/DEMO-BAY-01");
+  await expect(
+    page.getByText("Password only is fine on this address."),
+  ).toBeVisible();
   await expect(
     page.getByRole("textbox", { name: "Charge point ID (username)" }),
   ).toHaveValue("DEMO-BAY-01");

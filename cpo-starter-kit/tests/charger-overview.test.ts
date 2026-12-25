@@ -1,7 +1,10 @@
 import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { OverviewPanel } from "@/app/(staff)/chargers/[key]/overview";
+import {
+  ConnectionCard,
+  OverviewPanel,
+} from "@/app/(staff)/chargers/[key]/overview";
 import type { ChargerView } from "@/lib/server/chargers";
 
 const charger = (o: Partial<ChargerView> = {}): ChargerView => ({
@@ -20,7 +23,9 @@ const charger = (o: Partial<ChargerView> = {}): ChargerView => ({
   model: null,
   lastSeen: null,
   connectionUrl: "wss://ocpp.example.com/AMPLEAF-DEMO-01",
+  connectionBaseUrl: null,
   username: "AMPLEAF-DEMO-01",
+  canMoveToProjectAddress: false,
   passwordSet: true,
   connectors: [],
   connectionTest: null,
@@ -51,5 +56,34 @@ describe("charger overview", () => {
     expect(out).toContain('id="connectors-heading"');
     expect(out).not.toContain('id="connection-heading"');
     expect(out).not.toContain("wss://ocpp.example.com");
+  });
+
+  it("shows the project address, the full address, the username and the password-only line", () => {
+    const out = renderToStaticMarkup(
+      h(ConnectionCard, {
+        c: charger({
+          stationId: 7,
+          connectionUrl: "wss://ocpp.example.com/42/AMPLEAF-DEMO-01",
+          connectionBaseUrl: "wss://ocpp.example.com/42/",
+        }),
+      }),
+    );
+    expect(out).toContain("Address to enter (the charger adds its own ID)");
+    expect(out).toContain("wss://ocpp.example.com/42/<");
+    expect(out).toContain("Full address");
+    expect(out).toContain("wss://ocpp.example.com/42/AMPLEAF-DEMO-01");
+    expect(out).toContain("Username (charge point ID)");
+    expect(out).toContain("Password only is fine on this address.");
+    expect(out).not.toContain("legacy address");
+  });
+
+  it("marks the legacy address and leaves out the password-only line", () => {
+    const out = renderToStaticMarkup(
+      h(ConnectionCard, { c: charger({ stationId: 7 }) }),
+    );
+    expect(out).toContain("OCPP connection URL");
+    expect(out).toContain("(legacy address)");
+    expect(out).not.toContain("Password only is fine");
+    expect(out).not.toContain("Address to enter");
   });
 });

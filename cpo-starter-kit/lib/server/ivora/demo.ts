@@ -116,9 +116,34 @@ const SAMPLE_LOCATIONS: Location[] = [
   },
 ];
 
-/** Clearly not a real OCPP endpoint: demo chargers never connect anywhere. */
-const demoConnectionUrl = (name: string) =>
-  `wss://ocpp.demo.example/${encodeURIComponent(name)}`;
+/** A sample project ID for the demo's project address. */
+const DEMO_PROJECT_ID = 9000;
+/**
+ * Clearly not a real OCPP endpoint: demo chargers never connect anywhere. The project
+ * address shape: the base the charger is configured with, and its own ID appended.
+ */
+const DEMO_BASE_URL = `wss://ocpp.demo.example/${DEMO_PROJECT_ID}/`;
+const demoConnectionUrl = (chargerId: string) =>
+  `${DEMO_BASE_URL}${encodeURIComponent(chargerId)}`;
+/** The legacy global address shape, for a demo station registered by name. */
+const demoLegacyUrl = (name: string) =>
+  `wss://ocpp.demo.example/sp1/${encodeURIComponent(name)}`;
+
+/** A station registered with charger_id: on the project address. */
+const projectAddress = (chargerId: string) => ({
+  charger_id: chargerId,
+  connection_url: demoConnectionUrl(chargerId),
+  connection_base_url: DEMO_BASE_URL,
+  username: chargerId,
+});
+
+/** A station registered by name: on the legacy address, which needs the username. */
+const legacyAddress = (name: string) => ({
+  charger_id: null,
+  connection_url: demoLegacyUrl(name),
+  connection_base_url: null,
+  username: name,
+});
 
 const connectors = (stationId: number, n: number, maxPowerW: number) =>
   Array.from({ length: n }, (_, i) => ({
@@ -132,8 +157,7 @@ const SAMPLE_STATIONS: Station[] = [
   {
     id: 9101,
     name: "DEMO-HARBOUR-01",
-    connection_url: demoConnectionUrl("DEMO-HARBOUR-01"),
-    username: "DEMO-HARBOUR-01",
+    ...projectAddress("DEMO-HARBOUR-01"),
     online: true,
     location_id: 9001,
     protocol: "ocpp1.6",
@@ -145,8 +169,7 @@ const SAMPLE_STATIONS: Station[] = [
   {
     id: 9102,
     name: "DEMO-HARBOUR-02",
-    connection_url: demoConnectionUrl("DEMO-HARBOUR-02"),
-    username: "DEMO-HARBOUR-02",
+    ...projectAddress("DEMO-HARBOUR-02"),
     online: true,
     location_id: 9001,
     protocol: "ocpp1.6",
@@ -161,8 +184,7 @@ const SAMPLE_STATIONS: Station[] = [
   {
     id: 9103,
     name: "DEMO-MARKET-01",
-    connection_url: demoConnectionUrl("DEMO-MARKET-01"),
-    username: "DEMO-MARKET-01",
+    ...projectAddress("DEMO-MARKET-01"),
     online: false,
     location_id: 9002,
     protocol: "ocpp2.0.1",
@@ -180,8 +202,7 @@ const SAMPLE_STATIONS: Station[] = [
 SAMPLE_STATIONS.push({
   id: 9104,
   name: "DEMO-WATERFRONT-01",
-  connection_url: demoConnectionUrl("DEMO-WATERFRONT-01"),
-  username: "DEMO-WATERFRONT-01",
+  ...projectAddress("DEMO-WATERFRONT-01"),
   online: true,
   location_id: 9003,
   protocol: "ocpp1.6",
@@ -195,8 +216,7 @@ SAMPLE_STATIONS.push({
 SAMPLE_STATIONS.push({
   id: 9105,
   name: "DEMO-RIVERSIDE-01",
-  connection_url: demoConnectionUrl("DEMO-RIVERSIDE-01"),
-  username: "DEMO-RIVERSIDE-01",
+  ...projectAddress("DEMO-RIVERSIDE-01"),
   online: true,
   location_id: 9004,
   protocol: "ocpp1.6",
@@ -378,6 +398,8 @@ const fleetSchema = z.object({
         location_id: z.number().int(),
         connectors: z.number().int().min(1).max(8),
         external_reference: z.string().max(128),
+        /** Registered by name (the legacy address) rather than with charger_id. */
+        by_name: z.boolean().optional(),
         /** When the simulated charger connects (ms), once its password is set. */
         connect_at: z.number().nullable(),
       }),
@@ -599,8 +621,7 @@ function ownStation(
     model: booted ? "Sample AC 11" : null,
     last_seen: online ? ISO(now) : null,
     external_reference: s.external_reference,
-    connection_url: demoConnectionUrl(s.name),
-    username: s.name,
+    ...(s.by_name ? legacyAddress(s.name) : projectAddress(s.name)),
     connectors: connectors(s.id, s.connectors, 11_000).map((c) => ({
       ...c,
       status: !online
@@ -1000,7 +1021,9 @@ export function createDemoClient(
       const all = await stations();
       const seen = byReference(all, input.external_reference)[0];
       if (seen) return seen;
-      if (all.some((s) => s.name.toLowerCase() === input.name.toLowerCase()))
+      // The demo keeps the charger's identity as the station's name.
+      const identity = input.charger_id ?? input.name;
+      if (all.some((s) => s.name.toLowerCase() === identity.toLowerCase()))
         throw new IvoraError(
           409,
           "station_name_taken",
@@ -1017,7 +1040,8 @@ export function createDemoClient(
           );
         f.stations.push({
           id: Math.max(9500, ...f.stations.map((s) => s.id)) + 1,
-          name: input.name,
+          name: identity,
+          by_name: input.charger_id === undefined,
           location_id: input.location_id,
           connectors: input.connectors,
           external_reference: input.external_reference,
@@ -1033,8 +1057,23 @@ export function createDemoClient(
         !(await locations()).some((l) => l.id === input.location_id)
       )
         throw new IvoraError(404, "location_not_found", "Unknown demo site");
+      if (input.charger_id !== undefined) {
+        const f = await fleet.load();
+        const own = f.stations.find((s) => s.id === stationId);
+        // Sample stations have connected; a station's identity changes only before.
+        if (!own || (own.connect_at !== null && now() >= own.connect_at))
+          throw new IvoraError(
+            409,
+            "station_connected",
+            "The charger has connected under its name",
+          );
+      }
       await update((f) => {
         const own = f.stations.find((s) => s.id === stationId);
+        if (own && input.charger_id !== undefined) {
+          own.name = input.charger_id;
+          own.by_name = false;
+        }
         if (input.location_id === undefined) return;
         if (own) own.location_id = input.location_id;
         else f.moved[String(stationId)] = input.location_id;

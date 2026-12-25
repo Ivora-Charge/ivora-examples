@@ -45,7 +45,8 @@ function fakeBackend() {
     async createStation() {
       return {
         stationId: "st",
-        connectionUrl: "wss://x.invalid",
+        connectionUrl: "wss://x.invalid/u",
+        connectionBaseUrl: "wss://x.invalid/",
         username: "u",
       };
     },

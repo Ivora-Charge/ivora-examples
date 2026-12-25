@@ -13,7 +13,9 @@ import {
   editCharger,
   finishAdding,
   HEARTBEAT_FRESH_SECONDS,
+  LEGACY_ADDRESS_NOTICE,
   loadChargers,
+  moveToProjectAddress,
   prepareStickers,
   removeCharger,
   resetPassword,
@@ -56,6 +58,24 @@ type Call = {
   body: Record<string, unknown> | null;
 };
 type Reply = { status?: number; body?: unknown; headers?: HeadersInit };
+
+/** How the API shows a station registered with charger_id (tenant 42). */
+const projectAddress = (chargerId: string) => ({
+  name: `p42-${chargerId}`,
+  charger_id: chargerId,
+  connection_url: `wss://ocpp.example.test/42/${chargerId}`,
+  connection_base_url: "wss://ocpp.example.test/42/",
+  username: chargerId,
+});
+
+/** How the API shows a station registered by name: the legacy global address. */
+const legacy = (name: string) => ({
+  name,
+  charger_id: null,
+  connection_url: `wss://legacy.example.test/sp1/${name}`,
+  connection_base_url: null,
+  username: name,
+});
 
 /**
  * A small fake of the Ivora API. `override` answers first (for errors); otherwise it
@@ -114,19 +134,19 @@ function fakeIvora() {
     }
     if (c.method === "POST" && p === "stations") {
       const b = c.body as {
-        name: string;
+        name?: string;
+        charger_id?: string;
         location_id: number;
         connectors: number;
         external_reference: string;
       };
+      // Like the API: charger_id gets the project address, name the legacy one.
       const st: Station = {
         id: 70 + stations.length,
-        name: b.name,
-        online: false,
         location_id: b.location_id,
         external_reference: b.external_reference,
-        connection_url: `wss://ocpp.example.test/${b.name}`,
-        username: b.name,
+        online: false,
+        ...(b.charger_id ? projectAddress(b.charger_id) : legacy(b.name!)),
         connectors: Array.from({ length: b.connectors }, (_, i) => ({
           id: 700 + i,
           number: i + 1,
@@ -146,7 +166,16 @@ function fakeIvora() {
         };
       if (c.method === "GET" && !st[2]) return { body: station };
       if (c.method === "PATCH") {
-        Object.assign(station, c.body);
+        const b = c.body as { charger_id?: string; location_id?: number };
+        if (b.charger_id !== undefined) {
+          if (station.protocol || station.last_seen)
+            return {
+              status: 409,
+              body: { error: { code: "station_connected", message: "m" } },
+            };
+          Object.assign(station, projectAddress(b.charger_id));
+        }
+        if (b.location_id !== undefined) station.location_id = b.location_id;
         return {
           status: 202,
           body: { id: "op_edit", status: "succeeded", result: null },
@@ -305,12 +334,14 @@ describe("chargers (live API mocked)", () => {
       path: "/v1/tenants/42/stations",
       key: `cpo-charger-${id}-create`,
       body: {
-        name: "CPO-DEPOT-01",
+        charger_id: "CPO-DEPOT-01",
         location_id: 6,
         connectors: 2,
         external_reference: `cpo-charger-${id}`,
       },
     });
+    // Registered with charger_id, so it gets the project address: never by name.
+    expect(st.body).not.toHaveProperty("name");
     expect(cred).toMatchObject({
       method: "PUT",
       path: "/v1/tenants/42/stations/70/credentials",
@@ -320,7 +351,12 @@ describe("chargers (live API mocked)", () => {
     expect(r.password).toMatch(PASSWORD_PATTERN);
     expect(cred.body).toEqual({ password: r.password });
     expect(JSON.stringify(cookie.state)).not.toContain(r.password!);
-    expect(r.connectionUrl).toBe("wss://ocpp.example.test/CPO-DEPOT-01");
+    expect(r).toMatchObject({
+      connectionUrl: "wss://ocpp.example.test/42/CPO-DEPOT-01",
+      connectionBaseUrl: "wss://ocpp.example.test/42/",
+      username: "CPO-DEPOT-01",
+      notice: null,
+    });
     expect(r.charger).toMatchObject({
       stationId: 70,
       locationId: 6,
@@ -874,6 +910,214 @@ describe("chargers (live API mocked)", () => {
     await expect(
       addCharger(d, technician, { ...ADD, name: "a b" }),
     ).rejects.toMatchObject({ code: "invalid" });
+  });
+
+  it("registers by name only after Ivora's own project_urls_disabled, and says so", async () => {
+    const { d, api } = liveDeps();
+    api.state.override = (c) =>
+      c.method === "POST" &&
+      c.path.endsWith("/stations") &&
+      c.body?.charger_id !== undefined
+        ? {
+            status: 409,
+            body: { error: { code: "project_urls_disabled", message: "m" } },
+          }
+        : undefined;
+    const r = await addCharger(d, technician, { ...ADD, site: "5" });
+    const id = r.charger.id;
+    const posts = api.calls.filter(
+      (c) => c.method === "POST" && c.path.endsWith("/stations"),
+    );
+    expect(posts).toHaveLength(2);
+    expect(posts[0]).toMatchObject({
+      key: `cpo-charger-${id}-create`,
+      body: { charger_id: "CPO-DEPOT-01" },
+    });
+    // The fallback has its own key and sends name, never charger_id.
+    expect(posts[1]).toMatchObject({
+      key: `cpo-charger-${id}-create-by-name`,
+      body: {
+        name: "CPO-DEPOT-01",
+        location_id: 5,
+        external_reference: `cpo-charger-${id}`,
+      },
+    });
+    expect(posts[1].body).not.toHaveProperty("charger_id");
+    expect(r.notice).toBe(LEGACY_ADDRESS_NOTICE);
+    expect(r.notice).toMatch(/Project addresses are turned off/);
+    expect(r).toMatchObject({
+      connectionUrl: "wss://legacy.example.test/sp1/CPO-DEPOT-01",
+      connectionBaseUrl: null,
+      username: "CPO-DEPOT-01",
+    });
+    expect(r.password).toMatch(PASSWORD_PATTERN);
+  });
+
+  it.each([
+    [409, "station_name_taken"],
+    [409, "project_urls_unavailable"],
+    [409, "global_charger_url_retired"],
+    [422, "validation_error"],
+    [402, "billing_suspended"],
+  ])(
+    "never falls back to name on any other refusal (%s %s)",
+    async (status, code) => {
+      const { d, api } = liveDeps();
+      api.state.override = (c) =>
+        c.method === "POST" && c.path.endsWith("/stations")
+          ? { status, body: { error: { code, message: "m" } } }
+          : undefined;
+      await expect(
+        addCharger(d, technician, { ...ADD, site: "5" }),
+      ).rejects.toMatchObject({ code });
+      const posts = api.calls.filter(
+        (c) => c.method === "POST" && c.path.endsWith("/stations"),
+      );
+      expect(posts).toHaveLength(1);
+      expect(posts[0].body).toMatchObject({ charger_id: "CPO-DEPOT-01" });
+      expect(posts[0].body).not.toHaveProperty("name");
+    },
+  );
+
+  it("never falls back to name on an uncertain outcome: finishing repeats charger_id", async () => {
+    const { d, api } = liveDeps();
+    let lost = true;
+    api.state.override = (c) =>
+      c.method === "POST" && c.path.endsWith("/stations") && lost
+        ? {
+            status: 503,
+            body: { error: { code: "outcome_unknown", message: "m" } },
+          }
+        : undefined;
+    await expect(
+      addCharger(d, technician, { ...ADD, site: "5" }),
+    ).rejects.toMatchObject({ code: "outcome_unknown" });
+    lost = false;
+    const [pending] = await d.store.list(OPERATOR);
+    const r = await finishAdding(d, technician, pending.id);
+    expect(r.notice).toBeNull();
+    const bodies = api.calls
+      .filter((c) => c.method === "POST" && c.path.endsWith("/stations"))
+      .map((c) => c.body);
+    expect(bodies.every((b) => b?.charger_id === "CPO-DEPOT-01")).toBe(true);
+    expect(bodies.some((b) => b && "name" in b)).toBe(false);
+  });
+
+  it("shows the project address, full address and username on the charger", async () => {
+    const { d } = liveDeps();
+    const { charger } = await addCharger(d, technician, { ...ADD, site: "5" });
+    const list = await loadChargers(d, technician);
+    const c = list.ok && list.chargers.find((x) => x.recordId === charger.id);
+    expect(c).toMatchObject({
+      name: "CPO-DEPOT-01",
+      connectionUrl: "wss://ocpp.example.test/42/CPO-DEPOT-01",
+      connectionBaseUrl: "wss://ocpp.example.test/42/",
+      username: "CPO-DEPOT-01",
+      // Already on the project address: nothing to move.
+      canMoveToProjectAddress: false,
+    });
+  });
+
+  it("offers the move to the project address only before the first connection", async () => {
+    const { d, api } = liveDeps();
+    const station = (o: Partial<Station>): Station => ({
+      id: 80,
+      location_id: 5,
+      online: false,
+      connectors: [{ id: 801, number: 1 }],
+      ...legacy("BY-NAME-1"),
+      ...o,
+    });
+    const offered = async () => {
+      const list = await loadChargers(d, technician);
+      return list.ok && list.chargers[0].canMoveToProjectAddress;
+    };
+    api.stations.push(station({}));
+    expect(await offered()).toBe(true);
+    // Any sign of a first connection ends the offer.
+    for (const o of [
+      { online: true },
+      { protocol: "ocpp1.6" },
+      { last_seen: new Date(T0).toISOString() },
+      { vendor: "V" },
+    ]) {
+      api.stations[0] = station(o);
+      expect(await offered()).toBe(false);
+      await expect(
+        moveToProjectAddress(d, technician, "station-80"),
+      ).rejects.toMatchObject({ code: "not_ready" });
+    }
+    // Refused here before any call: no PATCH was sent.
+    expect(api.calls.some((c) => c.method === "PATCH")).toBe(false);
+    // Already on the project address: not offered either.
+    api.stations[0] = station(projectAddress("BY-NAME-1"));
+    expect(await offered()).toBe(false);
+  });
+
+  it("moves a never-connected charger registered by name with a PATCH of charger_id", async () => {
+    const { d, api } = liveDeps();
+    api.state.override = (c) =>
+      c.method === "POST" &&
+      c.path.endsWith("/stations") &&
+      c.body?.charger_id !== undefined
+        ? {
+            status: 409,
+            body: { error: { code: "project_urls_disabled", message: "m" } },
+          }
+        : undefined;
+    const { charger } = await addCharger(d, technician, { ...ADD, site: "5" });
+    api.state.override = null;
+    const before = await loadChargers(d, technician);
+    expect(before.ok && before.chargers[0].canMoveToProjectAddress).toBe(true);
+    await expect(
+      moveToProjectAddress(d, viewer, charger.id),
+    ).rejects.toMatchObject({ code: "not_allowed" });
+
+    const r = await moveToProjectAddress(d, technician, charger.id);
+    const patch = api.calls.filter((c) => c.method === "PATCH");
+    expect(patch).toHaveLength(1);
+    expect(patch[0]).toMatchObject({
+      path: "/v1/tenants/42/stations/70",
+      key: `cpo-charger-${charger.id}-address-1`,
+      body: { charger_id: "CPO-DEPOT-01" },
+    });
+    // Only the identity moves: no new password is set (the old one moves with it).
+    expect(
+      api.calls.filter((c) => c.path.endsWith("/credentials")),
+    ).toHaveLength(1);
+    expect(r).toMatchObject({
+      password: null,
+      connectionUrl: "wss://ocpp.example.test/42/CPO-DEPOT-01",
+      connectionBaseUrl: "wss://ocpp.example.test/42/",
+      username: "CPO-DEPOT-01",
+    });
+    const [rec] = await d.store.list(OPERATOR);
+    expect(rec.connectionUrl).toBe("wss://ocpp.example.test/42/CPO-DEPOT-01");
+    const after = await loadChargers(d, technician);
+    expect(after.ok && after.chargers[0].canMoveToProjectAddress).toBe(false);
+  });
+
+  it.each([
+    ["project_urls_disabled", /Project addresses are turned off/],
+    ["station_connected", /already connected/],
+  ])("explains a move Ivora refuses with %s", async (code, message) => {
+    const { d, api } = liveDeps();
+    api.stations.push({
+      id: 80,
+      location_id: 5,
+      online: false,
+      connectors: [{ id: 801, number: 1 }],
+      ...legacy("BY-NAME-1"),
+    });
+    api.state.override = (c) =>
+      c.method === "PATCH"
+        ? { status: 409, body: { error: { code, message: "m" } } }
+        : undefined;
+    const e = await moveToProjectAddress(d, technician, "station-80").catch(
+      (x) => x,
+    );
+    expect(e).toBeInstanceOf(ChargerError);
+    expect(e.message).toMatch(message);
   });
 
   it("takes over a station added outside the kit for tests and stickers", async () => {

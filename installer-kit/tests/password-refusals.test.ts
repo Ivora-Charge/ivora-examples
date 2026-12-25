@@ -109,7 +109,8 @@ describe("refused password changes on a connected charger", () => {
         async createStation() {
           return {
             stationId: "7",
-            connectionUrl: "wss://x.invalid",
+            connectionUrl: "wss://x.invalid/u",
+            connectionBaseUrl: "wss://x.invalid/",
             username: "u",
           };
         },
@@ -151,7 +152,8 @@ describe("refused password changes on a connected charger", () => {
       async createStation() {
         return {
           stationId: "7",
-          connectionUrl: "wss://x.invalid",
+          connectionUrl: "wss://x.invalid/u",
+          connectionBaseUrl: "wss://x.invalid/",
           username: "u",
         };
       },

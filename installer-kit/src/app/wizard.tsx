@@ -23,11 +23,16 @@ import {
 import { formatKwh } from "@/lib/units";
 import { nextStep, type ErrorPath } from "@/lib/next-step";
 import { passwordGroups } from "@/lib/password-groups";
+import {
+  canMoveToProjectAddress,
+  MOVE_REASON,
+  PASSWORD_ONLY_LINE,
+} from "@/lib/address";
 
 const GENERIC_NOTES = `- Open the charger's installer app or web UI and find the OCPP / backend settings.
 - Set the protocol to OCPP 1.6J (JSON over WebSocket).
-- Central system URL: the connection URL above. If the charger has a separate "charge point ID" field, enter the base URL there without the last path segment and the connection name as the ID.
-- Security profile 1 (Basic authentication): user = connection name, password = the password above.
+- Central system URL: if the charger adds its own ID to the URL (it has a separate "charge point ID" field), enter the project address above and the charge point ID as the ID. Otherwise enter the full address.
+- Security profile 1 (Basic authentication): password = the password above. On the project address the password alone is enough; on the legacy address also set user = the charge point ID.
 - Save, reboot the charger, and come back to this page.`;
 const NOTES_KEY = "installer-kit:setup-notes";
 
@@ -41,6 +46,10 @@ type Created = {
   charger: Charger;
   password: string | null;
   passwordError?: ApiError;
+  /** Set when Ivora registered the charger by name (project addresses off). */
+  notice?: string;
+  /** An error from "Move to the project address". */
+  moveError?: ApiError;
   /** Set by the wizard when the error came from "Set a new password". */
   passwordErrorOnRotate?: boolean;
   qr: { url: string; password: string | null };
@@ -444,12 +453,35 @@ export default function Wizard({
           ) : (
             <Credentials
               created={created}
+              charger={charger}
               busy={busy}
               onHide={() =>
                 setCreated({
                   ...created,
                   password: null,
                   qr: { ...created.qr, password: null },
+                })
+              }
+              onMove={() =>
+                run(async () => {
+                  try {
+                    const c = await api<Created>(
+                      `/api/chargers/${created.charger.id}/address`,
+                      {},
+                    );
+                    // The password moved with it: keep showing it if still shown.
+                    setCreated({
+                      ...created,
+                      charger: c.charger,
+                      qr: { ...created.qr, url: c.qr.url },
+                      notice: undefined,
+                      moveError: undefined,
+                    });
+                    setCharger(c.charger);
+                  } catch (e) {
+                    if (!(e instanceof RequestError)) throw e;
+                    setCreated({ ...created, moveError: e.detail });
+                  }
                 })
               }
               onRotate={() =>
@@ -911,23 +943,49 @@ export default function Wizard({
 
 function Credentials({
   created,
+  charger,
   busy,
   onHide,
   onRotate,
+  onMove,
 }: {
   created: Created;
+  /** The latest refresh of the charger, for whether it has connected. */
+  charger?: Charger;
   busy: boolean;
   onHide: () => void;
   onRotate: () => void;
+  onMove: () => void;
 }) {
   const c = created.charger;
+  const latest = charger?.id === c.id ? charger : c;
   const [shown, setShown] = useState(false);
   return (
     <>
+      {created.notice && (
+        <p role="status" className="hint">
+          {created.notice}
+        </p>
+      )}
       <dl>
-        <dt>Connection URL</dt>
+        {c.connectionBaseUrl && (
+          <>
+            <dt>Address to enter (the charger adds its own ID)</dt>
+            <dd className="value">
+              <code className="url">{c.connectionBaseUrl}</code>
+              <Copy value={c.connectionBaseUrl} label="project address" />
+            </dd>
+          </>
+        )}
+        <dt>
+          {c.connectionBaseUrl
+            ? "Full address"
+            : "Connection URL (legacy address)"}
+        </dt>
         <dd className="value">
-          <code className="url">{c.connectionUrl}</code>
+          <code className="url" data-testid="connection-url">
+            {c.connectionUrl}
+          </code>
           <Copy value={c.connectionUrl} label="connection URL" />
         </dd>
         <dt>Charge point ID / user</dt>
@@ -975,6 +1033,29 @@ function Credentials({
           )}
         </dd>
       </dl>
+      <p className="muted">
+        {c.connectionBaseUrl
+          ? PASSWORD_ONLY_LINE
+          : "Legacy address: the charger must send the user as well as the password."}
+      </p>
+      {canMoveToProjectAddress({
+        ...c,
+        state: latest.state,
+        boot: latest.boot,
+      }) && (
+        <div className="hint">
+          <p>{MOVE_REASON}</p>
+          <button
+            type="button"
+            className="secondary"
+            disabled={busy}
+            onClick={onMove}
+          >
+            Move to the project address
+          </button>
+        </div>
+      )}
+      {created.moveError && <ErrorNote e={created.moveError} />}
       {created.passwordError && (
         <ErrorNote
           e={created.passwordError}

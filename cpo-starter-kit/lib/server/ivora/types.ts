@@ -65,9 +65,20 @@ export interface Station {
   /** Time of the charger's most recent OCPP message (heartbeats included). */
   last_seen?: string | null;
   external_reference?: string | null;
-  /** The OCPP WebSocket URL the charger connects to. */
+  /**
+   * The charger's own OCPP identity in its project, for a station registered with
+   * charger_id (on the project address); null for a station with a global name.
+   */
+  charger_id?: string | null;
+  /** The full OCPP WebSocket URL the charger connects to. */
   connection_url?: string | null;
-  /** The Basic authentication username the charger sends (its name). */
+  /**
+   * For a charger that appends its own ID: the project address to enter, such as
+   * wss://ocpp.ivoracharge.com/<project_id>/. Null for a station with a global name, or while
+   * the project's charger URLs are off.
+   */
+  connection_base_url?: string | null;
+  /** The Basic authentication username the charger sends: its charger_id, else name. */
   username?: string | null;
   connectors: Connector[];
   /** The station's own position, if set; else its location's applies. */
@@ -97,10 +108,32 @@ export interface Fault {
   cleared_at: string | null;
 }
 
-/** `POST /stations`. Registration does not connect hardware; set credentials next. */
-export interface StationInput {
-  /** Globally unique OCPP connection name: ^[a-zA-Z0-9][a-zA-Z0-9_-]{2,35}$. */
-  name: string;
+/**
+ * `POST /stations`, with exactly one of charger_id or name. Registration does not
+ * connect hardware; set credentials next.
+ */
+export type StationInput = StationInputBase &
+  (
+    | {
+        /**
+         * The charger's own OCPP identity, unique within the project: the station
+         * gets the project address. 409 project_urls_disabled where project
+         * addresses are off.
+         */
+        charger_id: string;
+        name?: never;
+      }
+    | {
+        /**
+         * Globally unique OCPP connection name (the legacy global address, which
+         * needs the username): only after 409 project_urls_disabled.
+         */
+        name: string;
+        charger_id?: never;
+      }
+  );
+
+interface StationInputBase {
   location_id: number;
   /** 1 to 8. */
   connectors: number;
@@ -112,6 +145,13 @@ export interface StationInput {
 export interface StationUpdate {
   /** Move the station to another location of this tenant. */
   location_id?: number;
+  /**
+   * Move a station registered by name to the project address, under this charger ID.
+   * Only while the charger has never connected (409 station_connected afterwards);
+   * a password set earlier moves with it. 409 project_urls_disabled where project
+   * addresses are off.
+   */
+  charger_id?: string;
 }
 
 /**

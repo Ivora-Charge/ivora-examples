@@ -186,14 +186,20 @@ describe("demo mode", () => {
     // Chargers: registering, passwords, commands and deletes are simulated.
     const st = await ivora.createStation(
       {
-        name: "DEMO-NEW-01",
+        charger_id: "DEMO-NEW-01",
         location_id: a.id,
         connectors: 1,
         external_reference: "cpo-charger-x",
       },
       idempotencyKey("charger", "x", "create"),
     );
-    expect(st.connection_url).toMatch(/^wss:\/\/ocpp\.demo\.example\//);
+    // The project address shape: a base to enter, and the full URL with the ID.
+    expect(st).toMatchObject({
+      charger_id: "DEMO-NEW-01",
+      connection_base_url: "wss://ocpp.demo.example/9000/",
+      connection_url: "wss://ocpp.demo.example/9000/DEMO-NEW-01",
+      username: "DEMO-NEW-01",
+    });
     const op = await ivora.setCredentials(
       st.id,
       "A".repeat(24),

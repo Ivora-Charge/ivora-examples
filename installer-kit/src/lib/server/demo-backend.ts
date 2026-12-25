@@ -1,6 +1,6 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import type { Backend, TransactionSnapshot } from "./backend";
+import type { Backend, StationAddress, TransactionSnapshot } from "./backend";
 import { HttpError } from "./errors";
 import {
   DEMO_BOOT,
@@ -22,6 +22,23 @@ const g = globalThis as unknown as {
   __installerKitDemo?: Map<string, DemoStation>;
 };
 const stations = () => (g.__installerKitDemo ??= new Map());
+
+/** A sample project ID: demo chargers never connect anywhere. */
+const DEMO_BASE_URL = "wss://ocpp.demo.invalid/9000/";
+
+/** The project address shape: the base to enter, and the full URL with the ID. */
+const demoProjectAddress = (chargerId: string): StationAddress => ({
+  connectionUrl: `${DEMO_BASE_URL}${encodeURIComponent(chargerId)}`,
+  connectionBaseUrl: DEMO_BASE_URL,
+  username: chargerId,
+});
+
+/** The legacy global address shape, which needs the username. */
+const demoLegacyAddress = (name: string): StationAddress => ({
+  connectionUrl: `wss://ocpp.demo.invalid/sp1/${encodeURIComponent(name)}`,
+  connectionBaseUrl: null,
+  username: name,
+});
 
 function station(id: string) {
   const s = stations().get(id);
@@ -59,7 +76,7 @@ export const demoBackend: Backend = {
     return `demo-loc-${randomUUID().slice(0, 8)}`;
   },
 
-  async createStation({ name, connectors }) {
+  async createStation({ chargerId, name, connectors }) {
     const stationId = `demo-${randomUUID().slice(0, 8)}`;
     stations().set(stationId, {
       createdAt: new Date().toISOString(),
@@ -68,9 +85,21 @@ export const demoBackend: Backend = {
     });
     return {
       stationId,
-      connectionUrl: `wss://ocpp.demo.invalid/ocpp16/${encodeURIComponent(name)}`,
-      username: name,
+      ...(chargerId !== undefined
+        ? demoProjectAddress(chargerId)
+        : demoLegacyAddress(name)),
     };
+  },
+
+  async moveToProjectAddress(stationId, chargerId) {
+    const s = station(stationId);
+    if (demoState(s.createdAt) !== "waiting")
+      throw new HttpError(
+        409,
+        "station_connected",
+        "The charger has already connected under its name.",
+      );
+    return demoProjectAddress(chargerId);
   },
 
   async setPassword(stationId) {
