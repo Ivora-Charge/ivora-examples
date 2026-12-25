@@ -859,6 +859,13 @@ export interface ListOptions {
   /** 1 to 100 (the API's maximum). */
   limit?: number;
   external_reference?: string;
+  /** Stations only: the exact OCPP connection name (Ivora's own name). */
+  name?: string;
+  /**
+   * Stations only: the per-project station with this charger_id (Ivora matches its
+   * name p<project id>-<charger_id> exactly). Not together with name.
+   */
+  charger_id?: string;
 }
 
 /**
