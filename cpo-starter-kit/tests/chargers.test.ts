@@ -125,12 +125,14 @@ function fakeIvora() {
       const q = new URL(`https://x${c.path}`).searchParams;
       const ref = q.get("external_reference");
       const name = q.get("name");
+      const chargerId = q.get("charger_id");
       return {
         body: {
           data: stations.filter(
             (x) =>
               (!ref || x.external_reference === ref) &&
-              (!name || x.name === name),
+              (!name || x.name === name) &&
+              (!chargerId || x.charger_id === chargerId),
           ),
           next_cursor: null,
         },
@@ -1079,7 +1081,7 @@ describe("chargers (live API mocked)", () => {
     expect(r.charger.stationId).toBe(70);
   });
 
-  it("adopts the station of an earlier by-name create on external_reference_taken", async () => {
+  it("adopts an earlier by-name station found by its reference before the new key", async () => {
     const { d, api } = liveDeps();
     const id = await d.store.create(technician, {
       name: "CPO-DEPOT-01",
@@ -1168,6 +1170,48 @@ describe("chargers (live API mocked)", () => {
       connectionBaseUrl: null,
       notice: ADOPTED_LEGACY_NOTICE,
     });
+  });
+
+  it("adopts an unreferenced charger_id station at the record's site, before the new key", async () => {
+    const { d, api } = liveDeps();
+    const id = await pendingRecord(d);
+    // An earlier create-cid answered 503 outcome_unknown, but Ivora committed it
+    // without recording its reference: named p42-<charger ID>.
+    api.stations.push({
+      id: 86,
+      location_id: 5,
+      online: false,
+      external_reference: null,
+      connectors: [{ id: 861, number: 1 }],
+      ...projectAddress("CPO-DEPOT-01"),
+    });
+    const r = await finishAdding(d, technician, id);
+    expect(stationPosts(api)).toHaveLength(0);
+    expect(
+      api.calls.some((c) => c.path.includes("charger_id=CPO-DEPOT-01")),
+    ).toBe(true);
+    expect(r.charger).toMatchObject({ stationId: 86, removedAt: null });
+    expect(r).toMatchObject({
+      connectionBaseUrl: "wss://ocpp.example.test/42/",
+      username: "CPO-DEPOT-01",
+      notice: null,
+    });
+  });
+
+  it("does not adopt a charger_id station at another site", async () => {
+    const { d, api } = liveDeps();
+    const id = await pendingRecord(d);
+    api.stations.push({
+      id: 87,
+      location_id: 6,
+      online: false,
+      external_reference: null,
+      connectors: [{ id: 871, number: 1 }],
+      ...projectAddress("CPO-DEPOT-01"),
+    });
+    await finishAdding(d, technician, id).catch(() => null);
+    expect(stationPosts(api)).toHaveLength(1);
+    expect(stationPosts(api)[0].key).toBe(`cpo-charger-${id}-create-cid`);
   });
 
   it.each([

@@ -473,9 +473,11 @@ async function registerStation(
 
 /**
  * The station an earlier create for this record made, if Ivora has one: first by our
- * external_reference, then by the record's name (an earlier by-name create that
- * Ivora committed without recording its reference). A station found by name is
- * adopted only if it is this record's: our external_reference, or no reference at
+ * external_reference, then by the record's name (an earlier by-name create), then by
+ * its charger_id (an earlier charger_id create, named p<project id>-<charger_id>).
+ * Ivora can commit a create whose reference it never recorded (503 outcome_unknown),
+ * so the last two find what the first cannot. A station found by name or charger_id
+ * is adopted only if it is this record's: our external_reference, or no reference at
  * all and at this record's location.
  */
 export async function findEarlierStation(
@@ -488,15 +490,20 @@ export async function findEarlierStation(
     limit: 1,
   });
   if (byRef?.external_reference === ref) return byRef;
+  const ours = (s: Station | undefined): s is Station =>
+    Boolean(
+      s &&
+      (s.external_reference === ref ||
+        (!s.external_reference && s.location_id === r.locationId)),
+    );
   const [byName] = await d.ivora.listStations({ name: r.name, limit: 1 });
-  if (
-    byName &&
-    byName.name === r.name &&
-    (byName.external_reference === ref ||
-      (!byName.external_reference && byName.location_id === r.locationId))
-  ) {
-    return byName;
-  }
+  if (byName?.name === r.name && ours(byName)) return byName;
+  const [byChargerId] = await d.ivora.listStations({
+    charger_id: r.name,
+    limit: 1,
+  });
+  if (byChargerId?.charger_id === r.name && ours(byChargerId))
+    return byChargerId;
   return null;
 }
 

@@ -767,6 +767,11 @@ export interface ListOptions {
   external_reference?: string;
   /** Stations only: the exact OCPP connection name (Ivora's own name). */
   name?: string;
+  /**
+   * Stations only: the per-project station with this charger_id (Ivora matches its
+   * name p<project id>-<charger_id> exactly). Not together with name.
+   */
+  charger_id?: string;
 }
 
 /**

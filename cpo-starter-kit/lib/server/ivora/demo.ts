@@ -967,6 +967,9 @@ export function createDemoClient(
     async listStations(o = {}) {
       return byReference(await stations(), o.external_reference)
         .filter((s) => o.name === undefined || s.name === o.name)
+        .filter(
+          (s) => o.charger_id === undefined || s.charger_id === o.charger_id,
+        )
         .slice(0, o.limit ?? 100);
     },
     getStation: station,

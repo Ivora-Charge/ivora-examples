@@ -275,6 +275,7 @@ export function createLiveClient(o: LiveOptions): IvoraClient {
       limit: o.limit ?? 100,
       external_reference: o.external_reference,
       name: o.name,
+      charger_id: o.charger_id,
     });
 
   /**
