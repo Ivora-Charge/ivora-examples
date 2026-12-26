@@ -22,6 +22,7 @@ import {
   startTestAction,
   stopTestAction,
 } from "../actions";
+import { MOVE_README_URL, PASSWORD_ONLY_LINE } from "../address";
 import { ChargerAction, Confirm } from "../forms";
 import { Check, StatusPill } from "../status";
 
@@ -99,11 +100,42 @@ export default async function Page({
             <dt>Site</dt>
             <dd>{c.siteName ?? "None"}</dd>
           </div>
+          {c.connectionBaseUrl && (
+            <div>
+              <dt>Address to enter (the charger adds its own ID)</dt>
+              <dd>
+                <code>{c.connectionBaseUrl}</code>
+              </dd>
+            </div>
+          )}
           {c.connectionUrl && (
             <div>
-              <dt>OCPP connection URL</dt>
+              <dt>
+                {c.connectionBaseUrl ? "Full address" : "OCPP connection URL"}
+              </dt>
               <dd>
                 <code>{c.connectionUrl}</code>
+                {!c.connectionBaseUrl && c.stationId !== null && !c.missing && (
+                  <>
+                    <span className="muted"> (legacy address)</span>
+                    <br />
+                    <span className="muted">
+                      The charger must send the username as well as the
+                      password.{" "}
+                      <a href={MOVE_README_URL}>
+                        Moving a charger that has never connected
+                      </a>
+                    </span>
+                  </>
+                )}
+              </dd>
+            </div>
+          )}
+          {c.username && (
+            <div>
+              <dt>Username (charge point ID)</dt>
+              <dd>
+                <code>{c.username}</code>
               </dd>
             </div>
           )}
@@ -113,6 +145,12 @@ export default async function Page({
               {c.passwordSet
                 ? "Set by the kit (not shown again)"
                 : "Not set by the kit"}
+              {c.connectionBaseUrl && (
+                <>
+                  <br />
+                  <span className="muted">{PASSWORD_ONLY_LINE}</span>
+                </>
+              )}
             </dd>
           </div>
           <div>

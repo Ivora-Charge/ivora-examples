@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "./ivora/station-name";
 import { describeError, getIvora, IvoraError } from "./ivora";
 import { getLive, isFreeSession, isStaffSession, running } from "./live";
 import { asTransaction, syncActiveSessions } from "./live/active";
@@ -75,7 +76,7 @@ export async function loadOverview(
           .length,
         stations: stations.map((s) => ({
           id: s.id,
-          name: s.name,
+          name: stationName(s),
           online: s.online,
           connectors: s.connectors.length,
         })),

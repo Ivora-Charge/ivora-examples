@@ -8,6 +8,7 @@ import { HttpError, IvoraError } from "./errors";
 import { publicError, type PublicError } from "./http";
 import { IvoraClient, liveBackend } from "./ivora";
 import { db } from "./store";
+import { LEGACY_ADDRESS_NOTICE } from "../address";
 import { newStickerCode } from "../codes";
 import { firstDisplay, generatePassword, maskSecret } from "../credentials";
 import { mapEvent } from "../status";
@@ -111,7 +112,54 @@ export type AddChargerResult = {
   /** Shown once; null if Ivora could not confirm it. */
   password: string | null;
   passwordError?: PublicError;
+  /** Something the installer must know, for example that Ivora registered it by name. */
+  notice?: string;
 };
+
+/**
+ * Ivora's own error code when project addresses (per-project charger URLs) are off
+ * for the project. It is the only answer on which the kit registers by name instead.
+ */
+export const PROJECT_URLS_DISABLED = "project_urls_disabled";
+
+/**
+ * Registers the station with charger_id, so it gets the project address (which takes
+ * a password alone). Only when Ivora answers with its own code that project addresses
+ * are off does it register by name (the legacy address, which needs the username),
+ * with a key of its own; any other refusal goes back unchanged. Never a guess.
+ */
+async function registerStation(
+  b: Backend,
+  id: string,
+  input: { name: string; locationId: string; connectors: number },
+) {
+  const base = {
+    reference: `installer-kit:charger:${id}`,
+    locationId: input.locationId,
+    connectors: input.connectors,
+  };
+  try {
+    return {
+      ...(await b.createStation({
+        ...base,
+        key: `${id}:station`,
+        chargerId: input.name,
+      })),
+      byName: false,
+    };
+  } catch (e) {
+    if (!(e instanceof IvoraError && e.code === PROJECT_URLS_DISABLED)) throw e;
+    console.error("[installer-kit] project addresses off", e.code);
+  }
+  return {
+    ...(await b.createStation({
+      ...base,
+      key: `${id}:station-by-name`,
+      name: input.name,
+    })),
+    byName: true,
+  };
+}
 
 export async function addCharger(raw: unknown): Promise<AddChargerResult> {
   const input = chargerInput.parse(raw);
@@ -120,9 +168,7 @@ export async function addCharger(raw: unknown): Promise<AddChargerResult> {
     throw new HttpError(404, "not_found", "Pick or create a site first.");
   const b = backend();
   const id = randomUUID();
-  const station = await b.createStation({
-    key: `${id}:station`,
-    reference: `installer-kit:charger:${id}`,
+  const station = await registerStation(b, id, {
     name: input.name,
     locationId: site.locationId,
     connectors: input.connectors,
@@ -131,9 +177,11 @@ export async function addCharger(raw: unknown): Promise<AddChargerResult> {
   const c: Charger = {
     id,
     siteId: site.id,
-    name: input.name,
+    // The charger ID (or the name it was registered by), never Ivora's p<project>- name.
+    name: station.name,
     stationId: station.stationId,
     connectionUrl: station.connectionUrl,
+    connectionBaseUrl: station.connectionBaseUrl,
     username: station.username,
     createdAt: now,
     demo: b.demo,
@@ -145,10 +193,16 @@ export async function addCharger(raw: unknown): Promise<AddChargerResult> {
     seq: { credentials: 0, test: 0, config: 0 },
   };
   db().chargers.set(id, c);
+  const notice = station.byName ? { notice: LEGACY_ADDRESS_NOTICE } : {};
   try {
-    return { charger: c, password: await newPassword(c) };
+    return { charger: c, password: await newPassword(c), ...notice };
   } catch (e) {
-    return { charger: c, password: null, passwordError: publicError(e).body };
+    return {
+      charger: c,
+      password: null,
+      passwordError: publicError(e).body,
+      ...notice,
+    };
   }
 }
 

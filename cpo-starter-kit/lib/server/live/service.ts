@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "../ivora/station-name";
 import { randomInt } from "node:crypto";
 import { z } from "zod";
 import { atLeast } from "@/lib/roles";
@@ -313,7 +314,7 @@ function sessionView(
   return {
     id: t.id,
     stationId: t.station_id ?? 0,
-    stationName: s?.name ?? `Station ${t.station_id ?? "?"}`,
+    stationName: s ? stationName(s) : `Station ${t.station_id ?? "?"}`,
     connectorId: t.connector_id,
     connectorNumber: t.connector_number ?? c?.number ?? null,
     idToken: t.id_token ?? null,
@@ -340,7 +341,7 @@ function stationView(s: Station, sessions: SessionView[]): StationView {
     faults.length > 0 || s.connectors.some((c) => c.status === "Faulted");
   return {
     id: s.id,
-    name: s.name,
+    name: stationName(s),
     siteId: s.location_id ?? null,
     state: !s.online ? "offline" : faulted ? "faulted" : "online",
     online: s.online,
@@ -356,7 +357,7 @@ function faultView(f: Fault, s: Station | undefined): FaultView {
   return {
     id: f.id,
     stationId: f.station_id,
-    stationName: s?.name ?? `Station ${f.station_id}`,
+    stationName: s ? stationName(s) : `Station ${f.station_id}`,
     connectorNumber:
       s?.connectors.find((c) => c.id === f.connector_id)?.number ?? null,
     open: f.open,
@@ -435,7 +436,7 @@ function commandView(
   const s = stations.get(c.stationId);
   return {
     ...c,
-    stationName: s?.name ?? `Station ${c.stationId}`,
+    stationName: s ? stationName(s) : `Station ${c.stationId}`,
     connectorNumber:
       s?.connectors.find((x) => x.id === c.connectorId)?.number ?? null,
     observed: observe(c, s, txs, now, staffToken),

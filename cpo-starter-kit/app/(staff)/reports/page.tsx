@@ -67,7 +67,7 @@ async function Content({ searchParams }: { searchParams: SearchParams }) {
   const c = r.context;
   const q = c.query;
   const [stats, sessions, stripe] = await Promise.all([
-    loadStats(d.ivora, q),
+    loadStats(d.ivora, q, c.places),
     loadSessions(d, reportFilter(me, q), q.page, c.places),
     loadStripe(getOnboarding()),
   ]);

@@ -1,8 +1,9 @@
 import "server-only";
 import { z } from "zod";
-import type { Backend, TransactionSnapshot } from "./backend";
+import type { Backend, StationAddress, TransactionSnapshot } from "./backend";
 import type { LiveConfig } from "./config";
 import { HttpError, IvoraError } from "./errors";
+import { stationName } from "../station-name";
 import { stationState } from "../status";
 import { kwhTextToWh } from "../units";
 import type { ConfigKey } from "../types";
@@ -19,7 +20,9 @@ const stationSchema = z.object({
   vendor: nullableString,
   model: nullableString,
   last_seen: nullableString,
+  charger_id: nullableString,
   connection_url: z.string(),
+  connection_base_url: nullableString,
   username: nullableString,
   connectors: z.array(
     z.object({
@@ -241,6 +244,15 @@ function retryAfter(response: Response): number | null {
   return Number(value);
 }
 
+function addressOf(s: z.infer<typeof stationSchema>): StationAddress {
+  return {
+    name: stationName(s),
+    connectionUrl: s.connection_url,
+    connectionBaseUrl: s.connection_base_url ?? null,
+    username: s.username ?? s.charger_id ?? s.name,
+  };
+}
+
 function chargerStatus(op: Operation) {
   const status = op.result?.charger_status;
   return typeof status === "string" ? status : null;
@@ -306,23 +318,22 @@ export function liveBackend(client: IvoraClient): Backend {
       return String(location.id);
     },
 
-    async createStation({ key, reference, name, locationId, connectors }) {
+    async createStation({ key, reference, locationId, connectors, ...id }) {
       const station = await client.create(
         "stations",
         stationSchema,
         {
-          name,
+          // Exactly one of them: charger_id (the project address) or name.
+          ...(id.chargerId !== undefined
+            ? { charger_id: id.chargerId }
+            : { name: id.name }),
           location_id: Number(locationId),
           connectors,
           external_reference: reference,
         },
         key,
       );
-      return {
-        stationId: String(station.id),
-        connectionUrl: station.connection_url,
-        username: station.username ?? station.name,
-      };
+      return { stationId: String(station.id), ...addressOf(station) };
     },
 
     async setPassword(stationId, password, key) {

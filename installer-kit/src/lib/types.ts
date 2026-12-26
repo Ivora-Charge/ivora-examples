@@ -78,11 +78,17 @@ export type ConfigReadback = {
 export type Charger = {
   id: string;
   siteId: string;
-  /** OCPP connection name registered with Ivora. */
+  /** The charger's own ID (its OCPP identity), as entered in the wizard. */
   name: string;
   stationId: string;
+  /** The full OCPP URL the charger connects to. */
   connectionUrl: string;
-  /** Basic auth username the charger sends (its connection name). */
+  /**
+   * The project address to enter on a charger that appends its own ID (Ivora's
+   * connection_base_url); null on the legacy address.
+   */
+  connectionBaseUrl?: string | null;
+  /** Basic auth username the charger sends: its charger ID, else its name. */
   username: string;
   createdAt: string;
   demo: boolean;

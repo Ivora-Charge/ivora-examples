@@ -48,11 +48,13 @@ function refresh(key?: string) {
 function withSecret(r: AddResult, ok: string): ActionState {
   return {
     ok,
+    warning: r.notice ?? undefined,
     secret:
       r.password && r.connectionUrl
         ? {
             password: r.password,
             connectionUrl: r.connectionUrl,
+            connectionBaseUrl: r.connectionBaseUrl,
             username: r.username ?? r.charger.name,
           }
         : undefined,
