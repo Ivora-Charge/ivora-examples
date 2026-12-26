@@ -26,8 +26,9 @@ export function hostStore(): HostStore {
 export async function getHosts(): Promise<HostDeps> {
   const store = hostStore();
   // Imported here: the module switches read the signed-in user (and, live, Supabase).
-  const { moduleOn } = await import("../modules");
-  const siteKeys = await moduleOn("network");
+  // Site keys are written only while Site hosts is on and its notice was acknowledged.
+  const { currentModules, siteKeysAllowed } = await import("../modules");
+  const siteKeys = siteKeysAllowed(await currentModules());
   if (store.mode === "demo")
     return { store, ivora: getIvora(), deleteLogin: null, siteKeys };
   // Imported here so demo mode never loads the Supabase Auth admin client.

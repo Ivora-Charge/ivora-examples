@@ -13,6 +13,17 @@ export interface ModuleRow {
   updatedAt: string;
 }
 
+/**
+ * An owner's or manager's acknowledgement of a module's notice (its "Writes to Ivora"
+ * and "Limits"), kept per operator: who and when. The first one is kept.
+ */
+export interface ModuleNotice {
+  module: ModuleKey;
+  /** Null when that user's login was deleted since. */
+  acknowledgedBy: string | null;
+  acknowledgedAt: string;
+}
+
 /** A change the owner can act on. The message is safe to show. */
 export class ModuleError extends Error {
   constructor(
@@ -26,6 +37,11 @@ export class ModuleError extends Error {
 
 export const modulesNotAllowed = () =>
   new ModuleError("not_allowed", "Only an owner can change modules.");
+export const noticeNotAllowed = () =>
+  new ModuleError(
+    "not_allowed",
+    "Only an owner or a manager can acknowledge this notice.",
+  );
 export const modulesStale = () =>
   new ModuleError(
     "stale",
@@ -35,7 +51,8 @@ export const modulesStale = () =>
 /**
  * Where the switches are kept. The Supabase store reads and writes with the service
  * role (the table has no grant for the browser roles), and writes through
- * cpo_set_module, which checks the actor is still an owner in the same statement. The
+ * cpo_set_module, which checks the actor is still an owner in the same statement, and
+ * cpo_acknowledge_module, which checks an owner or manager the same way. The
  * demo store keeps them in the visitor's cookie and sends nothing anywhere.
  */
 export interface ModuleStore {
@@ -54,4 +71,11 @@ export interface ModuleStore {
     enabled: boolean | null,
     expectedRev: number,
   ): Promise<void>;
+  /** The operator's acknowledged notices (see NOTICE_MODULES). */
+  notices(operatorId: string): Promise<ModuleNotice[]>;
+  /**
+   * Records that the actor (an owner or manager of their operator) acknowledged the
+   * module's notice. Keeps an earlier acknowledgement as it is.
+   */
+  acknowledge(actor: Staff, key: ModuleKey): Promise<void>;
 }

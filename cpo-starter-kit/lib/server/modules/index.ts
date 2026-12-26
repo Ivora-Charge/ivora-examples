@@ -2,9 +2,11 @@ import "server-only";
 import { cache } from "react";
 import { notFound } from "next/navigation";
 import {
+  hasNotice,
   isModuleKey,
   moduleDef,
   ownState,
+  pendingNotices,
   resolveSwitches,
   type ModuleKey,
   type StoredSwitches,
@@ -16,18 +18,24 @@ import { config, isDemo } from "../env";
 import { serviceClient } from "../supabase";
 import type { Staff } from "../team/types";
 import { createDemoModuleStore } from "./demo";
-import { cookieDemoModules } from "./demo-cookie";
+import { cookieDemoModules, cookieDemoNotices } from "./demo-cookie";
 import { createSupabaseModuleStore } from "./supabase";
-import { ModuleError, type ModuleRow, type ModuleStore } from "./types";
+import {
+  ModuleError,
+  noticeNotAllowed,
+  type ModuleNotice,
+  type ModuleRow,
+  type ModuleStore,
+} from "./types";
 
 export { resetDemoModules } from "./demo-cookie";
 export { ModuleError } from "./types";
-export type { ModuleRow, ModuleStore } from "./types";
+export type { ModuleNotice, ModuleRow, ModuleStore } from "./types";
 
 /** The one place that picks the module store: the visitor's cookie in demo mode. */
 export function getModules(): ModuleStore {
   return isDemo()
-    ? createDemoModuleStore(cookieDemoModules())
+    ? createDemoModuleStore(cookieDemoModules(), cookieDemoNotices())
     : createSupabaseModuleStore();
 }
 
@@ -41,6 +49,13 @@ export interface ModulesView {
   warnings: string[];
   /** The stored switches could not be read (migration not run?); the environment decides. */
   unreadable: boolean;
+  /** The operator's acknowledged module notices. */
+  notices: ModuleNotice[];
+  /**
+   * Modules that are on but whose notice nobody acknowledged yet (pendingNotices):
+   * staff see a banner, and the module writes nothing to Ivora until it is.
+   */
+  pending: ModuleKey[];
 }
 
 /**
@@ -56,23 +71,56 @@ export async function modulesView(
 ): Promise<ModulesView> {
   const { defaults, warnings } = config.moduleDefaults;
   let rows: ModuleRow[] = [];
+  let notices: ModuleNotice[] = [];
   let unreadable = false;
   if (operatorId)
-    try {
-      rows = await store.rows(operatorId);
-    } catch (e) {
-      unreadable = true;
-      console.error("cpo-starter-kit: module switches unreadable:", {
-        error: e instanceof Error ? e.name : "error",
-      });
-    }
+    await Promise.all([
+      store.rows(operatorId).then(
+        (r) => {
+          rows = r;
+        },
+        (e) => {
+          unreadable = true;
+          console.error("cpo-starter-kit: module switches unreadable:", {
+            error: e instanceof Error ? e.name : "error",
+          });
+        },
+      ),
+      // Unreadable notices count as not acknowledged: the banner shows and nothing is
+      // written to Ivora, never the other way round.
+      store.notices(operatorId).then(
+        (n) => {
+          notices = n;
+        },
+        (e) => {
+          console.error("cpo-starter-kit: module notices unreadable:", {
+            error: e instanceof Error ? e.name : "error",
+          });
+        },
+      ),
+    ]);
+  const switches = resolveSwitches(storedOf(rows), defaults);
   return {
-    switches: resolveSwitches(storedOf(rows), defaults),
+    switches,
     rows,
     warnings,
     unreadable,
+    notices,
+    pending: pendingNotices(
+      switches,
+      notices.map((n) => n.module),
+    ),
   };
 }
+
+/**
+ * Whether the kit may write site keys to the operator's Ivora locations: Site hosts is
+ * on and its notice was acknowledged (on the Modules page when an owner turned it on,
+ * or from the banner). Otherwise assignSite writes none and writeSiteKeys refuses, as
+ * while the module is off. Host users' access does not depend on it.
+ */
+export const siteKeysAllowed = (v: ModulesView): boolean =>
+  v.switches.network && !v.pending.includes("network");
 
 /** The signed-in user's resolved switches, once per request. */
 export const currentModules = cache(async (): Promise<ModulesView> =>
@@ -107,6 +155,29 @@ export async function moduleOnForSweep(key: ModuleKey): Promise<boolean> {
   if (!ids.length) return resolveSwitches({}, defaults)[key];
   return ids.some(
     (id) => resolveSwitches(storedOf(all.get(id) ?? []), defaults)[key],
+  );
+}
+
+/**
+ * An owner or manager acknowledges a module's notice ("Writes to Ivora" and "Limits"),
+ * from the banner. Checked here and again by the database function in the same
+ * statement as the write. The log line has the actor's user ID and the module, never
+ * an email.
+ */
+export async function acknowledgeModule(
+  store: ModuleStore,
+  actor: Staff,
+  module: unknown,
+): Promise<void> {
+  if (actor.role === "host" || actor.host || !atLeast(actor.role, "manager"))
+    throw noticeNotAllowed();
+  if (!isModuleKey(module) || !hasNotice(module))
+    throw new ModuleError("invalid", "That module has no notice.");
+  await store.acknowledge(actor, module);
+  console.info(
+    "cpo-starter-kit: module notice acknowledged:",
+    actor.userId,
+    module,
   );
 }
 
@@ -152,6 +223,11 @@ export async function setModule(
   const rev = Number(input.rev);
   if (!Number.isInteger(rev) || rev < 0)
     throw new ModuleError("stale", "Reload the page and try again.");
+  // The tick box is the acknowledgement of its notice: recorded first, so a module
+  // turned on here never shows the banner. An acknowledgement left by a refused switch
+  // is harmless: the owner did read the notice.
+  if (input.enabled === true && hasNotice(input.module))
+    await store.acknowledge(actor, input.module);
   await store.set(actor, input.module, input.enabled, rev);
   console.info(
     "cpo-starter-kit: module switch:",
