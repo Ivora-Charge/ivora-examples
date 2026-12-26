@@ -147,9 +147,13 @@ describe("demo mode end to end", () => {
     const password: string = created.password;
     expect(password).toMatch(PASSWORD_PATTERN);
     expect(created.qr.url).toContain("<svg");
-    expect(created.charger.connectionUrl).toBe(
-      "wss://ocpp.demo.invalid/ocpp16/ik-demo-1",
-    );
+    // Registered with charger_id: the project address shape.
+    expect(created.charger).toMatchObject({
+      connectionUrl: "wss://ocpp.demo.invalid/9000/ik-demo-1",
+      connectionBaseUrl: "wss://ocpp.demo.invalid/9000/",
+      username: "ik-demo-1",
+      registeredByName: false,
+    });
     const id: string = created.charger.id;
 
     // Waiting, then booted a few seconds later.

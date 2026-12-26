@@ -121,7 +121,11 @@ describe("demo mode", () => {
 
     const stations = await ivora.listStations();
     expect(stations.length).toBeGreaterThan(0);
-    expect(stations.every((s) => s.name.startsWith("DEMO-"))).toBe(true);
+    // Like the API: a station on the project address is named p<project id>-<charger_id>.
+    expect(stations.every((s) => s.charger_id?.startsWith("DEMO-"))).toBe(true);
+    expect(stations.every((s) => s.name === `p9000-${s.charger_id}`)).toBe(
+      true,
+    );
     expect((await ivora.getStation(stations[0].id)).id).toBe(stations[0].id);
     await expect(ivora.getStation(1)).rejects.toMatchObject({
       code: "station_not_found",
@@ -193,14 +197,20 @@ describe("demo mode", () => {
     // Chargers: registering, passwords, commands and deletes are simulated.
     const st = await ivora.createStation(
       {
-        name: "DEMO-NEW-01",
+        charger_id: "DEMO-NEW-01",
         location_id: a.id,
         connectors: 1,
         external_reference: "cpo-charger-x",
       },
       idempotencyKey("charger", "x", "create"),
     );
-    expect(st.connection_url).toMatch(/^wss:\/\/ocpp\.demo\.example\//);
+    // The project address shape: a base to enter, and the full URL with the ID.
+    expect(st).toMatchObject({
+      charger_id: "DEMO-NEW-01",
+      connection_base_url: "wss://ocpp.demo.example/9000/",
+      connection_url: "wss://ocpp.demo.example/9000/DEMO-NEW-01",
+      username: "DEMO-NEW-01",
+    });
     const op = await ivora.setCredentials(
       st.id,
       "A".repeat(24),

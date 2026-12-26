@@ -17,12 +17,14 @@ import {
   connectionTestAction,
   editChargerAction,
   finishAddingAction,
+  moveToProjectAddressAction,
   prepareStickersAction,
   removeChargerAction,
   resetPasswordAction,
   startTestAction,
   stopTestAction,
 } from "../actions";
+import { MOVE_REASON } from "../address";
 import { ChargerAction, Confirm } from "../forms";
 import { Check, StatusPill, When } from "../status";
 import { companyZone } from "../zone";
@@ -278,6 +280,19 @@ function ConfigurationPanel({
           </div>
         </ChargerAction>
       </section>
+      {c.canMoveToProjectAddress && (
+        <section className="card" aria-labelledby="address-heading">
+          <h2 id="address-heading">Move to the project address</h2>
+          <p className="muted">{MOVE_REASON}</p>
+          <ChargerAction
+            action={moveToProjectAddressAction}
+            chargerKey={c.key}
+            label="Move to the project address"
+            pendingLabel="Moving…"
+            variant="secondary"
+          />
+        </section>
+      )}
       <section className="card" aria-labelledby="password-heading">
         <h2 id="password-heading">Charger password</h2>
         <p className="muted">

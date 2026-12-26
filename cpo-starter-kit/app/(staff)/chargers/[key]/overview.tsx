@@ -1,6 +1,7 @@
 import type { ChargerView } from "@/lib/server/chargers";
 import { Chip } from "@/app/ui/status-chip";
 import { connectorChip } from "@/lib/status-chips";
+import { PASSWORD_ONLY_LINE } from "../address";
 import { When } from "../status";
 
 /**
@@ -78,17 +79,40 @@ export function ConnectionCard({ c }: { c: ChargerView }) {
     <section className="card" aria-labelledby="connection-heading">
       <h2 id="connection-heading">Connection</h2>
       <dl className="facts">
-        <div>
-          <dt>Connection name</dt>
-          <dd>
-            <code>{c.name}</code>
-          </dd>
-        </div>
+        {c.name !== c.username && (
+          <div>
+            <dt>Connection name</dt>
+            <dd>
+              <code>{c.name}</code>
+            </dd>
+          </div>
+        )}
+        {c.connectionBaseUrl && (
+          <div>
+            <dt>Address to enter (the charger adds its own ID)</dt>
+            <dd>
+              <code>{c.connectionBaseUrl}</code>
+            </dd>
+          </div>
+        )}
         {c.connectionUrl && (
           <div>
-            <dt>OCPP connection URL</dt>
+            <dt>
+              {c.connectionBaseUrl ? "Full address" : "OCPP connection URL"}
+            </dt>
             <dd>
               <code>{c.connectionUrl}</code>
+              {!c.connectionBaseUrl && (
+                <span className="muted"> (legacy address)</span>
+              )}
+            </dd>
+          </div>
+        )}
+        {c.username && (
+          <div>
+            <dt>Username (charge point ID)</dt>
+            <dd>
+              <code>{c.username}</code>
             </dd>
           </div>
         )}
@@ -98,6 +122,12 @@ export function ConnectionCard({ c }: { c: ChargerView }) {
             {c.passwordSet
               ? "Set by the kit (not shown again)"
               : "Not set by the kit"}
+            {c.connectionBaseUrl && (
+              <>
+                <br />
+                <span className="muted">{PASSWORD_ONLY_LINE}</span>
+              </>
+            )}
           </dd>
         </div>
         <div>

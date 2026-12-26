@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "./ivora/station-name";
 import { describeError, getIvora, IvoraError } from "./ivora";
 import { narrow } from "./scope";
 import type { Staff } from "./team/types";
@@ -80,7 +81,7 @@ export async function loadOverview(viewer: Staff): Promise<OverviewResult> {
           .length,
         stations: stations.map((s) => ({
           id: s.id,
-          name: s.name,
+          name: stationName(s),
           online: s.online,
           connectors: s.connectors.length,
         })),

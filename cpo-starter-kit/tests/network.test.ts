@@ -7,6 +7,7 @@ import {
 } from "@/lib/server/hosts/demo";
 import type { HostRecord, HostStore } from "@/lib/server/hosts/types";
 import { getIvora, resetIvoraForTests } from "@/lib/server/ivora";
+import { stationName } from "@/lib/server/ivora/station-name";
 import {
   createDemoNetworkStore,
   demoAccountId,
@@ -381,9 +382,10 @@ describe("statements", () => {
       (x) =>
         typeof x.location_id === "number" &&
         own.has(x.location_id) &&
-        named.has(x.name),
+        named.has(stationName(x)),
     )!;
-    // The charger is now at host B's site, under another name.
+    // The charger is now at host B's site, under another name (its charger ID, which
+    // is what pages show, and Ivora's p<project id>-<charger_id> name with it).
     const ivora = new Proxy(d.ivora, {
       get(target, prop, receiver) {
         if (prop === "listAllStations")
@@ -391,7 +393,12 @@ describe("statements", () => {
             ...all,
             data: all.data.map((x) =>
               x.id === gone.id
-                ? { ...x, name: "NEW-NAME-AT-B", location_id: other }
+                ? {
+                    ...x,
+                    name: "p9000-NEW-NAME-AT-B",
+                    charger_id: "NEW-NAME-AT-B",
+                    location_id: other,
+                  }
                 : x,
             ),
           });

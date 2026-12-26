@@ -1,4 +1,5 @@
 import "server-only";
+import { stationName } from "../ivora/station-name";
 import { formatMinor } from "@/lib/money";
 import { isHostId } from "@/lib/hosts";
 import {
@@ -458,7 +459,7 @@ export async function loadStatement(
   const sessions: StatementSession[] = rows.map(({ checkout: c, terms }) => {
     const st = byStation.get(c.stationId);
     return statementSession(c, terms, {
-      chargerName: st?.name ?? `Charger ${c.stationId}`,
+      chargerName: st ? stationName(st) : `Charger ${c.stationId}`,
       siteName:
         st && typeof st.location_id === "number"
           ? (siteNames.get(st.location_id) ?? null)
