@@ -204,7 +204,7 @@ export function siteSavedText(
     case "ok":
       return "Site saved. Its key is on the Ivora location, so the host's users see what starts there from now on.";
     case "missing":
-      return "Site assigned, but its key is not on the Ivora location, so the host's users see no sessions, bills, commands or checkouts there yet. Turn on Site hosts in Settings → Modules if it is off, then write the missing site keys on this page.";
+      return "Site assigned, but its key is not on the Ivora location, so the host's users see no sessions, bills, commands or checkouts there yet. Turn on Site hosts in Settings → Modules if it is off (or acknowledge its notice if it is on), then write the missing site keys on this page.";
     case "conflict":
       return "Site assigned, but its Ivora location carries a different site key (cpo_site_id), which was left as it is. The host's users see nothing of this site until that is resolved in Ivora.";
   }

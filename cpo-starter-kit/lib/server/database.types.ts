@@ -545,6 +545,18 @@ export type Database = {
         Update: { [_ in never]: never };
         Relationships: [];
       };
+      cpo_module_notices: {
+        Row: {
+          operator_id: string;
+          module: string;
+          acknowledged_by: string | null;
+          acknowledged_at: Timestamp;
+        };
+        // Written only through cpo_acknowledge_module.
+        Insert: { [_ in never]: never };
+        Update: { [_ in never]: never };
+        Relationships: [];
+      };
       cpo_host_fee_plans: {
         Row: {
           id: string;
@@ -1162,6 +1174,14 @@ export type Database = {
           p_expected_rev: number;
         };
         Returns: number;
+      };
+      cpo_acknowledge_module: {
+        Args: {
+          p_actor: string;
+          p_operator: string;
+          p_module: string;
+        };
+        Returns: Timestamp;
       };
       cpo_set_host_fee_plan: {
         Args: {

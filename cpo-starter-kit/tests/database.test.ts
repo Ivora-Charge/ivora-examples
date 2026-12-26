@@ -71,6 +71,7 @@ const TABLES = [
   "cpo_host_payout_accounts",
   "cpo_checkout_hosts",
   "cpo_operator_modules",
+  "cpo_module_notices",
 ] as const;
 
 beforeAll(async () => {
@@ -3616,6 +3617,142 @@ describe("module switches", () => {
       ).toEqual([]);
     } finally {
       await fresh.close();
+    }
+  }, 30_000);
+});
+
+describe("module notices", () => {
+  const MANAGER_N = "10000000-0000-4000-8000-0000000fb001";
+  const svc = <T>(sql: string, params: unknown[] = []) =>
+    as("service_role", null, () =>
+      pg.query<T & Record<string, unknown>>(sql, params),
+    );
+  const ack = (actor: string | null, operator: string, module: string) =>
+    svc<{ at: string }>("select cpo_acknowledge_module($1,$2,$3) as at", [
+      actor,
+      operator,
+      module,
+    ]).then((r) => r.rows[0].at);
+  const notices = async (operator: string) =>
+    (
+      await pg.query<{ module: string; acknowledged_by: string | null }>(
+        "select module, acknowledged_by from cpo_module_notices where operator_id=$1",
+        [operator],
+      )
+    ).rows;
+
+  beforeAll(async () => {
+    await pg.query(
+      "insert into auth.users(id,email) values ($1,'manager-n@example.com')",
+      [MANAGER_N],
+    );
+    await pg.query(
+      "insert into cpo_staff(operator_id,user_id,email,role) values ($1,$2,'manager-n@example.com','manager')",
+      [operatorA, MANAGER_N],
+    );
+  });
+
+  it("is closed to the browser roles: no table or function access", async () => {
+    for (const r of ["anon", "authenticated"] as const)
+      await as(r, OWNER_A, async () => {
+        await expect(
+          pg.query("select * from cpo_module_notices"),
+        ).rejects.toThrow(/permission denied/);
+        await expect(
+          pg.query("select cpo_acknowledge_module($1,$2,'network')", [
+            OWNER_A,
+            operatorA,
+          ]),
+        ).rejects.toThrow(/permission denied/);
+      });
+    const { rows } = await pg.query<{ role: string; ok: boolean }>(
+      `select r.role, has_function_privilege(r.role, 'public.cpo_acknowledge_module(uuid,uuid,text)', 'execute') as ok
+         from (values ('anon'),('authenticated'),('service_role')) r(role)`,
+    );
+    expect(Object.fromEntries(rows.map((r) => [r.role, r.ok]))).toEqual({
+      anon: false,
+      authenticated: false,
+      service_role: true,
+    });
+  });
+
+  it("lets only an owner or manager of that operator acknowledge", async () => {
+    const refused = /cpo_not_allowed/;
+    for (const actor of [TECH_A, OWNER_B, OUTSIDER, null])
+      await expect(ack(actor, operatorA, "network")).rejects.toThrow(refused);
+    // The owner of operator A cannot acknowledge for operator B.
+    await expect(ack(OWNER_A, operatorB, "network")).rejects.toThrow(refused);
+    expect(await notices(operatorA)).toEqual([]);
+    expect(await notices(operatorB)).toEqual([]);
+  });
+
+  it("refuses a module without a notice, in the function and the table", async () => {
+    for (const m of ["fleet", "rewards"])
+      await expect(ack(MANAGER_N, operatorA, m)).rejects.toThrow(
+        /cpo_invalid_module/,
+      );
+    await expect(
+      pg.query(
+        "insert into cpo_module_notices(operator_id,module) values ($1,'fleet')",
+        [operatorA],
+      ),
+    ).rejects.toThrow(/check/);
+  });
+
+  it("keeps who and when, the first acknowledgement only, per operator", async () => {
+    const at = await ack(MANAGER_N, operatorA, "network");
+    expect(at).toBeTruthy();
+    expect(await notices(operatorA)).toEqual([
+      { module: "network", acknowledged_by: MANAGER_N },
+    ]);
+    // A later one (an owner) keeps the first, and returns its time.
+    expect(await ack(OWNER_A, operatorA, "network")).toEqual(at);
+    expect(await notices(operatorA)).toEqual([
+      { module: "network", acknowledged_by: MANAGER_N },
+    ]);
+    // Operator B has acknowledged nothing.
+    expect(await notices(operatorB)).toEqual([]);
+    await ack(OWNER_B, operatorB, "network");
+    expect(await notices(operatorB)).toEqual([
+      { module: "network", acknowledged_by: OWNER_B },
+    ]);
+    await pg.query("delete from cpo_module_notices");
+  });
+
+  it("seeds no acknowledgement: an operator seeded on by the upgrade has none", async () => {
+    const old = new PGlite();
+    try {
+      await old.exec(`
+        create role anon; create role authenticated; create role service_role bypassrls;
+        grant usage on schema public to anon, authenticated, service_role;
+        create schema auth;
+        create table auth.users(id uuid primary key, email text);
+        create function auth.uid() returns uuid language sql stable as
+          $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+        grant usage on schema auth to anon, authenticated, service_role;
+        grant execute on function auth.uid() to anon, authenticated, service_role;
+      `);
+      const all = readdirSync(MIGRATIONS)
+        .filter((f) => f.endsWith(".sql"))
+        .sort();
+      const modules = all.find((f) => f.endsWith("_modules.sql"))!;
+      for (const f of all.filter((f) => f < modules))
+        await old.exec(readFileSync(`${MIGRATIONS}/${f}`, "utf8"));
+      await old.query("insert into cpo_operators(name) values ('One')");
+      for (const f of all.filter((f) => f >= modules))
+        await old.exec(readFileSync(`${MIGRATIONS}/${f}`, "utf8"));
+      expect(
+        (
+          await old.query(
+            "select 1 from cpo_operator_modules where module='network' and enabled and source='upgrade'",
+          )
+        ).rows,
+      ).toHaveLength(1);
+      expect(
+        (await old.query("select 1 from cpo_module_notices")).rows,
+      ).toEqual([]);
+    } finally {
+      await old.close();
     }
   }, 30_000);
 });

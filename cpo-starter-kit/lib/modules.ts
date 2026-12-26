@@ -319,6 +319,34 @@ export function ownState(
 }
 
 /**
+ * The modules whose notice (their "Writes to Ivora" and "Limits", ModuleDef.ivoraWrites
+ * and .limits) must be acknowledged by an owner or manager. The same list as the check
+ * constraint of cpo_module_notices.
+ */
+export const NOTICE_MODULES = [
+  "network",
+] as const satisfies readonly ModuleKey[];
+
+export const hasNotice = (key: ModuleKey): boolean =>
+  (NOTICE_MODULES as readonly ModuleKey[]).includes(key);
+
+/**
+ * The modules that are on but whose notice no owner or manager of the operator has
+ * acknowledged yet. That happens when the module was switched on without the Modules
+ * page's tick box: by the upgrade (202611300001_modules.sql seeded Site hosts on for
+ * every operator that existed then) or by its environment variable (MODULE_NETWORK=on).
+ * Until it is acknowledged, staff see a banner with the notice and the module writes
+ * nothing to Ivora (for Site hosts: no site key). It changes nobody's access.
+ */
+export function pendingNotices(
+  switches: Switches,
+  acknowledged: Iterable<ModuleKey>,
+): ModuleKey[] {
+  const done = new Set(acknowledged);
+  return NOTICE_MODULES.filter((k) => switches[k] && !done.has(k));
+}
+
+/**
  * The resolved switches: each module's own state, then dependencies. A module whose
  * required module is off is off too, but its own row or variable is kept, so turning
  * the required one on again restores it.
