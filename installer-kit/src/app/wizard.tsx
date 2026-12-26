@@ -210,7 +210,12 @@ export default function Wizard({
     );
   const decimals = currencyExponent(currency);
   const price =
-    typedPrice ?? startingPrice(charger?.tariffMinorPerKwh, currency);
+    typedPrice ??
+    startingPrice(
+      charger?.tariffMinorPerKwh,
+      charger?.tariffCurrency,
+      currency,
+    );
   const parsed = majorToMinor(price, currency);
   // Integer minor units, or null while the text is not a usable price.
   const tariff = parsed !== null && parsed <= MAX_MINOR_PER_KWH ? parsed : null;

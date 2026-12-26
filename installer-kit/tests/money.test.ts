@@ -138,10 +138,22 @@ describe("typed prices with trailing zeros", () => {
 
 describe("the price field's starting text", () => {
   it("is the stored tariff in its own currency, else 35 minor units", () => {
-    expect(startingPrice(40, "CAD")).toBe("0.40");
-    expect(startingPrice(0, "USD")).toBe("0.00");
-    expect(startingPrice(350, "KWD")).toBe("0.350");
-    expect(startingPrice(undefined, "USD")).toBe("0.35");
-    expect(majorToMinor(startingPrice(40, "CAD"), "CAD")).toBe(40);
+    expect(startingPrice(40, "CAD", "CAD")).toBe("0.40");
+    expect(startingPrice(0, "USD", "USD")).toBe("0.00");
+    expect(startingPrice(350, "KWD", "KWD")).toBe("0.350");
+    expect(startingPrice(undefined, undefined, "USD")).toBe("0.35");
+    expect(majorToMinor(startingPrice(40, "CAD", "CAD"), "CAD")).toBe(40);
+  });
+
+  it("never rereads stored minor units in another currency", () => {
+    // JPY -> USD: a stored 30 JPY is not 0.30 USD.
+    expect(startingPrice(30, "JPY", "USD")).toBe("0.35");
+    // CAD -> USD: a stored 40 CAD is not 0.40 USD.
+    expect(startingPrice(40, "CAD", "USD")).toBe("0.35");
+    // And back to the stored currency, the stored price returns.
+    expect(startingPrice(30, "JPY", "JPY")).toBe("30");
+    // A stored tariff with no currency is the documented default, USD.
+    expect(startingPrice(40, undefined, "USD")).toBe("0.40");
+    expect(startingPrice(40, undefined, "CAD")).toBe("0.35");
   });
 });
