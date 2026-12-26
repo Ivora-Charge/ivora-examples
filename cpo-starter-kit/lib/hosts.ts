@@ -57,10 +57,19 @@ export interface HostAccess {
   siteIds: number[];
   /**
    * When each site (by location ID) was assigned to the host, as ISO time. A host
-   * user's reports start there, so they do not see sessions from before the site was
-   * theirs. A site missing here has no start limit (demo mode).
+   * user's history on a charger starts there, or when the charger joined the site if
+   * that is later (lib/server/scope.ts), so they do not see sessions from before the
+   * site, or the charger, was theirs. A site missing here shows no history.
    */
   siteSince?: Record<number, string>;
+  /**
+   * The kit's key per site (by location ID), from the kit's database: the value of
+   * `cpo_site_id` the site's Ivora location should carry. A host user sees only
+   * sessions and bills that carry the key of one of their sites, and only while the
+   * location still carries it (lib/server/hosts/site-keys.ts). A site missing here
+   * shows no rows.
+   */
+  siteKeys?: Record<number, string>;
   permissions: HostPermissions;
 }
 
@@ -180,3 +189,23 @@ export function commandRights(
 
 export const anyCommand = (c: CommandRights) =>
   c.start || c.stop || c.reset || c.unlock;
+
+/**
+ * What the Hosts page says after a site was assigned, by how its key ended in Ivora
+ * (lib/server/hosts/site-keys.ts). Null: the site went back to the operator, so no key
+ * was needed. Only "ok" means the host's users will see what happens there.
+ */
+export function siteSavedText(
+  siteKey: "ok" | "missing" | "conflict" | null,
+): string {
+  switch (siteKey) {
+    case null:
+      return "Site saved.";
+    case "ok":
+      return "Site saved. Its key is on the Ivora location, so the host's users see what starts there from now on.";
+    case "missing":
+      return "Site assigned, but its key is not on the Ivora location, so the host's users see no sessions, bills, commands or checkouts there yet. Turn on Site hosts in Settings → Modules if it is off, then write the missing site keys on this page.";
+    case "conflict":
+      return "Site assigned, but its Ivora location carries a different site key (cpo_site_id), which was left as it is. The host's users see nothing of this site until that is resolved in Ivora.";
+  }
+}

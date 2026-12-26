@@ -1,5 +1,6 @@
 import "server-only";
 import { isDemo } from "../env";
+import { getStationSites } from "../hosts/station-sites";
 import { getIvora } from "../ivora";
 import { createDemoLiveStore } from "./demo";
 import { cookieDemoLive } from "./demo-cookie";
@@ -7,6 +8,8 @@ import type { LiveDeps } from "./service";
 import { createSupabaseLiveStore } from "./supabase";
 
 export * from "./service";
+export * from "./events";
+export * from "./view";
 export * from "./transactions";
 export { LiveError } from "./types";
 export type * from "./types";
@@ -22,5 +25,6 @@ export function getLive(): LiveDeps {
       ? createDemoLiveStore(cookieDemoLive())
       : createSupabaseLiveStore(),
     ivora: getIvora(),
+    stationSites: getStationSites(),
   };
 }

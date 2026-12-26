@@ -20,14 +20,16 @@ import {
 import { createDemoLiveStore, memoryDemoLive } from "@/lib/server/live/demo";
 import {
   ENDED_PAGE,
-  handleEvent,
   loadLive,
   loadStation,
-  METER_REREAD_MS,
   resetForgetForTests,
-  type IvoraEvent,
   type LiveDeps,
 } from "@/lib/server/live/service";
+import {
+  handleEvent,
+  METER_REREAD_MS,
+  type IvoraEvent,
+} from "@/lib/server/live/events";
 import {
   mergeSeed,
   SEED_MARGIN,
@@ -40,7 +42,7 @@ import type {
   TrackedSession,
   TrackerMark,
 } from "@/lib/server/live/types";
-import { scopedIvora, sitesScope } from "@/lib/server/scope";
+import { scopedIvora, sitesScope, trackerIvora } from "@/lib/server/scope";
 import type { Staff } from "@/lib/server/team/types";
 
 // The Live view's running sessions against an API-shaped fake of Ivora: GET
@@ -369,7 +371,8 @@ describe("running sessions with a long history", () => {
       ),
     ];
     const a = api(rows, stations);
-    const ivora = scopedIvora(a.ivora, sitesScope([5]), true);
+    // The tracker's reader of a host user's client, as the Live service passes it.
+    const ivora = trackerIvora(scopedIvora(a.ivora, sitesScope([5]), true, {}));
     const d: LiveDeps = {
       store: bigStore(),
       ivora,

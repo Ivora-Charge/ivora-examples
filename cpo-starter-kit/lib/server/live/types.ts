@@ -36,6 +36,12 @@ export interface LiveCommand {
   requestedAt: string;
   updatedAt: string;
   finishedAt: string | null;
+  /**
+   * The key of the site the charger was at when the command was sent (see
+   * lib/server/hosts/site-keys.ts). Null when none was recorded: a host user sees only
+   * commands recorded at one of their sites.
+   */
+  siteId?: string | null;
 }
 
 export interface NewCommand {
@@ -81,6 +87,29 @@ export interface TrackedSession {
   checkedAt: string;
   /** When its energy last grew, or it ended (ISO 8601). */
   changedAt: string;
+  /**
+   * The site key Ivora copied onto the session when it started
+   * (`location_metadata.cpo_site_id`); null when it carries none or it is not known.
+   * A host user sees only sessions with the key of one of their sites.
+   */
+  siteKey?: string | null;
+}
+
+/** One page of a station's ended sessions. */
+export interface EndedQuery {
+  /** Only sessions with a transaction ID below this. */
+  before?: number;
+  limit?: number;
+  /**
+   * A host user's site keys: only sessions that carry one of them, cut before the
+   * limit. An empty list, none. Unset or null (operator staff): no site filter.
+   */
+  sites?: string[] | null;
+  /**
+   * A host user's start on this charger (ms): only sessions that started at or after
+   * it, cut before the limit. Unset or null (operator staff): no start.
+   */
+  sinceMs?: number | null;
 }
 
 /** A station's tracker mark (cpo_active_marks). */
@@ -127,6 +156,11 @@ export interface LiveStore {
        * cut before the limit. A charger without an entry has none; an empty map, none.
        */
       since?: Record<number, number> | null;
+      /**
+       * A host user's site keys: only commands recorded at one of them, cut before the
+       * limit. An empty list, none. Unset or null (operator staff): no site filter.
+       */
+      sites?: string[] | null;
     },
   ): Promise<LiveCommand[]>;
   getCommand(operatorId: string, id: string): Promise<LiveCommand | null>;
@@ -142,7 +176,8 @@ export interface LiveStore {
     /**
      * The charger's site, as the server read it from Ivora. A host user's claim needs
      * it: the store checks it is one of their host's sites, and that the host's switch
-     * for the action is on, in the same statement as the claim.
+     * for the action is on, in the same statement as the claim. The store also
+     * records that site's key on a new command (LiveCommand.siteId).
      */
     at?: { siteId: number | null },
   ): Promise<{ command: LiveCommand; created: boolean }>;
@@ -195,7 +230,7 @@ export interface LiveStore {
    */
   listEndedSessions(
     stationId: number,
-    o?: { before?: number; limit?: number },
+    o?: EndedQuery,
   ): Promise<TrackedSession[]>;
   /** One tracked session, running or ended. */
   getTrackedSession(transactionId: number): Promise<TrackedSession | null>;

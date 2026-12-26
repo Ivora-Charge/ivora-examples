@@ -4,6 +4,7 @@ import { z } from "zod";
 import { HOST_PERMISSIONS, NO_PERMISSIONS } from "@/lib/hosts";
 import { atLeast } from "@/lib/roles";
 import type { DemoStore as DemoTeamStore } from "../team/demo";
+import { demoSiteKey } from "./site-keys";
 import {
   hostNotFound,
   hostsNotAllowed,
@@ -206,6 +207,20 @@ export function createDemoHostStore(
         s.sites.push({ locationId, hostId });
       }
       await save(s);
+    },
+    // Demo sites carry a fixed sample key each (the demo Ivora client shows it on the
+    // sample locations, sessions and bills); nothing is stored or sent.
+    async ensureSite(actor, locationId) {
+      admin(actor);
+      return demoSiteKey(locationId);
+    },
+    async siteKeys() {
+      return Object.fromEntries(
+        (await store.load()).sites.map((x) => [
+          x.locationId,
+          demoSiteKey(x.locationId),
+        ]),
+      );
     },
     async faultRecipients() {
       // Demo mode sends no email.

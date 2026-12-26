@@ -273,6 +273,24 @@ describe("Supabase session tracker", () => {
     expect(calls[0].url.searchParams.get("station_id")).toBe("eq.5");
     const page = await store.listEndedSessions(5, { before: 120, limit: 5 });
     expect(page.map((t) => t.transactionId)).toEqual([119, 118, 117, 116, 115]);
+    // A host user's page: their site keys and their start are part of the query, so
+    // the limit and the "older" cursor count only rows in their view.
+    const key = "11111111-1111-4111-8111-111111111111";
+    const before = calls.length;
+    await store.listEndedSessions(5, {
+      limit: 5,
+      sites: [key, "not-a-key"],
+      sinceMs: Date.parse("2026-10-10T00:00:00Z"),
+    });
+    const q = calls[calls.length - 1].url.searchParams;
+    expect(calls.length).toBe(before + 1);
+    expect(q.get("site_key")).toBe(`in.(${key})`);
+    expect(q.get("started_at")).toBe("gte.2026-10-10T00:00:00.000Z");
+    // No usable key, or a start that is not a time: no rows, and no request.
+    expect(await store.listEndedSessions(5, { sites: [] })).toEqual([]);
+    expect(await store.listEndedSessions(5, { sites: ["x"] })).toEqual([]);
+    expect(await store.listEndedSessions(5, { sinceMs: NaN })).toEqual([]);
+    expect(calls.length).toBe(before + 1);
   });
 
   it("skips a row it can't read, with a log, instead of failing", async () => {

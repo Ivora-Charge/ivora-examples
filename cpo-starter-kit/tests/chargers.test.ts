@@ -912,6 +912,32 @@ describe("chargers (live API mocked)", () => {
     });
     const [r] = await d.store.list(OPERATOR);
     expect(r).toMatchObject({ label: "Bay 9", locationId: 6 });
+    // Once Ivora confirms the move, the kit records the charger's new site, so a host
+    // user there starts from now; the Chargers list records what Ivora reports.
+    const seen: [string, { id: number; location_id?: number | null }[]][] = [];
+    const recording: ChargerDeps = {
+      ...d,
+      stationSites: {
+        mode: "live",
+        observe: async (operatorId, stations) => {
+          seen.push([operatorId, stations]);
+          return {};
+        },
+      },
+    };
+    await editCharger(recording, technician, charger.id, {
+      label: "Bay 9",
+      locationId: "5",
+    });
+    expect(seen).toEqual([[OPERATOR, [{ id: 70, location_id: 5 }]]]);
+    await editCharger(recording, technician, charger.id, {
+      label: "Bay 10",
+      locationId: "5",
+    });
+    expect(seen).toHaveLength(1);
+    await loadChargers(recording, technician);
+    expect(seen).toHaveLength(2);
+    expect(seen[1][1].map((x) => x.id)).toContain(70);
     await expect(
       editCharger(d, technician, charger.id, { label: "<b>", locationId: "6" }),
     ).rejects.toMatchObject({ code: "invalid" });

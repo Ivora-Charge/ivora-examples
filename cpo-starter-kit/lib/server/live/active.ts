@@ -8,7 +8,8 @@ import type {
   SessionQuery,
   Transaction,
 } from "../ivora/types";
-import type { LiveStore, TrackedSession } from "./types";
+import { siteKeyOf } from "../hosts/site-keys";
+import type { EndedQuery, LiveStore, TrackedSession } from "./types";
 
 /**
  * The sessions that are running now. Ivora's `GET /transactions` filters by `active`
@@ -96,6 +97,9 @@ export const stalled = (t: TrackedSession) =>
   t.active &&
   Date.parse(t.checkedAt) - Date.parse(t.changedAt) >= STALL_AFTER_MS;
 
+/** A site key the table can hold (the kit's are UUIDs); a longer one is unknown. */
+const storableKey = (k: string | null) => (k && k.length <= 64 ? k : null);
+
 const posInt = (v: unknown): v is number =>
   typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 /**
@@ -148,6 +152,8 @@ export async function trackTransaction(
         ? energy
         : null,
     active: running(tx),
+    // The copy of the site's key the session carries: a host user's view filters on it.
+    siteKey: storableKey(siteKeyOf(tx.location_metadata)),
   });
 }
 
@@ -363,14 +369,15 @@ export async function syncActiveSessions(
 
 /**
  * One page of a station's ended sessions (the last day), newest first, below
- * `before` if set. The demo reads them from its simulated list.
+ * `before` if set, and for a host user only those of their sites since their start
+ * (`sites`, `sinceMs`: see ./view.ts). The demo reads them from its simulated list.
  */
 export async function endedSessions(
   d: Pick<ActiveDeps, "ivora" | "now"> & {
     store: Pick<LiveStore, "listEndedSessions">;
   },
   stationId: number,
-  o: { before?: number; limit?: number } = {},
+  o: EndedQuery = {},
 ): Promise<TrackedSession[]> {
   if (d.ivora.mode === "demo")
     return (await d.ivora.listTransactions({ limit: 100 }))
@@ -378,7 +385,10 @@ export async function endedSessions(
         (t) =>
           !running(t) &&
           t.station_id === stationId &&
-          (o.before === undefined || t.id < o.before),
+          (o.before === undefined || t.id < o.before) &&
+          (!o.sites ||
+            o.sites.includes(siteKeyOf(t.location_metadata) ?? "")) &&
+          (o.sinceMs == null || Date.parse(t.started_at ?? "") >= o.sinceMs),
       )
       .map(toTracked(nowOf(d)))
       .sort((a, b) => b.transactionId - a.transactionId)
@@ -415,4 +425,5 @@ const toTracked =
     active: running(t),
     checkedAt: new Date(now).toISOString(),
     changedAt: new Date(now).toISOString(),
+    siteKey: siteKeyOf(t.location_metadata),
   });

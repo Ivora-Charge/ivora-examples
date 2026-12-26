@@ -6,7 +6,7 @@
 //   npm run ivora:webhook -- list | test <id> | deliveries <id> | disable <id>
 import { createHash } from "node:crypto";
 
-// Keep in step with WEBHOOK_EVENTS in lib/server/live/service.ts.
+// Keep in step with WEBHOOK_EVENTS in lib/server/live/events.ts.
 export const EVENTS = [
   "station.connected",
   "station.disconnected",

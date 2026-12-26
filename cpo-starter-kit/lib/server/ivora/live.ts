@@ -346,6 +346,16 @@ export function createLiveClient(o: LiveOptions): IvoraClient {
     listAllLocations() {
       return listAll<Location>("locations");
     },
+    getLocation(locationId) {
+      return request<Location>("GET", `locations/${locationId}`);
+    },
+    // Only `metadata` is sent: Ivora merges it key by key and changes nothing else.
+    mergeLocationMetadata(locationId, metadata, key) {
+      return request<Location>("PATCH", `locations/${locationId}`, {
+        body: { metadata },
+        key,
+      });
+    },
     listAllStations(limits) {
       return listAll<Station>("stations", limits);
     },

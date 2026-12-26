@@ -32,7 +32,7 @@ function check<R extends { error: DbError }>(r: R): R {
 }
 
 const SESSION_COLUMNS =
-  "transaction_id, station_id, connector_id, connector_number, id_token, started_at, ended_at, energy_wh, active, checked_at, changed_at";
+  "transaction_id, station_id, connector_id, connector_number, id_token, started_at, ended_at, energy_wh, active, checked_at, changed_at, site_key";
 type SessionRow = Database["public"]["Tables"]["cpo_active_sessions"]["Row"];
 /** Rows per request when paging through tracked sessions or marks. */
 const PAGE = 1000;
@@ -75,6 +75,7 @@ function toTracked(r: SessionRow): TrackedSession | null {
     active: r.active,
     checkedAt,
     changedAt: time(r.changed_at) ?? checkedAt,
+    siteKey: typeof r.site_key === "string" && r.site_key ? r.site_key : null,
   };
 }
 
@@ -82,7 +83,7 @@ const tracked = (rows: SessionRow[] | null) =>
   (rows ?? []).map(toTracked).filter((t) => t !== null);
 
 const COLUMNS =
-  "id, operator_id, request_id, station_id, action, connector_id, transaction_id, mode, phase, operation_id, charger_status, error, confirmed_sessions, requested_by, requested_at, updated_at, finished_at";
+  "id, operator_id, request_id, station_id, action, connector_id, transaction_id, mode, phase, operation_id, charger_status, error, confirmed_sessions, requested_by, requested_at, updated_at, finished_at, site_id";
 
 const toCommand = (r: Row): LiveCommand => ({
   id: r.id,
@@ -101,6 +102,7 @@ const toCommand = (r: Row): LiveCommand => ({
   requestedAt: r.requested_at,
   updatedAt: r.updated_at,
   finishedAt: r.finished_at,
+  siteId: r.site_id ?? null,
 });
 
 /** Column names for the changes cpo_record_live_command accepts. */
@@ -180,6 +182,12 @@ export function createSupabaseLiveStore(): LiveStore {
         .select(COLUMNS)
         .eq("operator_id", operatorId);
       if (o.stationId) q = q.eq("station_id", o.stationId);
+      if (o.sites) {
+        // Site keys are the kit's own UUIDs; anything else matches no row.
+        const sites = o.sites.filter((k) => /^[0-9a-f-]{36}$/i.test(k));
+        if (!sites.length) return [];
+        q = q.in("site_id", sites);
+      }
       if (o.since) {
         const starts = Object.entries(o.since).filter(([, ms]) =>
           Number.isFinite(ms),
@@ -225,6 +233,19 @@ export function createSupabaseLiveStore(): LiveStore {
           : await svc().rpc("cpo_claim_live_command", args),
       );
       const r = data as { id: string; created: boolean };
+      // The site the command was sent at, for a host user's view of it. Best effort:
+      // a command without one is sent all the same and hidden from host users.
+      if (r.created && typeof at?.siteId === "number" && at.siteId > 0) {
+        const site = await svc().rpc("cpo_record_command_site", {
+          p_operator_id: actor.operatorId,
+          p_command_id: r.id,
+          p_location_id: at.siteId,
+        });
+        if (site.error)
+          console.error("cpo-starter-kit: command site not recorded", {
+            code: site.error.code ?? "unknown",
+          });
+      }
       const command = await getCommand(actor.operatorId, r.id);
       if (!command) throw new Error("Claimed command not found");
       return { command, created: r.created };
@@ -306,6 +327,16 @@ export function createSupabaseLiveStore(): LiveStore {
         .order("transaction_id", { ascending: false })
         .limit(o.limit ?? 20);
       if (o.before !== undefined) q = q.lt("transaction_id", o.before);
+      if (o.sites) {
+        // Site keys are the kit's own UUIDs; anything else matches no row.
+        const sites = o.sites.filter((k) => /^[0-9a-f-]{36}$/i.test(k));
+        if (!sites.length) return [];
+        q = q.in("site_key", sites);
+      }
+      if (o.sinceMs != null) {
+        if (!Number.isFinite(o.sinceMs)) return [];
+        q = q.gte("started_at", new Date(o.sinceMs).toISOString());
+      }
       const { data } = check(await q);
       return tracked(data as SessionRow[] | null);
     },
@@ -321,7 +352,8 @@ export function createSupabaseLiveStore(): LiveStore {
     },
     async trackSession(s) {
       check(
-        await svc().rpc("cpo_track_session", {
+        await svc().rpc("cpo_track_session_at", {
+          p_site_key: s.siteKey ?? null,
           p_transaction_id: s.transactionId,
           p_station_id: s.stationId,
           p_connector_id: s.connectorId,

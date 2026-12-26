@@ -7,6 +7,7 @@ import {
 } from "@/lib/server/hosts/demo";
 import type { HostRecord, HostStore } from "@/lib/server/hosts/types";
 import { getIvora, resetIvoraForTests } from "@/lib/server/ivora";
+import { stationName } from "@/lib/server/ivora/station-name";
 import {
   createDemoNetworkStore,
   demoAccountId,
@@ -362,6 +363,78 @@ describe("statements", () => {
     expect(late.feeMinor).toBe(
       Math.floor((late.amountMinor * 5000 + 5000) / 10000),
     );
+  });
+
+  it("a host user's statement keeps its sessions on a charger that moved away, without the charger's new name or site", async () => {
+    const { d } = setup();
+    const host = staff("host", DEMO_HOST_A);
+    const before = await loadStatement(d, host, DEMO_HOST_A, "2026-10");
+    const seed = demoHostSeed().sites;
+    const own = new Set(
+      seed.filter((x) => x.hostId === DEMO_HOST_A).map((x) => x.locationId),
+    );
+    const other = seed.find((x) => x.hostId === DEMO_HOST_B)!.locationId;
+    const all = await d.ivora.listAllStations();
+    const named = new Set(
+      before.statement.rows.map((r) => r.session.chargerName),
+    );
+    const gone = all.data.find(
+      (x) =>
+        typeof x.location_id === "number" &&
+        own.has(x.location_id) &&
+        named.has(stationName(x)),
+    )!;
+    // The charger is now at host B's site, under another name (its charger ID, which
+    // is what pages show, and Ivora's p<project id>-<charger_id> name with it).
+    const ivora = new Proxy(d.ivora, {
+      get(target, prop, receiver) {
+        if (prop === "listAllStations")
+          return async () => ({
+            ...all,
+            data: all.data.map((x) =>
+              x.id === gone.id
+                ? {
+                    ...x,
+                    name: "p9000-NEW-NAME-AT-B",
+                    charger_id: "NEW-NAME-AT-B",
+                    location_id: other,
+                  }
+                : x,
+            ),
+          });
+        const v = Reflect.get(target, prop, receiver);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const after = await loadStatement(
+      { ...d, ivora },
+      host,
+      DEMO_HOST_A,
+      "2026-10",
+    );
+    // The same sessions and money.
+    expect(after.statement.rows).toHaveLength(before.statement.rows.length);
+    expect(after.statement.totals).toEqual(before.statement.totals);
+    const sites = (await d.ivora.listAllLocations()).data;
+    const otherName = sites.find((x) => x.id === other)!.name;
+    const names = after.statement.rows.map((r) => r.session);
+    expect(names.some((x) => x.chargerName === "NEW-NAME-AT-B")).toBe(false);
+    expect(names.some((x) => x.siteName === otherName)).toBe(false);
+    expect(names.some((x) => x.chargerName === `Charger ${gone.id}`)).toBe(
+      true,
+    );
+    // Operator staff still read the charger's name and site as they are now.
+    const whole = await loadStatement(
+      { ...d, ivora },
+      staff("owner"),
+      DEMO_HOST_A,
+      "2026-10",
+    );
+    expect(
+      whole.statement.rows.some(
+        (r) => r.session.chargerName === "NEW-NAME-AT-B",
+      ),
+    ).toBe(true);
   });
 });
 

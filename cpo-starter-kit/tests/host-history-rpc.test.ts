@@ -27,7 +27,8 @@ vi.mock("@/lib/server/supabase", () => ({
           ]),
         ),
       );
-      const scalar = name === "cpo_report_totals_at";
+      const scalar =
+        name === "cpo_report_totals_at" || name === "cpo_host_report_totals";
       return {
         data: scalar ? (plain[0][name] ?? plain[0]) : plain,
         error: null,
@@ -41,6 +42,9 @@ import type { ReportFilter, ReportTotals } from "@/lib/server/reports/types";
 
 const ASSIGNED = Date.parse("2026-10-10T00:00:00Z");
 let operator: string;
+let host: string;
+/** The host's site: every checkout here records it and the host (cpo_checkout_hosts). */
+const SITE = 10;
 
 async function checkout(o: {
   station: number;
@@ -48,10 +52,14 @@ async function checkout(o: {
   started: string | null;
   captured: number;
 }) {
-  await pg.query(
+  const { rows } = await pg.query<{ id: string }>(
     `insert into cpo_checkouts(operator_id,request_id,kind,sticker_code,station_id,connector_id,tariff_id,hold_minor,currency,phase,created_at,session_started_at,captured_minor,final_minor)
-     values ($1,gen_random_uuid(),'paid','ABCD2345',$2,$3,9401,10000,'USD','settled',$4,$5,$6,$6)`,
+     values ($1,gen_random_uuid(),'paid','ABCD2345',$2,$3,9401,10000,'USD','settled',$4,$5,$6,$6) returning id`,
     [operator, o.station, o.station * 10 + 1, o.tapped, o.started, o.captured],
+  );
+  await pg.query(
+    "insert into cpo_checkout_hosts(checkout_id,operator_id,location_id,host_id) values ($1,$2,$3,$4)",
+    [rows[0].id, operator, SITE, host],
   );
 }
 
@@ -80,6 +88,12 @@ beforeAll(async () => {
       "insert into cpo_operators(name) values ('Sample Operator') returning id",
     )
   ).rows[0].id;
+  host = (
+    await pg.query<{ id: string }>(
+      "insert into cpo_hosts(operator_id,name) values ($1,'Sample Host') returning id",
+      [operator],
+    )
+  ).rows[0].id;
   // Charger 7 was assigned on Oct 10; charger 8 has no recorded assignment.
   const rows = [
     // Before the assignment: hidden.
@@ -106,6 +120,7 @@ const filter = (o: Partial<ReportFilter>): ReportFilter => ({
   operatorId: operator,
   stationIds: [7, 8],
   stationSince: { 7: ASSIGNED },
+  host: { id: host, locationIds: [SITE] },
   fromMs: Date.parse("2026-10-01T00:00:00Z"),
   toMs: Date.parse("2026-11-01T00:00:00Z"),
   stationId: null,

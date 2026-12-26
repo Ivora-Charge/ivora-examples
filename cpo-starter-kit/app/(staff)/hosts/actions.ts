@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import type { ActionState } from "@/lib/action-state";
-import { HOST_PERMISSIONS } from "@/lib/hosts";
+import { HOST_PERMISSIONS, siteSavedText } from "@/lib/hosts";
 import { HOST_ROLE } from "@/lib/roles";
 import { actionError } from "@/lib/server/action-errors";
 import { requireRole } from "@/lib/server/auth";
@@ -13,6 +13,7 @@ import {
   assignSite,
   getHosts,
   saveHost,
+  writeSiteKeys,
 } from "@/lib/server/hosts";
 import { resetDemoHosts, setDemoViewAs } from "@/lib/server/hosts/demo-cookie";
 import { getNetwork, saveFeePlan } from "@/lib/server/network";
@@ -147,16 +148,46 @@ export async function assignSiteAction(
 ): Promise<ActionState> {
   try {
     const actor = await requireRole("manager");
-    await assignSite(
+    const r = await assignSite(
       await getHosts(),
       actor,
       str(form, "siteId"),
       str(form, "hostId") ?? "",
     );
     refresh();
-    return { ok: `Site saved.${demoNote()}`, savedAt: Date.now() };
+    return {
+      ok: `${siteSavedText(r.siteKey)}${demoNote()}`,
+      savedAt: Date.now(),
+    };
   } catch (e) {
     return actionError(e, "site assign");
+  }
+}
+
+/**
+ * Writes the site key (`cpo_site_id`) to the Ivora location of every host site that
+ * has none yet. Owners and managers, from the Hosts page, which says what is written.
+ */
+export async function writeSiteKeysAction(
+  _prev: ActionState,
+  _form: FormData,
+): Promise<ActionState> {
+  try {
+    const actor = await requireRole("manager");
+    const r = await writeSiteKeys(await getHosts(), actor);
+    refresh();
+    const parts = [
+      `${r.ok} ${r.ok === 1 ? "site carries" : "sites carry"} their key`,
+      ...(r.conflicts
+        ? [
+            `${r.conflicts} left as ${r.conflicts === 1 ? "it is" : "they are"} (another key is there)`,
+          ]
+        : []),
+      ...(r.failed ? [`${r.failed} not written, try again`] : []),
+    ];
+    return { ok: `${parts.join("; ")}.${demoNote()}`, savedAt: Date.now() };
+  } catch (e) {
+    return actionError(e, "site keys");
   }
 }
 

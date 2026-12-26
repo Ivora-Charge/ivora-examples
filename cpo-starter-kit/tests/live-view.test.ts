@@ -1,6 +1,8 @@
 import { deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NO_PERMISSIONS } from "@/lib/hosts";
+import { demoSiteKey } from "@/lib/server/hosts/site-keys";
+import { createDemoStationSites } from "@/lib/server/hosts/station-sites";
 import { HOST_ROLE, type Role } from "@/lib/roles";
 import { SYNC_INTERVAL_MS } from "@/lib/server/live/active";
 import { createLiveClient } from "@/lib/server/ivora/live";
@@ -17,8 +19,8 @@ import {
   encodeDemoLive,
   memoryDemoLive,
 } from "@/lib/server/live/demo";
+import { handleEvent } from "@/lib/server/live/events";
 import {
-  handleEvent,
   isStaffSession,
   loadLive,
   loadStation,
@@ -142,6 +144,7 @@ function fakeIvora() {
   const s = {
     calls,
     stations,
+    locations,
     transactions,
     ops,
     tokens,
@@ -306,6 +309,7 @@ function deps() {
   const d: LiveDeps = {
     store: createDemoLiveStore(cookie),
     ivora: api.ivora,
+    stationSites: createDemoStationSites(),
     now: () => api.state.clock,
     sleep: async () => {},
   };
@@ -1140,23 +1144,49 @@ describe("live view (live API mocked)", () => {
   // SQD-209: a host user's recent commands start at the site's assignment, like their
   // sessions and faults; operator staff keep every command.
   it("cuts a host user's recent commands at the site's assignment", async () => {
-    const { d } = deps();
-    const old = await d.store.claim(technician, {
-      requestId: rid(),
-      stationId: 70,
-      action: "reset",
-      connectorId: null,
-      transactionId: null,
-      mode: "soft",
-      confirmedSessions: [],
-    });
+    const { d, api } = deps();
+    // Site 5 carries its site key in Ivora, and each command records the site it was
+    // sent at (the demo store's sample key for it).
+    const key = demoSiteKey(5);
+    api.locations[0].metadata = { cpo_site_id: key, other_tool: "kept" };
+    const at = { siteId: 5 };
+    const old = await d.store.claim(
+      technician,
+      {
+        requestId: rid(),
+        stationId: 70,
+        action: "reset",
+        connectorId: null,
+        transactionId: null,
+        mode: "soft",
+        confirmedSessions: [],
+      },
+      at,
+    );
     await d.store.record(OPERATOR, old.command.id, {
       phase: "failed",
       error: "Stop session 1 failed",
     });
     vi.setSystemTime(T0 + 3_600_000);
     const since = new Date(T0 + 1_800_000).toISOString();
-    const fresh = await d.store.claim(technician, {
+    const fresh = await d.store.claim(
+      technician,
+      {
+        requestId: rid(),
+        stationId: 70,
+        action: "reset",
+        connectorId: null,
+        transactionId: null,
+        mode: "soft",
+        confirmedSessions: [],
+      },
+      at,
+    );
+    await d.store.record(OPERATOR, fresh.command.id, { phase: "failed" });
+    // Also after the assignment, but with no site recorded (as a command from before
+    // the kit recorded sites): never a host user's.
+    vi.setSystemTime(T0 + 3_700_000);
+    const unsited = await d.store.claim(technician, {
       requestId: rid(),
       stationId: 70,
       action: "reset",
@@ -1165,7 +1195,7 @@ describe("live view (live API mocked)", () => {
       mode: "soft",
       confirmedSessions: [],
     });
-    await d.store.record(OPERATOR, fresh.command.id, { phase: "failed" });
+    await d.store.record(OPERATOR, unsited.command.id, { phase: "failed" });
     const host: Staff = {
       ...staff("viewer"),
       role: HOST_ROLE,
@@ -1174,6 +1204,7 @@ describe("live view (live API mocked)", () => {
         name: "Sample Host",
         siteIds: [5],
         siteSince: { 5: since },
+        siteKeys: { 5: key },
         permissions: NO_PERMISSIONS,
       },
     };
@@ -1188,11 +1219,12 @@ describe("live view (live API mocked)", () => {
     const all = await loadLive(d, manager);
     const allPage = await loadStation(d, manager, 70);
     expect(all.ok && ids(all.live.commands)).toEqual([
+      unsited.command.id,
       fresh.command.id,
       old.command.id,
     ]);
     expect(
       allPage.ok && allPage.detail && ids(allPage.detail.commands),
-    ).toEqual([fresh.command.id, old.command.id]);
+    ).toEqual([unsited.command.id, fresh.command.id, old.command.id]);
   });
 });

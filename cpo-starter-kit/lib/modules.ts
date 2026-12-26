@@ -157,6 +157,13 @@ export interface ModuleDef {
   requires?: ModuleKey;
   /** The Ivora API key scopes it needs. */
   scopes: string;
+  /** What it adds to the operator's Ivora project, said before it is turned on. */
+  ivoraWrites?: string;
+  /**
+   * What the module can't do or show. Shown on its card, and an owner confirms having
+   * read it before the module is turned on (setModule refuses otherwise).
+   */
+  limits?: string;
   /** The kit role checks it keeps. */
   roles: string;
   /** What stays active when it is turned off. */
@@ -171,11 +178,15 @@ export const MODULE_DEFS: readonly ModuleDef[] = [
     shows:
       "The Hosts page, host logins that see only their own sites, per-host switches, network fees, payout status and monthly statements.",
     envVar: "MODULE_NETWORK",
-    scopes: "stations:read, stations:write (the host tag), billing:read",
+    scopes: "stations:read, stations:write (the site key), billing:read",
+    ivoraWrites:
+      "One metadata key, cpo_site_id (a random ID, no name), on the Ivora location of each site you assign to a host. Nothing else on the location changes.",
+    limits:
+      "A host user sees only what the kit can attribute to one of their sites: sessions and bills that started after the site's key was written to its Ivora location, commands sent from this app at their site, checkouts recorded for their host, and open faults. Hidden from them: anything from before the key was written or before a charger joined their site, RFID and roaming sessions at a site without a key, sessions still running from before the site was theirs, commands sent outside this app, and cleared faults. A charger moved between sites is noticed at the next settlement sweep, webhook event or page read. Operator staff always see everything. The key is readable by everyone with access to your Ivora project and is copied onto sessions and bills.",
     roles:
       "Owner and manager manage hosts; host users per their host's switches.",
     staysActive:
-      "Host logins (kept, but refused), hosts' connected Stripe accounts and the checkout's refusal of paid sessions at host sites.",
+      "Host logins (kept, but refused: a host user can't sign in while it is off), hosts' connected Stripe accounts and the checkout's refusal of paid sessions at host sites.",
   },
   {
     key: "host_payouts",

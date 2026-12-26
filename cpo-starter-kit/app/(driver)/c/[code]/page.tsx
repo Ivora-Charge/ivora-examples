@@ -170,11 +170,13 @@ async function Content({ params }: { params: Promise<{ code: string }> }) {
               </li>
             ))}
           </ul>
-          {sessions.some((s) => s.kind === "paid") && (
-            <p className="muted">
+          {/* Live mode only: the demo checkout uses no Ivora payment page. */}
+          {!demo && sessions.some((s) => s.kind === "paid") && (
+            <p className="muted" data-testid="return-note">
               Follow your session here: scan the sticker again, or keep this
-              page open. The payment page you return to after paying (run by
-              Ivora, our payment partner) can&apos;t show this session yet.
+              page open. You pay on a secure page run by Ivora, the charging
+              platform we use, and the page you return to after paying
+              can&apos;t show this session yet.
             </p>
           )}
         </section>
@@ -266,10 +268,10 @@ async function Content({ params }: { params: Promise<{ code: string }> }) {
               closed={Boolean(page.closed)}
               demo={demo}
             />
-            <p className="muted">
+            <p className="muted" data-testid="pay-note">
               {demo
                 ? "Demo: a simulated checkout stands in for Stripe. No card is needed and nothing is charged."
-                : `You pay ${page.operatorName} by card, Apple Pay or Google Pay through Stripe, on a secure page run by Ivora, our payment partner. Then come back to this page to follow your session.`}
+                : `You pay ${page.operatorName} by card, Apple Pay or Google Pay through Stripe, on a secure page run by Ivora, the charging platform we use. Then come back to this page to follow your session.`}
             </p>
           </>
         )}

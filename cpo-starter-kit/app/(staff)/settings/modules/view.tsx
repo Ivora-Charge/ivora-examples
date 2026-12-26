@@ -83,6 +83,7 @@ export function ModulesBody({
                     rev={row?.rev ?? 0}
                     on={own.on}
                     hasRow={!!row}
+                    limits={!!def.limits}
                   />
                 )}
               </ModuleCard>
@@ -141,6 +142,18 @@ function ModuleCard({
       <dl className="module-facts">
         <dt>API key scopes</dt>
         <dd>{def.scopes}</dd>
+        {def.ivoraWrites && (
+          <>
+            <dt>Writes to Ivora</dt>
+            <dd>{def.ivoraWrites}</dd>
+          </>
+        )}
+        {def.limits && (
+          <>
+            <dt>Limits</dt>
+            <dd>{def.limits}</dd>
+          </>
+        )}
         <dt>Role checks kept</dt>
         <dd>{def.roles}</dd>
         <dt>Stays active when off</dt>

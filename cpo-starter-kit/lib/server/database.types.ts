@@ -171,8 +171,11 @@ export type Database = {
           requested_at: Timestamp;
           updated_at: Timestamp;
           finished_at: Timestamp | null;
+          /** The site the command was sent at (cpo_sites.id); null: none recorded. */
+          site_id: string | null;
         };
-        // Written only through cpo_claim_live_command and cpo_record_live_command.
+        // Written only through cpo_claim_live_command, cpo_record_live_command and
+        // cpo_record_command_site.
         Insert: { operator_id: string; request_id: string };
         Update: { [_ in never]: never };
         Relationships: [];
@@ -312,9 +315,36 @@ export type Database = {
           checked_at: Timestamp;
           changed_at: Timestamp;
           updated_at: Timestamp;
+          /** The cpo_site_id Ivora copied onto the session at its start, if any. */
+          site_key: string | null;
         };
-        // Written only through cpo_track_session.
+        // Written only through cpo_track_session and cpo_track_session_at.
         Insert: { transaction_id: number; station_id: number };
+        Update: { [_ in never]: never };
+        Relationships: [];
+      };
+      cpo_sites: {
+        Row: {
+          id: string;
+          operator_id: string;
+          location_id: number;
+          created_by: string | null;
+          created_at: Timestamp;
+        };
+        // Written only through cpo_ensure_site.
+        Insert: { [_ in never]: never };
+        Update: { [_ in never]: never };
+        Relationships: [];
+      };
+      cpo_station_sites: {
+        Row: {
+          operator_id: string;
+          station_id: number;
+          location_id: number | null;
+          first_seen_at: Timestamp;
+        };
+        // Written only through cpo_observe_station_sites.
+        Insert: { [_ in never]: never };
         Update: { [_ in never]: never };
         Relationships: [];
       };
@@ -660,6 +690,77 @@ export type Database = {
           p_connectors: Json;
         };
         Returns: undefined;
+      };
+      cpo_observe_station_sites: {
+        Args: {
+          p_operator_id: string;
+          p_station_ids: number[];
+          p_location_ids: (number | null)[];
+        };
+        Returns: Database["public"]["Tables"]["cpo_station_sites"]["Row"][];
+      };
+      cpo_track_session_at: {
+        Args: {
+          p_transaction_id: number;
+          p_station_id: number;
+          p_connector_id: number | null;
+          p_connector_number: number | null;
+          p_id_token: string | null;
+          p_started_at: Timestamp | null;
+          p_ended_at: Timestamp | null;
+          p_energy_wh: number | null;
+          p_active: boolean;
+          p_site_key: string | null;
+        };
+        Returns: undefined;
+      };
+      cpo_ensure_site: {
+        Args: {
+          p_operator_id: string;
+          p_actor_id: string;
+          p_location_id: number;
+        };
+        Returns: string;
+      };
+      cpo_record_command_site: {
+        Args: {
+          p_operator_id: string;
+          p_command_id: string;
+          p_location_id: number;
+        };
+        Returns: string | null;
+      };
+      cpo_host_report_checkouts: {
+        Args: {
+          p_operator_id: string;
+          p_host_id: string;
+          p_location_ids: number[];
+          p_station_ids: number[];
+          p_station_since: (Timestamp | null)[];
+          p_from: Timestamp;
+          p_to: Timestamp;
+          p_station_id: number | null;
+          p_status: string;
+          p_limit: number;
+          p_offset: number;
+          p_after_created_at: Timestamp | null;
+          p_after_id: string | null;
+        };
+        Returns: Database["public"]["Tables"]["cpo_checkouts"]["Row"][];
+      };
+      cpo_host_report_totals: {
+        Args: {
+          p_operator_id: string;
+          p_host_id: string;
+          p_location_ids: number[];
+          p_station_ids: number[];
+          p_station_since: (Timestamp | null)[];
+          p_from: Timestamp;
+          p_to: Timestamp;
+          p_station_id: number | null;
+          p_status: string;
+        };
+        Returns: Json;
       };
       cpo_report_checkouts_at: {
         Args: {

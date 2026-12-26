@@ -260,8 +260,9 @@ describe("network mode: host users in demo mode", () => {
       // Host B can't check host A's command, even knowing its ID.
       await switches(DEMO_HOST_B, { control: true });
       const b = await hostB();
+      // It answers as an ID that does not exist.
       await expect(recheckCommand(getLive(), b, c.id)).rejects.toMatchObject({
-        status: 404,
+        code: "not_found",
       });
       // And host A's own command list in Live has only its chargers'.
       const live = await loadLive(getLive(), b);
@@ -304,6 +305,10 @@ describe("network mode: host users in demo mode", () => {
       await hostA();
       const res = await GET();
       expect(res.status).toBe(200);
+      // A digest only: the version is made of the operator's latest event and
+      // command times, which are not a host user's to read.
+      const { version } = (await res.json()) as { version: string };
+      expect(version).toMatch(/^[A-Za-z0-9_-]{22}$/);
     });
   });
 

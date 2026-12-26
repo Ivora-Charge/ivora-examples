@@ -75,7 +75,7 @@ describe("station display name (charger_id ?? name)", () => {
   });
 
   it("Overview lists the plain charger ID", async () => {
-    const r = await loadOverview();
+    const r = await loadOverview(tech);
     if (!r.ok) throw new Error(r.error);
     const stations = (await getIvora().listAllStations()).data;
     expect(r.overview.stations.map((s) => s.name).sort()).toEqual(

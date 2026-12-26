@@ -1,5 +1,6 @@
 import "server-only";
 import { isDemo } from "../env";
+import { getStationSites } from "../hosts/station-sites";
 import { getIvora } from "../ivora";
 import { getLive } from "../live";
 import { createDemoChargerStore } from "./demo";
@@ -23,5 +24,6 @@ export function getChargers(): ChargerDeps {
       : createSupabaseChargerStore(),
     ivora: getIvora(),
     live: getLive(),
+    stationSites: getStationSites(),
   };
 }

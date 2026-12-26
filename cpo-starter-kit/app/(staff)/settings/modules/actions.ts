@@ -28,6 +28,7 @@ export async function setModuleAction(
       module: form.get("module"),
       enabled: CHOICES[choice as keyof typeof CHOICES],
       rev: form.get("rev"),
+      acknowledged: form.get("acknowledged") === "on",
     });
     revalidatePath("/", "layout");
     return {

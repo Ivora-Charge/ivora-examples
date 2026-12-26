@@ -1,5 +1,9 @@
 import { hostStore } from "@/lib/server/hosts";
 import { notifyFault } from "@/lib/server/hosts/faults";
+import {
+  getStationWatch,
+  recordStationSite,
+} from "@/lib/server/hosts/station-watch";
 import { getTeam } from "@/lib/server/team";
 import { after } from "next/server";
 import { getCheckout, settleOpenCheckouts } from "@/lib/server/checkout";
@@ -66,6 +70,18 @@ export async function POST(req: Request) {
   if (!fresh) return Response.json({ ok: true, duplicate: true });
 
   after(async () => {
+    // First, the site the event's charger is at now: an event about a charger is how
+    // the kit learns it is at another host's site when nobody has opened a page since
+    // it moved. Not for meter.sampled, which only follows a session whose own events
+    // came first. Best effort, and never in the way of the settlement below (a host
+    // user's history fails closed on a missing record).
+    const moved = eventStation(evt);
+    if (moved && evt.type !== "meter.sampled")
+      await recordStationSite(getStationWatch(), moved).catch((e: unknown) => {
+        console.error("cpo-starter-kit: station site not recorded:", {
+          error: e instanceof Error ? e.name : "error",
+        });
+      });
     try {
       await handleEvent(d, evt);
       // A charger event is also a cue for that station's driver checkouts: a session

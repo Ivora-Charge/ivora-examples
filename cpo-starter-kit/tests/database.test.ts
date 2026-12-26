@@ -2985,13 +2985,14 @@ describe("network mode: hosts", () => {
       "select station_id, created_at from cpo_report_checkouts_at($1,$2,'2025-09-01','2025-10-01',null,'all',50,0,null,null,$3) order by created_at",
       [operatorA, [7010, 7020], since],
     );
-    // 7010 starts at Sep 10 (the Sep 5 one is hidden); 7020 has no limit.
-    expect(list.rows.map((r) => Number(r.station_id))).toEqual([7020, 7010]);
+    // 7010 starts at Sep 10 (the Sep 5 one is hidden); 7020's start is NULL, which
+    // shows none of it (it meant "no limit" before migration 202612220001).
+    expect(list.rows.map((r) => Number(r.station_id))).toEqual([7010]);
     const totals = await svc<{ t: { checkouts: number } }>(
       "select cpo_report_totals_at($1,$2,'2025-09-01','2025-10-01',null,'all',$3) as t",
       [operatorA, [7010, 7020], since],
     );
-    expect(totals.rows[0].t.checkouts).toBe(2);
+    expect(totals.rows[0].t.checkouts).toBe(1);
     // "infinity" (what the app sends for a charger with no start) matches nothing.
     const none = await svc<{ t: { checkouts: number } }>(
       "select cpo_report_totals_at($1,$2,'2025-09-01','2025-10-01',null,'all',$3) as t",

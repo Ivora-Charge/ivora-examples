@@ -16,6 +16,7 @@ export function ModuleForm({
   rev,
   on,
   hasRow,
+  limits = false,
 }: {
   module: string;
   label: string;
@@ -23,12 +24,20 @@ export function ModuleForm({
   /** The module's own switch (before dependencies). */
   on: boolean;
   hasRow: boolean;
+  /** The module states limits: turning it on needs the box ticked. */
+  limits?: boolean;
 }) {
   const [state, action, pending] = useActionState(setModuleAction, EMPTY);
   return (
     <form action={action} className="module-actions">
       <input type="hidden" name="module" value={module} />
       <input type="hidden" name="rev" value={rev} />
+      {limits && !on && (
+        <label>
+          <input type="checkbox" name="acknowledged" />{" "}
+          {`I have read the limits of ${label} above`}
+        </label>
+      )}
       <button
         type="submit"
         name="choice"

@@ -13,6 +13,7 @@ import { Result } from "../result";
 import {
   archiveHostAction,
   assignSiteAction,
+  writeSiteKeysAction,
   saveFeeAction,
   saveHostAction,
 } from "./actions";
@@ -192,6 +193,27 @@ export function SiteHostForm(p: {
         <span className="saved" role="status">
           {state.ok ? "Saved" : ""}
         </span>
+      )}
+    </form>
+  );
+}
+
+/** Writes the site key of every host site that has none yet (owners and managers). */
+export function SiteKeysForm() {
+  const [state, action, pending] = useActionState(writeSiteKeysAction, EMPTY);
+  return (
+    <form action={action}>
+      <button type="submit" className="button secondary" disabled={pending}>
+        Write the missing site keys to Ivora
+      </button>
+      {state.error ? (
+        <p className="error" role="alert">
+          {state.error}
+        </p>
+      ) : (
+        <p className="saved" role="status">
+          {state.ok ?? ""}
+        </p>
       )}
     </form>
   );

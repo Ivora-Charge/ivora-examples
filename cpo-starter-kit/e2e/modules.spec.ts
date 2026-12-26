@@ -61,10 +61,16 @@ test("demo owner: Host payouts waits for Site hosts, and Cards follows its switc
   const payouts = card(page, "Host payouts");
   await payouts.getByRole("button", { name: "Turn on Host payouts" }).click();
   await expect(payouts).toContainText("Off because Site hosts is off");
-  await card(page, "Site hosts")
-    .getByRole("button", { name: "Turn on Site hosts" })
-    .click();
-  await expect(card(page, "Site hosts")).toContainText("Module turned on.");
+  // Site hosts states its limits, and is not turned on until they are confirmed.
+  const hosts = card(page, "Site hosts");
+  await expect(hosts).toContainText("Limits");
+  await hosts.getByRole("button", { name: "Turn on Site hosts" }).click();
+  await expect(hosts).toContainText("Read the limits of Site hosts");
+  await hosts
+    .getByRole("checkbox", { name: /I have read the limits of Site hosts/ })
+    .check();
+  await hosts.getByRole("button", { name: "Turn on Site hosts" }).click();
+  await expect(hosts).toContainText("Module turned on.");
   await expect(payouts.getByText("On", { exact: true })).toBeVisible();
   await expect(payouts).not.toContainText("Off because");
 

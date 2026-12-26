@@ -263,18 +263,27 @@ const STATIONS = [
   station(5, null),
 ];
 
+/** Each site's key, as its Ivora location carries it and Ivora copies it onto rows. */
+const keyOf = (site?: number | null) =>
+  site === null ? {} : { cpo_site_id: `key-${site}` };
+const siteOf = (stationId: number) =>
+  STATIONS.find((s) => s.id === stationId)?.location_id ?? null;
+/** The kit's keys of host A's two sites. */
+const KEYS = { [SITE_A]: `key-${SITE_A}`, [SITE_A2]: `key-${SITE_A2}` };
+
 function fakeIvora() {
   const notFound = () => new IvoraError(404, "station_not_found", "No.");
+  const places = () =>
+    [SITE_A, SITE_A2, SITE_B, OWN_SITE].map((id) => ({
+      id,
+      name: `S${id}`,
+      metadata: keyOf(id),
+    }));
   const inner = {
     mode: "demo" as const,
-    listLocations: vi.fn(async () =>
-      [SITE_A, SITE_A2, SITE_B, OWN_SITE].map((id) => ({ id, name: `S${id}` })),
-    ),
+    listLocations: vi.fn(async () => places()),
     listAllLocations: vi.fn(async () => ({
-      data: [SITE_A, SITE_A2, SITE_B, OWN_SITE].map((id) => ({
-        id,
-        name: `S${id}`,
-      })),
+      data: places(),
       truncated: false,
     })),
     listStations: vi.fn(async () => STATIONS),
@@ -288,20 +297,33 @@ function fakeIvora() {
     getOperation: vi.fn(async () => ({ id: "op", status: "succeeded" })),
     listFaults: vi.fn(async () => []),
     listTransactions: vi.fn(async () =>
-      STATIONS.map((s) => ({ id: s.id * 100, station_id: s.id })),
+      STATIONS.map((s) => ({
+        id: s.id * 100,
+        station_id: s.id,
+        location_metadata: keyOf(s.location_id),
+      })),
     ),
     listTransactionsAfter: vi.fn(async () => ({ data: [], next: null })),
     listSessions: vi.fn(async () => ({
-      data: STATIONS.map((s) => ({ id: s.id * 100, station_id: s.id })),
+      data: STATIONS.map((s) => ({
+        id: s.id * 100,
+        station_id: s.id,
+        location_metadata: keyOf(s.location_id),
+      })),
       next_cursor: null,
     })),
     listBills: vi.fn(async () => ({
-      data: STATIONS.map((s) => ({ id: `bill-${s.id}`, station_id: s.id })),
+      data: STATIONS.map((s) => ({
+        id: `bill-${s.id}`,
+        station_id: s.id,
+        location_metadata: keyOf(s.location_id),
+      })),
       next_cursor: null,
     })),
     getTransaction: vi.fn(async (id: number) => ({
       id,
       station_id: id / 100,
+      location_metadata: keyOf(siteOf(id / 100)),
     })),
     getStats: vi.fn(async () => ({})),
     getPaymentAccount: vi.fn(async () => ({})),
@@ -341,9 +363,10 @@ describe("the scoped Ivora client (host users)", () => {
       await expect(
         c.listTransactions({ station_id: id }),
       ).rejects.toMatchObject({ status: 404 });
+      // Refused for every charger: it can't be filtered by site (see scope.ts).
       await expect(
         c.listTransactionsAfter({ station_id: id, after: 0 }),
-      ).rejects.toMatchObject({ status: 404 });
+      ).rejects.toMatchObject({ status: 403 });
       await expect(c.listSessions({ station_id: id })).rejects.toMatchObject({
         status: 404,
       });
@@ -357,6 +380,7 @@ describe("the scoped Ivora client (host users)", () => {
     }
     expect(inner.sendCommand).not.toHaveBeenCalled();
     expect(inner.listFaults).not.toHaveBeenCalled();
+    expect(inner.listTransactionsAfter).not.toHaveBeenCalled();
     await c.sendCommand(2, { action: "reset", mode: "soft" } as never, "k");
     expect(inner.sendCommand).toHaveBeenCalledTimes(1);
   });
@@ -377,7 +401,7 @@ describe("the scoped Ivora client (host users)", () => {
 
   it("filters the project-wide lists to the host's chargers", async () => {
     const { client } = fakeIvora();
-    const c = scopedIvora(client, scope, true);
+    const c = scopedIvora(client, scope, true, KEYS);
     expect((await c.listSessions({})).data.map((t) => t.station_id)).toEqual([
       1, 2,
     ]);

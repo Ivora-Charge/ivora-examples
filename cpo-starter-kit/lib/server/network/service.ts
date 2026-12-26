@@ -447,7 +447,15 @@ export async function loadStatement(
     (s) => typeof s.location_id === "number" && siteIds.has(s.location_id),
   );
   const siteNames = new Map(locations.data.map((l) => [l.id, l.name]));
-  const byStation = new Map(stations.data.map((s) => [s.id, s]));
+  // A host user reads names only of chargers at their sites now: a session of theirs on
+  // a charger that has since moved to another host's site keeps its row and money, but
+  // does not show that charger's new name or site.
+  const byStation = new Map(
+    (staff.role === HOST_ROLE ? hostStations : stations.data).map((s) => [
+      s.id,
+      s,
+    ]),
+  );
   const sessions: StatementSession[] = rows.map(({ checkout: c, terms }) => {
     const st = byStation.get(c.stationId);
     return statementSession(c, terms, {

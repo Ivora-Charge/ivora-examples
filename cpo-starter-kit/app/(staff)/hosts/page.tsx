@@ -3,6 +3,7 @@ import { HOST_PERMISSIONS, PERMISSION_LABELS } from "@/lib/hosts";
 import { atLeast, HOST_ROLE } from "@/lib/roles";
 import { requireRole } from "@/lib/server/auth";
 import { getHosts, loadHosts, type HostRecord } from "@/lib/server/hosts";
+import { moduleOn } from "@/lib/server/modules";
 import { formatMinor } from "@/lib/money";
 import { amountField, describeTerms, type FeeTerms } from "@/lib/network-fee";
 import {
@@ -30,6 +31,7 @@ import {
   HostForm,
   NEW_HOST,
   SiteHostForm,
+  SiteKeysForm,
   type FeeFormValues,
 } from "./forms";
 
@@ -170,10 +172,11 @@ async function Content() {
         </section>
       </>
     );
-  const [r, members, money] = await Promise.all([
+  const [r, members, money, hostsOn] = await Promise.all([
     loadHosts(await getHosts(), me),
     getTeam().backend.members(me.operatorId),
     loadHostMoney(getNetwork(), me),
+    moduleOn("network"),
   ]);
   const active = r.hosts.filter((h) => !h.archivedAt);
   const archived = r.hosts.filter((h) => h.archivedAt);
@@ -191,6 +194,15 @@ async function Content() {
           </a>
         }
       />
+      {!hostsOn && !me.demo && (
+        <p className="notice" role="note">
+          The Site hosts module is off, so host users can&apos;t sign in and no
+          site key is written to Ivora. You can prepare hosts and sites here. An
+          owner turns the module on in{" "}
+          <Link href="/settings/modules">Settings → Modules</Link>, where its
+          limits are listed.
+        </p>
+      )}
       {me.demo && (
         <p className="notice" role="note">
           Demo: two sample hosts, each with two sample sites. Use <b>View as</b>{" "}
@@ -304,6 +316,24 @@ async function Content() {
           Each site belongs to one host, or to none: then it is your own and no
           host user sees it.
         </p>
+        <p className="muted">
+          Assigning a site to a host adds one key, <code>cpo_site_id</code>, to
+          that site&apos;s location in your Ivora project (its metadata). The
+          value is a random ID with no name in it, and nothing else on the
+          location changes. Ivora copies it onto each session and bill that
+          starts there, and host users see only those that carry the key of one
+          of their sites.
+        </p>
+        {r.ok && r.sites.some((s) => s.siteKey === "missing") && (
+          <div className="notice" role="note">
+            <p>
+              Some host sites have no site key in Ivora yet, so their
+              host&apos;s users see no sessions, bills or commands for them.
+              Sessions count for a host from when the key is written.
+            </p>
+            <SiteKeysForm />
+          </div>
+        )}
         {!r.ok ? (
           <EmptyState
             tone="error"
@@ -333,6 +363,24 @@ async function Content() {
                 <span className="cell-stack">
                   <span className="name">{s.name}</span>
                   {s.address && <span className="muted">{s.address}</span>}
+                  {s.siteKey === "missing" && (
+                    <span>
+                      <StatusChip tone="warn">No site key yet</StatusChip>
+                    </span>
+                  )}
+                  {s.siteKey === "conflict" && (
+                    <span>
+                      <StatusChip tone="warn">Site key conflict</StatusChip>{" "}
+                      <span className="muted">
+                        This location carries another <code>cpo_site_id</code>{" "}
+                        in Ivora (or shares one with another location), so the
+                        kit leaves it as it is and the host&apos;s users see no
+                        sessions, bills or commands for this site. If no other
+                        installation uses it, remove that key from the location
+                        in Ivora, then write the site keys again.
+                      </span>
+                    </span>
+                  )}
                 </span>
                 <SiteHostForm
                   siteId={s.id}

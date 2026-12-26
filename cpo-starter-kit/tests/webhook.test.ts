@@ -73,6 +73,18 @@ vi.mock("@/lib/server/checkout", () => ({
     return 0;
   },
 }));
+// The event's charger has its site recorded first (lib/server/hosts/station-watch.ts).
+const watched = vi.hoisted(() => ({
+  calls: [] as number[],
+  fail: false,
+}));
+vi.mock("@/lib/server/hosts/station-watch", () => ({
+  getStationWatch: () => ({ fake: "station watch deps" }),
+  recordStationSite: async (_d: unknown, stationId: number) => {
+    watched.calls.push(stationId);
+    if (watched.fail) throw new Error("no database");
+  },
+}));
 vi.mock("next/server", async (orig) => ({
   ...(await orig<typeof import("next/server")>()),
   after: (job: () => Promise<void>) => later.jobs.push(job),
@@ -116,6 +128,8 @@ describe("webhook route", () => {
     };
     later.jobs = [];
     settled.calls = [];
+    watched.calls = [];
+    watched.fail = false;
     ({ POST } = await import("@/app/api/webhooks/ivora/route"));
   });
   afterEach(() => {
@@ -150,6 +164,8 @@ describe("webhook route", () => {
     expect(processed).toEqual(["evt_10"]);
     // A charger event is a cue for that station's driver checkouts.
     expect(settled.calls).toEqual([{ stationId: 70 }]);
+    // And for where that charger is now: its site is recorded, once.
+    expect(watched.calls).toEqual([70]);
     expect(live.deps.store.recordEvent).toHaveBeenCalledWith({
       id: "evt_10",
       type: "connector.status_changed",
@@ -181,6 +197,28 @@ describe("webhook route", () => {
       { stationId: 70, transactionId: 1202 },
       { stationId: 70 },
     ]);
+    // meter.sampled only follows a session whose own events came first: no site read.
+    expect(watched.calls).toEqual([70, 70]);
+  });
+
+  it("settles and processes even when the charger's site can't be recorded", async () => {
+    watched.fail = true;
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await deliver({ ...event, id: "evt_14" });
+    await later.jobs[0]();
+    expect(watched.calls).toEqual([70]);
+    expect(settled.calls).toEqual([{ stationId: 70 }]);
+    expect(processed).toEqual(["evt_14"]);
+    // The log line has the error's name only.
+    expect(JSON.stringify(log.mock.calls)).not.toContain("no database");
+    log.mockRestore();
+  });
+
+  it("records no site for an event without a charger, or one never accepted", async () => {
+    await deliver({ ...event, id: "evt_15", station_id: null });
+    await deliver(event, false);
+    for (const job of later.jobs) await job();
+    expect(watched.calls).toEqual([]);
   });
 
   it("refuses unsigned, wrongly signed and other tenants' events", async () => {
@@ -215,7 +253,7 @@ describe("webhook registration script", () => {
       registrationKey: (url: string, existing: number) => string;
       EVENTS: string[];
     };
-    const { WEBHOOK_EVENTS } = await import("@/lib/server/live/service");
+    const { WEBHOOK_EVENTS } = await import("@/lib/server/live/events");
     expect(m.EVENTS).toEqual([...WEBHOOK_EVENTS]);
     expect(m.endpointUrl(undefined, "https://ops.example.com/")).toBe(
       "https://ops.example.com/api/webhooks/ivora",
