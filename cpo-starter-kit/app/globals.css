@@ -783,15 +783,29 @@ h2 .muted {
 }
 
 /* Chargers */
+/* A value shown once (password, addresses): the whole of it wraps inside the box,
+   never cut off. On a phone the Copy button sits under it, so it gets the width. */
 .copy-field {
-  display: flex;
+  display: grid;
   gap: var(--space-2);
+  justify-items: start;
 }
-.copy-field input {
+.copy-field textarea {
+  display: block;
+  min-height: var(--tap-target);
   font-family: var(--font-mono);
+  color: var(--color-text-muted);
+  background: var(--color-bg);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  resize: none;
+  field-sizing: content;
 }
-.copy-field .button {
-  flex: none;
+@media (min-width: 48rem) {
+  .copy-field {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+  }
 }
 .secret {
   display: grid;
@@ -2726,6 +2740,10 @@ section.card[id] {
   flex-wrap: wrap;
   gap: var(--space-2);
   align-items: center;
+}
+/* The limits tick box gets its own line, above the buttons. */
+.module-actions .confirm {
+  flex: 1 0 100%;
 }
 @media (min-width: 48rem) {
   .module-facts {

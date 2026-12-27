@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState } from "react";
+import { useActionState, useId } from "react";
 import { EMPTY } from "@/lib/action-state";
 import { Result } from "../../result";
 import { setModuleAction } from "./actions";
@@ -28,15 +28,18 @@ export function ModuleForm({
   limits?: boolean;
 }) {
   const [state, action, pending] = useActionState(setModuleAction, EMPTY);
+  const tick = useId();
   return (
     <form action={action} className="module-actions">
       <input type="hidden" name="module" value={module} />
       <input type="hidden" name="rev" value={rev} />
       {limits && !on && (
-        <label>
-          <input type="checkbox" name="acknowledged" />{" "}
-          {`I have read the limits of ${label} above`}
-        </label>
+        <div className="confirm">
+          <input id={tick} type="checkbox" name="acknowledged" />
+          <label htmlFor={tick}>
+            {`I have read the limits of ${label} above`}
+          </label>
+        </div>
       )}
       <button
         type="submit"
