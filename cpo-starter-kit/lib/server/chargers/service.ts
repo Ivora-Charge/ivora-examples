@@ -573,7 +573,8 @@ export async function findEarlierStation(
   if (byChargerId?.charger_id === r.name && ours(byChargerId))
     return byChargerId;
   const [byName] = await d.ivora.listStations({ name: r.name, limit: 1 });
-  if (byName?.name === r.name && ours(byName)) return byName;
+  if (byName?.name === r.name && !byName.charger_id && ours(byName))
+    return byName;
   return null;
 }
 

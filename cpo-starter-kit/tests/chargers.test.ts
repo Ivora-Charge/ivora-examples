@@ -1093,9 +1093,9 @@ describe("chargers (live API mocked)", () => {
   });
 
   /** A record an earlier version left "Not registered yet" at site 5. */
-  const pendingRecord = (d: ChargerDeps) =>
+  const pendingRecord = (d: ChargerDeps, name = "CPO-DEPOT-01") =>
     d.store.create(technician, {
-      name: "CPO-DEPOT-01",
+      name,
       label: null,
       locationId: 5,
       newSite: null,
@@ -1297,6 +1297,56 @@ describe("chargers (live API mocked)", () => {
     expect(stationPosts(api)).toHaveLength(1);
     expect(stationPosts(api)[0].key).toBe(`cpo-charger-${id}-create-cid`);
     expect(r.charger.stationId).not.toBe(84);
+  });
+
+  const credentialPaths = (api: ReturnType<typeof fakeIvora>) =>
+    api.calls
+      .filter((c) => c.path.endsWith("/credentials"))
+      .map((c) => c.path.replace("/v1/tenants/42", ""));
+
+  it.each([
+    ["the same site", 5],
+    ["another site", 6],
+  ])(
+    "leaves another charger's station at %s as it is",
+    async (_, location_id) => {
+      const { d, api } = liveDeps();
+      const other = earlierStation({
+        id: 91,
+        location_id,
+        ...projectAddress("CPO-DEPOT-02"),
+      });
+      const before = structuredClone(other);
+      api.stations.push(other);
+      const id = await pendingRecord(d, other.name);
+      const r = await finishAdding(d, technician, id);
+      // The record gets a station of its own.
+      expect(stationPosts(api)).toHaveLength(1);
+      expect(r.charger).toMatchObject({ stationId: 71, removedAt: null });
+      expect(credentialPaths(api)).toEqual(["/stations/71/credentials"]);
+      expect(other).toEqual(before);
+    },
+  );
+
+  it.each([
+    [
+      "its reference",
+      (id: string) => ({
+        external_reference: `cpo-charger-${id}`,
+        ...projectAddress("CPO-DEPOT-01"),
+      }),
+    ],
+    ["its charger ID", () => projectAddress("CPO-DEPOT-01")],
+    ["its name (an earlier version)", () => legacy("CPO-DEPOT-01")],
+  ])("finishes a charger this kit added, found by %s", async (_, fields) => {
+    const { d, api } = liveDeps();
+    const id = await pendingRecord(d);
+    api.stations.push(earlierStation({ id: 92, ...fields(id) }));
+    const r = await finishAdding(d, technician, id);
+    expect(stationPosts(api)).toHaveLength(0);
+    expect(r.charger).toMatchObject({ stationId: 92, removedAt: null });
+    expect(r.password).toMatch(PASSWORD_PATTERN);
+    expect(credentialPaths(api)).toEqual(["/stations/92/credentials"]);
   });
 
   it.each([
