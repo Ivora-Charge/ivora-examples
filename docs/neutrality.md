@@ -15,6 +15,6 @@ Ivora's own apps, such as Squid, are listed separately in the README, use only t
 
 A pull request fails review if it adds any of the following:
 
-- Ivora-hosted operation of a template, meaning anything Ivora runs beyond the hosted-demo exception in rule 1 (for example write access, stored refresh tokens or project data, or serving drivers from an Ivora-run deployment).
+- Ivora-hosted operation of a template.
 - A fee or charge that exists only because of the template.
 - A call to any non-public Ivora API.
