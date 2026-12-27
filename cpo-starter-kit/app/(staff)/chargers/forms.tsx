@@ -1,7 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { useActionState, useId, useState, type ReactNode } from "react";
+import {
+  useActionState,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { EMPTY, type ActionState } from "@/lib/action-state";
 import { Result } from "../result";
 import { addChargerAction } from "./actions";
@@ -9,19 +16,46 @@ import { PASSWORD_ONLY_LINE } from "./address";
 
 type Action = (prev: ActionState, form: FormData) => Promise<ActionState>;
 
+/**
+ * Grows a read-only text area to fit its whole value, where the browser can't do it
+ * with CSS (field-sizing: content), so a long value wraps instead of being cut off.
+ */
+function useFitHeight(value: string) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || CSS.supports?.("field-sizing", "content")) return;
+    const fit = () => {
+      el.style.height = "auto";
+      el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+    };
+    fit();
+    const watch = new ResizeObserver(fit);
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, [value]);
+  return ref;
+}
+
 /** A copyable value, for the charger's connection settings. */
 function Copyable({ label, value }: { label: string; value: string }) {
   const id = useId();
   const [copied, setCopied] = useState(false);
+  const ref = useFitHeight(value);
   return (
     <div className="field">
       <label htmlFor={id}>{label}</label>
       <div className="copy-field">
-        <input
+        {/* A text area, not an input, so the whole value wraps and stays readable. */}
+        <textarea
+          ref={ref}
           id={id}
           readOnly
+          rows={1}
           value={value}
           spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
           onFocus={(e) => e.currentTarget.select()}
         />
         <button
