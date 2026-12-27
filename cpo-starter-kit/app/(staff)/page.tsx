@@ -23,6 +23,7 @@ import { Loading } from "@/app/loading-skeleton";
 import { BarChart } from "@/app/ui/bar-chart";
 import { EmptyState } from "@/app/ui/empty-state";
 import { PageHeader } from "@/app/ui/page-header";
+import { ModuleNotices } from "./module-notices";
 import { hideSetupAction, showSetupAction } from "./setup-actions";
 
 export const metadata = { title: "Overview" };
@@ -39,9 +40,10 @@ async function Content() {
   const me = await requireNetworkReader();
   // A host user's overview counts only their host's sites. The 30-day chart is Ivora's
   // project-wide figures (GET /stats has no site filter), so a host user does not get it.
-  const [r, trend] = await Promise.all([
+  const [r, trend, modules] = await Promise.all([
     loadOverview(me),
     me.host ? null : loadTrend(getReports(), me),
+    currentModules(),
   ]);
   const hidden = (await cookies()).get(SETUP_HIDDEN_COOKIE)?.value === "1";
   // The setup checklist is for the people who can act on it: owners and managers.
@@ -81,6 +83,7 @@ async function Content() {
             : "Your network now, and the last 30 days."
         }
       />
+      <ModuleNotices me={me} view={modules} />
       {setupOpen && setup}
       {r.ok ? (
         <>

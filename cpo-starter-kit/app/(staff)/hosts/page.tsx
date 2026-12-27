@@ -3,7 +3,8 @@ import { HOST_PERMISSIONS, PERMISSION_LABELS } from "@/lib/hosts";
 import { atLeast, HOST_ROLE } from "@/lib/roles";
 import { requireRole } from "@/lib/server/auth";
 import { getHosts, loadHosts, type HostRecord } from "@/lib/server/hosts";
-import { moduleOn } from "@/lib/server/modules";
+import { currentModules } from "@/lib/server/modules";
+import { ModuleNotices } from "../module-notices";
 import { formatMinor } from "@/lib/money";
 import { amountField, describeTerms, type FeeTerms } from "@/lib/network-fee";
 import {
@@ -172,12 +173,13 @@ async function Content() {
         </section>
       </>
     );
-  const [r, members, money, hostsOn] = await Promise.all([
+  const [r, members, money, modules] = await Promise.all([
     loadHosts(await getHosts(), me),
     getTeam().backend.members(me.operatorId),
     loadHostMoney(getNetwork(), me),
-    moduleOn("network"),
+    currentModules(),
   ]);
+  const hostsOn = modules.switches.network;
   const active = r.hosts.filter((h) => !h.archivedAt);
   const archived = r.hosts.filter((h) => h.archivedAt);
   const usersOf = (id: string) =>
@@ -194,6 +196,7 @@ async function Content() {
           </a>
         }
       />
+      <ModuleNotices me={me} view={modules} />
       {!hostsOn && !me.demo && (
         <p className="notice" role="note">
           The Site hosts module is off, so host users can&apos;t sign in and no

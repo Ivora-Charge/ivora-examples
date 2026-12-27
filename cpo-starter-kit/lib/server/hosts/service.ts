@@ -37,10 +37,11 @@ export interface HostDeps {
   /** Deletes the login of a host user removed with their host. Null in demo mode. */
   deleteLogin: ((userId: string) => Promise<void>) | null;
   /**
-   * The Site hosts module is on for the operator, so the kit may write site keys to
-   * their Ivora locations (the module's card in Settings, Modules says so before it is
-   * turned on). Off or unset: nothing is written to Ivora; a site assigned meanwhile
-   * has no key, and its rows stay hidden from the host's users until one is written.
+   * The Site hosts module is on for the operator and an owner or manager acknowledged
+   * its notice (siteKeysAllowed), so the kit may write site keys to their Ivora
+   * locations. Off, not acknowledged or unset: nothing is written to Ivora; a site
+   * assigned meanwhile has no key, and its rows stay hidden from the host's users until
+   * one is written.
    */
   siteKeys?: boolean;
 }
@@ -273,6 +274,13 @@ async function putSiteKey(
   }
 }
 
+/**
+ * Why no site key is written: the module is off, or it is on but its notice ("Writes to
+ * Ivora" and "Limits") is not acknowledged yet. One message for both.
+ */
+export const SITE_KEYS_OFF =
+  "Turn on the Site hosts module first (Settings, Modules), or acknowledge its notice on Overview or Hosts if it is on: the kit writes site keys to Ivora only while it is on and its notice is acknowledged.";
+
 export interface SiteKeysResult {
   /** Host sites whose location carries the kit's key now. */
   ok: number;
@@ -293,11 +301,7 @@ export async function writeSiteKeys(
   actor: Staff,
 ): Promise<SiteKeysResult> {
   requireAdmin(actor);
-  if (!d.siteKeys)
-    throw new HostError(
-      "not_allowed",
-      "Turn on the Site hosts module first (Settings, Modules): the kit writes site keys to Ivora only while it is on.",
-    );
+  if (!d.siteKeys) throw new HostError("not_allowed", SITE_KEYS_OFF);
   const assigned = await d.store.sites(actor.operatorId);
   const out: SiteKeysResult = { ok: 0, conflicts: 0, failed: 0 };
   for (const a of assigned) {

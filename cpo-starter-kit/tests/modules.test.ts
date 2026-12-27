@@ -209,6 +209,8 @@ describe("setModule", () => {
     rows: vi.fn(),
     allRows: vi.fn(),
     set: vi.fn(async () => {}),
+    notices: vi.fn(async () => []),
+    acknowledge: vi.fn(async () => {}),
   });
 
   it("checks the role before touching the store", async () => {
@@ -250,6 +252,8 @@ describe("turning on a module that states limits", () => {
     rows: vi.fn(),
     allRows: vi.fn(),
     set: vi.fn(async () => {}),
+    notices: vi.fn(async () => []),
+    acknowledge: vi.fn(async () => {}),
   });
   const on = (module: ModuleKey, acknowledged?: boolean) => ({
     module,
@@ -282,12 +286,22 @@ describe("turning on a module that states limits", () => {
       });
     expect(s.set).not.toHaveBeenCalled();
     vi.spyOn(console, "info").mockImplementation(() => {});
+    expect(s.acknowledge).not.toHaveBeenCalled();
     await setModule(s, staff("owner"), on("network", true));
     expect(s.set).toHaveBeenCalledTimes(1);
+    // The tick box is the acknowledgement of its notice, recorded before the switch.
+    expect(s.acknowledge).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: "u1" }),
+      "network",
+    );
+    expect(s.acknowledge.mock.invocationCallOrder[0]).toBeLessThan(
+      s.set.mock.invocationCallOrder[0],
+    );
     // Turning it off, and a module without stated limits, need no confirmation.
     await setModule(s, staff("owner"), { ...on("network"), enabled: false });
     await setModule(s, staff("owner"), on("fleet"));
     expect(s.set).toHaveBeenCalledTimes(3);
+    expect(s.acknowledge).toHaveBeenCalledTimes(1);
     vi.restoreAllMocks();
   });
 });
@@ -306,6 +320,8 @@ describe("modulesView", () => {
     rows: vi.fn(read),
     allRows: vi.fn(),
     set: vi.fn(),
+    notices: vi.fn(async () => []),
+    acknowledge: vi.fn(),
   });
 
   it("resolves an operator's rows", async () => {
@@ -356,6 +372,8 @@ describe("Settings → Modules", () => {
       rows,
       warnings: ["MODULE_FIRMWARE is not on or off, so it is ignored."],
       unreadable: false,
+      notices: [],
+      pending: [],
     };
   };
 
