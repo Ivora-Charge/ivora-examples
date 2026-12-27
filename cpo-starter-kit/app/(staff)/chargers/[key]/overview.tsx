@@ -102,8 +102,16 @@ export function ConnectionCard({ c }: { c: ChargerView }) {
             </dt>
             <dd>
               <code>{c.connectionUrl}</code>
-              {!c.connectionBaseUrl && (
+              {!c.connectionBaseUrl && c.stationId !== null && !c.missing && (
                 <span className="muted"> (legacy address)</span>
+              )}
+              {c.registeredByName && (
+                <>
+                  <br />
+                  <span className="muted">
+                    The charger must send the username as well as the password.
+                  </span>
+                </>
               )}
             </dd>
           </div>

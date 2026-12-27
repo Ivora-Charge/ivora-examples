@@ -1434,6 +1434,35 @@ describe("chargers (live API mocked)", () => {
     expect(rec).toMatchObject({ id, stationId: null, removedAt: null });
   });
 
+  it("refuses an empty details.resource_id: no station is read, and the record stays", async () => {
+    const { d, api } = liveDeps();
+    const id = await pendingRecord(d);
+    api.state.override = (c) =>
+      c.method === "POST" && c.path.endsWith("/stations")
+        ? {
+            status: 409,
+            body: {
+              error: {
+                code: "external_reference_taken",
+                message: "m",
+                details: { resource_id: "" },
+              },
+            },
+          }
+        : undefined;
+    await expect(finishAdding(d, technician, id)).rejects.toMatchObject({
+      code: "external_reference_taken",
+    });
+    // An empty ID is not station 0.
+    expect(
+      api.calls.some(
+        (c) => c.method === "GET" && /\/stations\/\d/.test(c.path),
+      ),
+    ).toBe(false);
+    const [rec] = await d.store.list(OPERATOR);
+    expect(rec).toMatchObject({ id, stationId: null, removedAt: null });
+  });
+
   it("keeps the record when a lookup before the create is refused", async () => {
     const { d, api } = liveDeps();
     const id = await pendingRecord(d);
