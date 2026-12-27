@@ -25,6 +25,7 @@ const charger = (o: Partial<ChargerView> = {}): ChargerView => ({
   connectionUrl: "wss://ocpp.example.com/AMPLEAF-DEMO-01",
   connectionBaseUrl: null,
   username: "AMPLEAF-DEMO-01",
+  registeredByName: false,
   canMoveToProjectAddress: false,
   passwordSet: true,
   connectors: [],

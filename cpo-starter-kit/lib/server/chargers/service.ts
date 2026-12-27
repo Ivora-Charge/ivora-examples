@@ -247,6 +247,8 @@ export interface ChargerView {
    */
   connectionBaseUrl: string | null;
   username: string | null;
+  /** Its station exists and was registered by name, so it must send the username. */
+  registeredByName: boolean;
   /** Registered by name and never connected: it can move to the project address. */
   canMoveToProjectAddress: boolean;
   passwordSet: boolean;
@@ -307,6 +309,7 @@ function view(
     connectionUrl: s?.connection_url ?? r?.connectionUrl ?? null,
     connectionBaseUrl: s?.connection_base_url ?? null,
     username: s?.username ?? (s ? stationName(s) : (r?.name ?? null)),
+    registeredByName: Boolean(s && !s.charger_id),
     canMoveToProjectAddress: !missing && canMoveToProjectAddress(s),
     passwordSet: Boolean(r?.passwordSetAt),
     connectors,

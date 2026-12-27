@@ -273,6 +273,17 @@ describe("the name the kit shows (charger_id ?? name)", () => {
     expect(pdf.getTitle()).toBe("Commissioning report ik-depot-1");
   });
 
+  it("keeps the name of a charger registered by name", async () => {
+    const api = fakeIvora();
+    api.state.override = (c) =>
+      isCreateWithChargerId(c)
+        ? { status: 409, body: apiError("project_urls_disabled") }
+        : undefined;
+    const r = await add();
+    expect(api.state.station?.name).toBe("ik-depot-1");
+    expect(r.charger.name).toBe("ik-depot-1");
+  });
+
   it("keeps the name of a charger registered by name, and shows the charger ID after a move", async () => {
     const api = fakeIvora();
     api.state.override = (c) =>
