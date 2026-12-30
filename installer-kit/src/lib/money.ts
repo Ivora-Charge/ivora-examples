@@ -69,12 +69,22 @@ export function majorToMinor(text: string, currency: string): number | null {
 /** Default price field text, in minor units, when no tariff is stored yet. */
 export const DEFAULT_PRICE_MINOR = 35;
 
-/** The price field's starting text: the stored tariff, else the default. */
+/**
+ * The price field's starting text: the stored tariff when it was stored in the shown
+ * currency, else the default. Stored minor units are never reread in another currency
+ * (30 JPY is not 0.30 USD).
+ */
 export function startingPrice(
   storedMinor: number | undefined,
+  storedCurrency: string | null | undefined,
   currency: string,
 ): string {
-  return minorToMajorString(storedMinor ?? DEFAULT_PRICE_MINOR, currency);
+  const sameCurrency =
+    storedMinor !== undefined && currencyOr(storedCurrency) === currency;
+  return minorToMajorString(
+    sameCurrency ? storedMinor : DEFAULT_PRICE_MINOR,
+    currency,
+  );
 }
 
 /** Integer minor units for display: "$13.50", "CA$13.50", "¥1,350". */
