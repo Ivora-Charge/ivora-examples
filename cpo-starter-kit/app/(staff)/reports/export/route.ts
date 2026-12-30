@@ -1,4 +1,6 @@
-import { checkRole, currentStaff } from "@/lib/server/auth";
+import { checkNetworkReader, currentStaff } from "@/lib/server/auth";
+import { hostStore } from "@/lib/server/hosts";
+import { loadHostFilter } from "@/lib/server/hosts/filter";
 import {
   csvFileName,
   getReports,
@@ -29,35 +31,59 @@ const text = (body: string, status: number) =>
  * streamed. Viewers and above; the columns are in the README.
  */
 export async function GET(request: Request) {
+  return exportCsv(request, false);
+}
+
+/**
+ * HEAD /reports/export: the same auth result, filter checks and headers as GET, with
+ * no body. Declared so Next.js does not answer HEAD by running GET, which would start
+ * the CSV stream; this one never reads session rows.
+ *
+ * HEAD does not count the rows, so it answers 200 in cases where GET may answer 422
+ * (too many rows), 502 (database error) or 504 (out of time). A 200 from HEAD says the
+ * request is allowed and its filters are valid, not that the export will succeed.
+ */
+export async function HEAD(request: Request) {
+  return exportCsv(request, true);
+}
+
+async function exportCsv(request: Request, headOnly: boolean) {
   const startedAt = Date.now();
   let staff;
   try {
-    staff = checkRole(await currentStaff(), "viewer");
+    staff = checkNetworkReader(await currentStaff());
   } catch {
     return text("This needs the Viewer role or higher.", 403);
   }
   if (!staff) return text("Sign in first.", 401);
   const d = getReports();
-  const r = await loadReportsContext(
-    d,
+  const params = new URL(request.url).searchParams;
+  // A host user's export is their host's chargers only, whatever the URL says.
+  const hosts = await loadHostFilter(
+    hostStore(),
     staff,
-    new URL(request.url).searchParams,
+    params.get("host") ?? undefined,
   );
+  const r = await loadReportsContext(d, staff, params, {
+    filter: hosts.scope,
+  });
   if (!r.ok) return text(r.error, 502);
   if (r.context.queryError) return text(r.context.queryError, 400);
+  if (r.context.unknownStation && r.context.hostView)
+    return text("Not found.", 404);
+  const headers = {
+    "content-type": "text/csv; charset=utf-8",
+    "content-disposition": `attachment; filename="${csvFileName(r.context.query)}"`,
+    "cache-control": "private, no-store",
+    "x-content-type-options": "nosniff",
+  };
+  if (headOnly) return new Response(null, { headers });
   const csv = await sessionsCsv(
     d,
-    reportFilter(staff, r.context.query),
+    reportFilter(staff, r.context),
     r.context.places,
     { startedAt },
   );
   if (!csv.ok) return text(csv.error, csv.status);
-  return new Response(csv.body, {
-    headers: {
-      "content-type": "text/csv; charset=utf-8",
-      "content-disposition": `attachment; filename="${csvFileName(r.context.query)}"`,
-      "cache-control": "private, no-store",
-      "x-content-type-options": "nosniff",
-    },
-  });
+  return new Response(csv.body, { headers });
 }

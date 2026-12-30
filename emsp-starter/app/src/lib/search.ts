@@ -1,9 +1,10 @@
 import { distanceM, type LatLng } from "./geo";
-import { isOpenAt } from "./hours";
+import { openState } from "./hours";
 import type {
   ConnectorDetail,
   LocationDetail,
   LocationSummary,
+  PlaceMember,
   SearchResult,
 } from "./types";
 
@@ -40,6 +41,11 @@ export type Search = {
   filters: Filters;
   /** Search around here, nearest first. Without it: everything, by name. */
   near?: LatLng & { radiusM: number };
+  /**
+   * `place`: the server groups locations at one address into one place (the list and
+   * the map). Not for a lookup by code, which needs the exact location and EVSE.
+   */
+  group?: "place";
 };
 
 export const SEARCH_RADIUS_M = 25_000;
@@ -83,18 +89,26 @@ export function searchParams(s: Search): URLSearchParams {
     q.set("lng", s.near.lng.toFixed(6));
     q.set("radius_m", String(Math.round(s.near.radiusM)));
   }
+  if (s.group) q.set("group", s.group);
   q.set("limit", String(SEARCH_LIMIT));
   return q;
 }
 
-/** Applies what the server does not: "Open now". */
+/**
+ * Applies what the server does not: "Open now". It keeps places with unknown hours and
+ * hides every closed place, including one where a charge in progress can continue.
+ */
 export function openNowFilter(
   items: LocationSummary[],
   f: Filters,
   now = new Date(),
 ): LocationSummary[] {
   return f.openNow
-    ? items.filter((l) => isOpenAt(l.opening_times, l.time_zone, now) !== false)
+    ? items.filter((l) => {
+        // A place of members with different hours is open when any member is.
+        const state = openState(l, now);
+        return state === undefined || state === "open";
+      })
     : items;
 }
 
@@ -122,15 +136,38 @@ export function summaryOf(
   l: LocationDetail,
   matching: number,
   distance?: number,
+  group?: "place",
 ): LocationSummary {
-  const {
-    evses: _evses,
-    directions: _d,
-    charging_when_closed: _c,
-    ...rest
-  } = l;
+  const { evses: _evses, directions: _d, ...rest } = l;
   const s: LocationSummary = { ...rest, matching_evse_count: matching };
   if (distance !== undefined) s.distance_m = Math.round(distance);
+  if (group) {
+    // The sample has one location per site, so each is a place of one member.
+    let order = 0;
+    const member: PlaceMember = {
+      locationId: l.id,
+      name: l.name,
+      evse_count: l.evses.length,
+      evses: l.evses.map((e) => ({
+        uid: e.uid,
+        ...(e.evse_id ? { evse_id: e.evse_id } : {}),
+        ...(e.physical_reference
+          ? { physical_reference: e.physical_reference }
+          : {}),
+        ...(e.floor_level ? { floor_level: e.floor_level } : {}),
+        status: e.status,
+        order: ++order,
+        max_power_kw: Math.max(0, ...e.connectors.map((c) => c.max_power_kw)),
+        connector_standards: [...new Set(e.connectors.map((c) => c.standard))],
+        ...(e.connectors.find((c) => c.price)
+          ? { price_summary: e.connectors.find((c) => c.price)!.price!.summary }
+          : {}),
+      })),
+    };
+    s.place = true;
+    s.member_count = 1;
+    s.members = [member];
+  }
   return s;
 }
 
@@ -150,7 +187,9 @@ export function searchSample(
     if (s.near && distance! > s.near.radiusM) continue;
     if (entry?.kind === "text") {
       const hay = words(
-        [l.name, l.address, l.postal_code, l.city].filter(Boolean).join(" "),
+        [l.name, l.address, l.postal_code, l.city, l.operator]
+          .filter(Boolean)
+          .join(" "),
       ).join(" ");
       if (!words(entry.value).every((w) => hay.includes(w))) continue;
     }
@@ -179,7 +218,7 @@ export function searchSample(
   );
   const items = hits
     .slice(0, SEARCH_LIMIT)
-    .map((h) => summaryOf(h.l, h.matching, h.distance));
+    .map((h) => summaryOf(h.l, h.matching, h.distance, s.group));
   return {
     mode: "demo",
     items,

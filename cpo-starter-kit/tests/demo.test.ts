@@ -164,7 +164,14 @@ describe("demo mode", () => {
     expect((await ivora.listAllStations()).data).toHaveLength(stations.length);
     expect((await ivora.listAllLocations()).truncated).toBe(false);
 
-    const r = await loadOverview();
+    const r = await loadOverview({
+      userId: "u1",
+      email: "owner@example.com",
+      role: "owner",
+      operatorId: "demo-operator",
+      operatorName: "Sample Co",
+      demo: true,
+    });
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.overview.mode).toBe("demo");
 
@@ -426,8 +433,7 @@ describe("demo mode", () => {
   });
 
   it("runs Cards end to end (list, usage, add, import, block, expiry) without any network call", async () => {
-    process.env.FLEET_MODULE = "1";
-    const d = getFleet();
+    const d = getFleet(true);
     expect(d.ivora.mode).toBe("demo");
     expect(d.ledger.mode).toBe("demo");
     const owner = {

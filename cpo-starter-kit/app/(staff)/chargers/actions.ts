@@ -11,6 +11,7 @@ import {
   editCharger,
   finishAdding,
   getChargers,
+  moveToProjectAddress,
   prepareStickers,
   removeCharger,
   resetPassword,
@@ -130,6 +131,23 @@ export async function resetPasswordAction(
     );
   } catch (e) {
     return actionError(e, "charger password");
+  }
+}
+
+export async function moveToProjectAddressAction(
+  _prev: ActionState,
+  form: FormData,
+): Promise<ActionState> {
+  const key = str(form, "key") ?? "";
+  try {
+    const actor = await requireRole("technician");
+    const r = await moveToProjectAddress(getChargers(), actor, key);
+    refresh(key);
+    return {
+      ok: `Moved to the project address${r.connectionBaseUrl ? ` ${r.connectionBaseUrl}` : ""}. Its password moved with it: enter the new address in the charger, with the same password.${demoNote()}`,
+    };
+  } catch (e) {
+    return actionError(e, "charger move to project address");
   }
 }
 

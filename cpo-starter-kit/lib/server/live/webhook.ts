@@ -1,6 +1,6 @@
 import "server-only";
 import { createHmac, timingSafeEqual } from "node:crypto";
-import type { IvoraEvent } from "./service";
+import type { IvoraEvent } from "./events";
 
 // Copied from fleet-depot (templates share no code).
 

@@ -21,6 +21,7 @@ import { demoHistory, demoStats } from "./demo-history";
 import { demoSimulate } from "./demo-pricing";
 import { demoApiName, DEMO_PROJECT_ID } from "./demo-project";
 import { IvoraError } from "./errors";
+import { demoSiteKey, SITE_KEY } from "../hosts/site-keys";
 import { stationName } from "./station-name";
 import type {
   Bill,
@@ -31,6 +32,7 @@ import type {
   IvoraClient,
   Location,
   LocationInput,
+  Metadata,
   Operation,
   Payment,
   PaymentAccount,
@@ -42,6 +44,25 @@ import type {
   TokenRecord,
   Transaction,
 } from "./types";
+
+// The demo's list cursors, shaped like Ivora's: the session list's is base64url JSON
+// of {"order":"desc","id":N}; the bill list's is `bcur_` and base64url of its key. An
+// unreadable cursor reads as "from the start".
+const b64 = (v: string) => Buffer.from(v, "utf8").toString("base64url");
+const unb64 = (v: string) => Buffer.from(v, "base64url").toString("utf8");
+const demoSessionCursor = (id: number) =>
+  b64(JSON.stringify({ order: "desc", id }));
+function demoCursorId(cursor: string): number {
+  try {
+    const id = (JSON.parse(unb64(cursor)) as { id?: unknown }).id;
+    return typeof id === "number" && Number.isFinite(id) ? id : Infinity;
+  } catch {
+    return Infinity;
+  }
+}
+const demoBillCursor = (key: string) => `bcur_${b64(key)}`;
+const demoBillCursorKey = (cursor: string) =>
+  cursor.startsWith("bcur_") ? unb64(cursor.slice(5)) : null;
 
 // Sample data for demo mode. Every name says "Sample" or starts with DEMO- so it cannot
 // be mistaken for a real site, charger or person.
@@ -83,6 +104,19 @@ const SAMPLE_LOCATIONS: Location[] = [
     longitude: 0.012,
     time_zone: "America/Toronto",
     external_reference: "cpo-demo-site-3",
+  },
+  {
+    // Network mode: the second sample host's other site (lib/server/hosts/demo.ts).
+    id: 9004,
+    name: "Sample Site: Riverside Hotel",
+    address: "4 Example Lane",
+    city: "Sampleton",
+    postal_code: "00004",
+    country: "USA",
+    latitude: 0.003,
+    longitude: 0.009,
+    time_zone: "America/New_York",
+    external_reference: "cpo-demo-site-4",
   },
 ];
 
@@ -179,6 +213,19 @@ SAMPLE_STATIONS.push({
   model: "Sample AC 22",
   last_seen: "2026-01-01T00:00:00Z",
   connectors: connectors(9104, 2, 22_000),
+});
+
+/** The sample hotel's charger (network mode: the second sample host's site). */
+SAMPLE_STATIONS.push({
+  id: 9105,
+  ...projectAddress("DEMO-RIVERSIDE-01"),
+  online: true,
+  location_id: 9004,
+  protocol: "ocpp1.6",
+  vendor: "Sample Vendor",
+  model: "Sample AC 11",
+  last_seen: "2026-01-01T00:00:00Z",
+  connectors: connectors(9105, 1, 11_000),
 });
 
 /** Sample faults: one open on DEMO-HARBOUR-02 connector 2, one cleared at the market. */
@@ -304,6 +351,64 @@ export function demoPaymentAccount(state: DemoStripeState): PaymentAccount {
 }
 
 const copy = <T>(v: T): T => structuredClone(v);
+
+/**
+ * The demo's site keys. Every demo site carries its sample key from the start, and
+ * every demo session and bill carries the key of the site its charger is at now (the
+ * demo keeps no history of moves), as Ivora's `location_metadata` would. So a demo
+ * host user sees its sites' sample history through the same filter as a live one.
+ */
+function withDemoSiteKeys(c: IvoraClient): IvoraClient {
+  const meta = (locationId: number | null | undefined): Metadata =>
+    typeof locationId === "number"
+      ? { [SITE_KEY]: demoSiteKey(locationId) }
+      : {};
+  const place = (l: Location): Location => ({ ...l, metadata: meta(l.id) });
+  const siteOf = async () =>
+    new Map((await c.listAllStations()).data.map((s) => [s.id, s.location_id]));
+  const at = <T extends { station_id?: number | null }>(
+    sites: Map<number, number | null | undefined>,
+    row: T,
+  ): T => ({
+    ...row,
+    location_metadata: meta(
+      row.station_id == null ? null : sites.get(row.station_id),
+    ),
+  });
+  return {
+    ...c,
+    listLocations: async (o) => (await c.listLocations(o)).map(place),
+    async listAllLocations() {
+      const l = await c.listAllLocations();
+      return { ...l, data: l.data.map(place) };
+    },
+    getLocation: async (id) => place(await c.getLocation(id)),
+    mergeLocationMetadata: async (id, m, key) =>
+      place(await c.mergeLocationMetadata(id, m, key)),
+    async listTransactions(o) {
+      const sites = await siteOf();
+      return (await c.listTransactions(o)).map((t) => at(sites, t));
+    },
+    async listTransactionsAfter(o, limits) {
+      const [page, sites] = [
+        await c.listTransactionsAfter(o, limits),
+        await siteOf(),
+      ];
+      return { ...page, data: page.data.map((t) => at(sites, t)) };
+    },
+    async listSessions(q, limits) {
+      const [page, sites] = [await c.listSessions(q, limits), await siteOf()];
+      return { ...page, data: page.data.map((t) => at(sites, t)) };
+    },
+    async listBills(q, limits) {
+      const [page, sites] = [await c.listBills(q, limits), await siteOf()];
+      return { ...page, data: page.data.map((b) => at(sites, b)) };
+    },
+    getTransaction: async (id, limits) =>
+      at(await siteOf(), await c.getTransaction(id, limits)),
+    getBill: async (id) => at(await siteOf(), await c.getBill(id)),
+  };
+}
 
 // ---- The visitor's own demo fleet ----
 //
@@ -928,7 +1033,7 @@ export function createDemoClient(
     ref?: string,
   ) => list.filter((x) => !ref || x.external_reference === ref);
 
-  return {
+  return withDemoSiteKeys({
     mode: "demo",
     async listLocations(o = {}) {
       return byReference(await locations(), o.external_reference).slice(
@@ -941,6 +1046,16 @@ export function createDemoClient(
     },
     async listAllStations() {
       return { data: await stations(), truncated: false };
+    },
+    async getLocation(locationId) {
+      const l = (await locations()).find((x) => x.id === locationId);
+      if (!l)
+        throw new IvoraError(404, "location_not_found", "Unknown demo site");
+      return l;
+    },
+    // Demo sites carry their sample key already (withDemoSiteKeys); nothing is kept.
+    async mergeLocationMetadata(locationId) {
+      return this.getLocation(locationId);
     },
     // Same reference, same record, like the API's idempotent replays.
     async createLocation(input: LocationInput) {
@@ -1016,8 +1131,23 @@ export function createDemoClient(
         !(await locations()).some((l) => l.id === input.location_id)
       )
         throw new IvoraError(404, "location_not_found", "Unknown demo site");
+      if (input.charger_id !== undefined) {
+        const f = await fleet.load();
+        const own = f.stations.find((s) => s.id === stationId);
+        // Sample stations have connected; a station's identity changes only before.
+        if (!own || (own.connect_at !== null && now() >= own.connect_at))
+          throw new IvoraError(
+            409,
+            "station_connected",
+            "The charger has connected under its name",
+          );
+      }
       await update((f) => {
         const own = f.stations.find((s) => s.id === stationId);
+        if (own && input.charger_id !== undefined) {
+          own.name = input.charger_id;
+          own.by_name = false;
+        }
         if (input.location_id === undefined) return;
         if (own) own.location_id = input.location_id;
         else f.moved[String(stationId)] = input.location_id;
@@ -1155,6 +1285,65 @@ export function createDemoClient(
       return {
         data,
         next_cursor: rows.length > limit ? data[data.length - 1].id : null,
+      };
+    },
+    // Like the API: newest first by transaction ID, filtered, with the fuller list
+    // items; the cursor has Ivora's shape (base64url of {"order":"desc","id":N}).
+    async listSessions(q) {
+      const limit = q.limit ?? 100;
+      const from = q.started_from ? Date.parse(q.started_from) : -Infinity;
+      const to = q.started_to ? Date.parse(q.started_to) : Infinity;
+      const before = q.cursor ? demoCursorId(q.cursor) : Infinity;
+      const names = new Map((await stations()).map((s) => [s.id, s.name]));
+      const rows = (await reportData()).transactions
+        .filter((t) => {
+          const at = t.started_at ? Date.parse(t.started_at) : NaN;
+          return (
+            at >= from &&
+            at < to &&
+            (q.active === undefined || (t.active === true) === q.active) &&
+            (q.station_id === undefined || t.station_id === q.station_id) &&
+            t.id < before
+          );
+        })
+        .sort((a, b) => b.id - a.id);
+      const page = rows.slice(0, limit);
+      return {
+        data: page.map((t) => ({
+          ...t,
+          station_name: names.get(t.station_id ?? 0) ?? null,
+        })),
+        next_cursor:
+          rows.length > limit
+            ? demoSessionCursor(page[page.length - 1].id)
+            : null,
+      };
+    },
+    // Like the API: newest first by (created_at, id); the cursor is a `bcur_` token.
+    async listBills(q) {
+      const limit = q.limit ?? 100;
+      const from = q.created_from ? Date.parse(q.created_from) : -Infinity;
+      const to = q.created_to ? Date.parse(q.created_to) : Infinity;
+      const key = (b: Bill) => `${b.created_at}|${b.id}`;
+      const before = q.cursor ? demoBillCursorKey(q.cursor) : null;
+      const rows = (await reportData()).bills
+        .filter((b) => {
+          const at = Date.parse(b.created_at);
+          return (
+            at >= from &&
+            at < to &&
+            (q.station_id === undefined || b.station_id === q.station_id) &&
+            (before === null || key(b) < before)
+          );
+        })
+        .sort((a, b) => (key(a) < key(b) ? 1 : -1));
+      const page = rows.slice(0, limit);
+      return {
+        data: page,
+        next_cursor:
+          rows.length > limit
+            ? demoBillCursor(key(page[page.length - 1]))
+            : null,
       };
     },
     async findToken(externalReference) {
@@ -1439,6 +1628,13 @@ export function createDemoClient(
     },
     // One payment per bill: the same key (or a later one) answers with the same payment.
     async createPayment(input, key) {
+      // Demo payments return to the demo's own pages: there are no return domains.
+      if (input.return_url !== undefined)
+        throw new IvoraError(
+          409,
+          "return_url_not_verified",
+          "Demo mode has no return domains.",
+        );
       const p = await update((f) => {
         const b = f.bills?.find((x) => x.id === input.bill_id);
         if (!b)
@@ -1452,6 +1648,24 @@ export function createDemoClient(
         return b;
       });
       return paymentView(p);
+    },
+    // Demo payments return to the demo's own pages: there are no return domains.
+    async listReturnDomains() {
+      return [];
+    },
+    async createReturnDomain() {
+      throw new IvoraError(
+        409,
+        "demo_mode",
+        "Demo mode has no return domains: the demo uses its own pages.",
+      );
+    },
+    async verifyReturnDomain() {
+      throw new IvoraError(
+        409,
+        "demo_mode",
+        "Demo mode has no return domains: the demo uses its own pages.",
+      );
     },
     async getTariff(tariffId) {
       const def = await tariffs(tariffId);
@@ -1552,7 +1766,7 @@ export function createDemoClient(
       const { transactions: txs, bills } = await reportData();
       return demoStats(q, txs, bills, await stations(), now());
     },
-  };
+  });
 
   /** The visitor's sessions and bills, then the sample history's. */
   async function reportData() {

@@ -1,6 +1,7 @@
 import "server-only";
 import { sameId } from "@/lib/ocpi/locations";
 import { mode } from "@/lib/server/demo";
+import { logText } from "@/lib/server/log-error";
 import { clientKey, rateLimit } from "@/lib/server/rate-limit";
 import { displayPrice, previewCost, primaryTariff } from "./pricing";
 import { locationStore, visiblePeerIds } from "./registry";
@@ -8,11 +9,13 @@ import {
   locationDetail,
   parseLocationAppId,
   parseSearchQuery,
+  priceMoment,
   searchLocations,
   SearchQueryError,
   tariffsFor,
   tariffsOfLocation,
 } from "./search";
+import { searchPlaces } from "./places";
 import type { StoredLocation } from "./store";
 
 /**
@@ -61,10 +64,8 @@ function limited(
 }
 
 const failed = (what: string, e: unknown) => {
-  // Name the error only: messages may carry database or peer details.
-  console.error(
-    `Location API ${what} failed: ${e instanceof Error ? e.name : "unknown error"}`,
-  );
+  // logText adds a message only for errors built from a table or endpoint and a status.
+  console.error(`Location API ${what} failed: ${logText(e)}`);
   return json({ error: "Something went wrong" }, 500);
 };
 
@@ -79,11 +80,8 @@ export async function searchResponse(request: Request): Promise<Response> {
     throw e;
   }
   try {
-    const result = await searchLocations(
-      locationStore(),
-      await visiblePeerIds(),
-      query,
-    );
+    const search = query.group === "place" ? searchPlaces : searchLocations;
+    const result = await search(locationStore(), await visiblePeerIds(), query);
     return json({ mode: mode(), ...result });
   } catch (e) {
     return failed("search", e);
@@ -181,7 +179,10 @@ export async function previewResponse(
     return json({
       mode: mode(),
       display_only: true,
-      price: displayPrice(tariff),
+      price: displayPrice(
+        tariff,
+        priceMoment(connector, session.start, held.location.time_zone),
+      ),
       preview: previewCost(tariff, {
         ...session,
         timeZone: held.location.time_zone,

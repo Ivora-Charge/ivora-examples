@@ -1,11 +1,13 @@
 import "server-only";
-import type { HoldResult, PreAuth } from "@/lib/commands/pre-auth";
+import { isGuestRef } from "@/lib/guests/ref";
+import type { HoldCode, HoldResult, PreAuth } from "@/lib/commands/pre-auth";
 import type { Command } from "@/lib/commands/store";
 import { primaryTariff } from "@/lib/locations/pricing";
 import { tariffsFor, tariffsOfLocation } from "@/lib/locations/search";
 import { sameId } from "@/lib/ocpi/locations";
 import { config } from "@/lib/server/config";
 import { isDemo } from "@/lib/server/demo";
+import { endCardStep } from "./card-step";
 import { paymentDeps, type PaymentDeps } from "./registry";
 import { audit, cancelHold, holdKey, nowOf } from "./settle";
 import type { Payment } from "./store";
@@ -35,8 +37,25 @@ import {
 export const UNCERTAIN_KEEP_MS = 30 * 60_000;
 /** When Stripe does not say how long a hold lasts: 7 days, the usual card rule. */
 export const DEFAULT_HOLD_DAYS = 7;
+/**
+ * Live holds need the payment sweep (the cron route, every minute): it releases the
+ * holds of starts that never charged and settles CDRs the events missed. A hold is
+ * refused when the sweep has not finished a pass for this long.
+ */
+export const SWEEP_MAX_AGE_MS = 5 * 60_000;
 
-const fail = (reason: string): HoldResult => ({ ok: false, reason });
+const fail = (code: HoldCode, reason: string): HoldResult => ({
+  ok: false,
+  code,
+  reason,
+});
+
+/** The machine code of a refused card, by Stripe's code. */
+export function declineCode(e: StripeError): HoldCode {
+  if (e.code === "authentication_required") return "authentication_required";
+  if (e.code === "expired_card") return "expired_card";
+  return e.isCardError ? "card_declined" : "error";
+}
 
 /** Driver-facing words for a refused card, by Stripe's code. Never card details. */
 export function declineReason(e: StripeError): string {
@@ -80,6 +99,16 @@ export async function holdCurrency(
   return currencies.size === 1 ? [...currencies][0] : config.defaultCurrency;
 }
 
+/** True when the payment sweep finished a pass within SWEEP_MAX_AGE_MS. */
+export async function sweepIsRecent(
+  deps: Pick<PaymentDeps, "payments" | "now">,
+): Promise<boolean> {
+  const at = await deps.payments.lastSweptAt();
+  return (
+    at !== null && nowOf(deps).getTime() - Date.parse(at) <= SWEEP_MAX_AGE_MS
+  );
+}
+
 /** When the card network drops a hold, from Stripe's capture_before. */
 export function holdExpiry(pi: PaymentIntent, now: Date): string {
   const before = chargeOf(pi)?.payment_method_details?.card?.capture_before;
@@ -94,18 +123,37 @@ export async function placeHold(
   deps: PaymentDeps,
 ): Promise<HoldResult> {
   const demo = isDemo();
+  // The saved-card, off-session hold is an account's. A guest's hold is placed on the
+  // guest's own card step, on-session; a guest never takes this path.
+  if (isGuestRef(c.driverRef))
+    return fail("error", "Sign in to the app to charge.");
   const driver = await deps.accounts.getDriver(c.driverRef);
-  if (!driver) return fail("Sign in to the app to charge.");
+  if (!driver) return fail("error", "Sign in to the app to charge.");
   if (driver.status !== "active")
-    return fail("This account may not charge. Contact support.");
+    return fail(
+      "account_blocked",
+      "This account may not charge. Contact support.",
+    );
   if (!demo && !deps.stripe)
-    return fail("Payments are not set up on this network yet.");
+    return fail("not_set_up", "Payments are not set up on this network yet.");
+  if (!demo && !(await sweepIsRecent(deps))) {
+    console.error(
+      "Card holds refused: the payment sweep (/api/cron/ocpi-sync) has not run in the last 5 minutes",
+    );
+    return fail(
+      "paused",
+      "Payments are paused on this network right now. Try again later.",
+    );
+  }
   if (!driver.defaultPaymentMethodId || (!demo && !driver.stripeCustomerId))
-    return fail("Add a payment card in the app before you charge.");
+    return fail("no_card", "Add a payment card in the app before you charge.");
   const currency = await holdCurrency(c, deps);
   const amount = config.holdAmounts[currency];
   if (!amount)
-    return fail(`This network takes no app payments in ${currency}.`);
+    return fail(
+      "currency",
+      `This network takes no app payments in ${currency}.`,
+    );
 
   const now = nowOf(deps);
   let p: Payment | null =
@@ -122,7 +170,7 @@ export async function placeHold(
   if (!p) throw new Error("Payment disappeared");
   if (p.status === "held") return { ok: true, reference: p.id };
   if (p.status !== "pending")
-    return fail("The payment check failed. Try again.");
+    return fail("error", "The payment check failed. Try again.");
   await audit(deps, "payment.hold", p, { amount, currency });
 
   if (demo) {
@@ -141,7 +189,7 @@ export async function placeHold(
     );
     return held
       ? { ok: true, reference: held.id }
-      : fail("The payment check failed. Try again.");
+      : fail("error", "The payment check failed. Try again.");
   }
 
   let pi: PaymentIntent;
@@ -168,7 +216,7 @@ export async function placeHold(
       );
       if (p)
         await audit(deps, "payment.hold_failed", p, { code: e.code ?? e.type });
-      return fail(declineReason(e));
+      return fail(declineCode(e), declineReason(e));
     }
     if (e instanceof StripeUnknownError) {
       // A hold may exist on the card. The webhook cancels it when it reports one
@@ -184,7 +232,10 @@ export async function placeHold(
         nowOf(deps).toISOString(),
       );
       if (p) await audit(deps, "payment.hold_unknown", p);
-      return fail("The payment check didn't answer. Try again in a minute.");
+      return fail(
+        "error",
+        "The payment check didn't answer. Try again in a minute.",
+      );
     }
     throw e;
   }
@@ -208,11 +259,15 @@ export async function placeHold(
       await audit(deps, "payment.hold_failed", failed, { status: pi.status });
       await cancelHold(failed, deps, "hold-not-usable").catch(() => undefined);
     }
-    return fail(
-      pi.status === "requires_action"
-        ? "Your bank wants to confirm this card. Add it again in the app, or choose another card."
-        : "Your card was declined. Choose another card in the app.",
-    );
+    return pi.status === "requires_action"
+      ? fail(
+          "authentication_required",
+          "Your bank wants to confirm this card. Add it again in the app, or choose another card.",
+        )
+      : fail(
+          "card_declined",
+          "Your card was declined. Choose another card in the app.",
+        );
   }
 
   const card = chargeOf(pi)?.payment_method_details?.card;
@@ -229,7 +284,7 @@ export async function placeHold(
     },
     nowOf(deps).toISOString(),
   );
-  if (!held) return fail("The payment check failed. Try again.");
+  if (!held) return fail("error", "The payment check failed. Try again.");
   await audit(deps, "payment.held", held, {
     amount: held.authorizedAmount,
     currency,
@@ -240,8 +295,9 @@ export async function placeHold(
 
 /**
  * Releases the hold of a start that ended without charging. When we never learnt
- * whether the charger started (`uncertain`), the hold is kept for UNCERTAIN_KEEP_MS in
- * case a session appears; the payment sweep then releases it if none did.
+ * whether the charger started (`uncertain`), or it accepted the start but no session
+ * has come yet, the hold is kept for UNCERTAIN_KEEP_MS in case a session appears; the
+ * payment sweep then releases it if none did.
  */
 export async function releaseHold(
   c: Command,
@@ -249,6 +305,13 @@ export async function releaseHold(
   deps: PaymentDeps,
 ): Promise<void> {
   const p = await deps.payments.getByCommand(c.id);
+  // A guest start that ended during its card step: close the card step on Stripe, and
+  // cancel a hold that came for it (lib/payments/card-step.ts). Only the change that
+  // ended the start gets here, so a late end never touches a start that was sent.
+  if (p && p.status === "pending" && isGuestRef(c.driverRef)) {
+    await endCardStep(c, p, deps);
+    return;
+  }
   // No payment, or a hold still being placed: startSession releases again after it.
   if (!p || p.status !== "held") return;
   const now = nowOf(deps);

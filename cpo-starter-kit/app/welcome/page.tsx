@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { isDemo, config } from "@/lib/server/env";
-import { visibleModules } from "@/lib/modules";
+import { moduleBySlug } from "@/lib/modules";
 import { brand } from "@/brand/brand";
 import { Icon } from "@/brand/icons";
 import { Logo } from "@/brand/Logo";
@@ -12,19 +12,43 @@ const FLOWS = [
   {
     icon: "onboarding",
     title: "Set up in an afternoon",
-    text: "A checklist walks you through your company, your brand on the driver pages and card payments.",
+    text: "A checklist covers your company, your brand and card payments.",
   },
   {
     icon: "chargers",
     title: "Run your chargers",
-    text: "Add chargers, watch them live, start and stop sessions, and print QR stickers for the bays.",
+    text: "Add and test chargers, print QR stickers; watch sessions live.",
   },
   {
     icon: "pricing",
     title: "Get paid",
-    text: "Set prices; drivers scan, pay by card and charge. Reports show what was collected.",
+    text: "Set prices; drivers scan and pay by card. Reports show what was collected.",
   },
 ];
+
+/**
+ * The sections every operator has, whatever the module switches say. Listed by name
+ * rather than filtered from MODULES: some optional sections (Hosts) carry no optional
+ * flag there, and this page reads no operator data, so it cannot ask the switches.
+ */
+const ALWAYS_ON = [
+  "overview",
+  "onboarding",
+  "chargers",
+  "live",
+  "pricing",
+  "reports",
+  "team",
+  "settings",
+].map(moduleBySlug);
+
+/**
+ * Landing wording where the shared summary in lib/modules.ts promises more than every
+ * operator has: remote commands are an optional module, so the Live line leaves them out.
+ */
+const LANDING_SUMMARY: Record<string, string> = {
+  live: "A map and list of chargers with live status, faults and sessions.",
+};
 
 const WHO = [
   ["A small operator", "A car park, a hotel or a few retail sites."],
@@ -111,7 +135,6 @@ export default function Page() {
       Sign in
     </Link>
   );
-  const modules = visibleModules({ fleet: config.fleetModule });
   return (
     <>
       <PublicHeader toggle>{cta}</PublicHeader>
@@ -121,10 +144,10 @@ export default function Page() {
             <p className="eyebrow">
               {brand.name} for {config.operatorName}
             </p>
-            <h1 id="hero-heading">{brand.tagline}</h1>
+            <h1 id="hero-heading">The back office for your charging network</h1>
             <p className="lede">
-              Chargers, prices, live sessions, reports and your team in one calm
-              place, with your own brand on the pages drivers pay on.
+              Chargers, prices, drivers&apos; card payments and reports in one
+              place, on your own domain and in your own brand.
             </p>
             <div className="actions">
               {cta}
@@ -177,17 +200,23 @@ export default function Page() {
           </div>
           <div className="card">
             <h2>What is inside</h2>
-            <ul className="module-list">
-              {modules.map((m) => (
+            <ul className="inside-list">
+              {ALWAYS_ON.map((m) => (
                 <li key={m.slug}>
                   <Icon name={m.slug} />
                   <span>
                     <strong>{m.label}</strong>
-                    <span className="muted">{m.summary}</span>
+                    <span className="muted">
+                      {LANDING_SUMMARY[m.slug] ?? m.summary}
+                    </span>
                   </span>
                 </li>
               ))}
             </ul>
+            <p className="muted">
+              Optional modules (site hosts, fleet and RFID cards, roaming,
+              remote commands and more) are turned on in Settings.
+            </p>
           </div>
         </section>
 

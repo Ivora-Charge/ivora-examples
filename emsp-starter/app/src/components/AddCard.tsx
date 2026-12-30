@@ -13,22 +13,34 @@ import { brand } from "../theme";
 import { Button } from "./Controls";
 
 /**
- * "Add a card" on iOS and Android: Stripe's PaymentSheet saves the card on the
- * network's own Stripe account, from a SetupIntent the server makes. The card number
- * never touches this app's code or the server. The web build says to add cards in the
- * phone app (AddCard.web.tsx). In demo mode there is nothing to save: the demo cards
- * are already there.
+ * Whether "Add a card" works in place, on the confirm screen: on the web Stripe's page
+ * comes back to that screen. The phone apps add cards in Wallet.
  */
-export function AddCard({
-  token,
-  onDone,
-  onError,
-}: {
+export const addCardHere = false;
+
+/** What both builds' "Add a card" take (see AddCard.web.tsx). */
+export type AddCardProps = {
   token: string;
+  /** The look: primary where adding a card is the next step. Default secondary. */
+  variant?: "primary" | "secondary";
   /** `saved` after a new card; `demo` when demo mode saves none. */
   onDone: (outcome: "saved" | "demo") => void;
   onError: (message: string) => void;
-}) {
+};
+
+/**
+ * "Add a card" on iOS and Android: Stripe's PaymentSheet saves the card on the
+ * network's own Stripe account, from a SetupIntent the server makes. The card number
+ * never touches this app's code or the server. The web build opens Stripe's hosted
+ * page instead (AddCard.web.tsx). In demo mode there is nothing to save: the demo
+ * cards are already there.
+ */
+export function AddCard({
+  token,
+  variant = "secondary",
+  onDone,
+  onError,
+}: AddCardProps) {
   const [busy, setBusy] = useState(false);
   const add = async () => {
     setBusy(true);
@@ -75,7 +87,7 @@ export function AddCard({
     <Button
       label={t("wallet.add")}
       icon="card"
-      variant="secondary"
+      variant={variant}
       busy={busy}
       onPress={() => void add()}
       testID="add-card"

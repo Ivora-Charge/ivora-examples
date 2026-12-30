@@ -41,6 +41,51 @@ export type DisplayComponent = {
   text: string;
   /** When it applies, for example ["Mon–Fri", "08:00–20:00"]. Empty: always. */
   conditions: string[];
+  /**
+   * Only in `now.others`: this rate comes later in a session and is added to what
+   * applies now, instead of being an alternative to it. Says from when, for example
+   * ["after 45 min"].
+   */
+  later?: string[];
+};
+
+/** What a driver who starts a session at a given moment is told. */
+export type PriceNow = {
+  /**
+   * Per dimension, in the order energy, time, parking, flat: the first rate that holds
+   * as the session starts (OCPI first match). Its `conditions` are those of its own
+   * element; empty when it has none. A dimension with no such rate is left out.
+   */
+  components: DisplayComponent[];
+  /**
+   * Rates that come before one in `components` in the tariff and price its dimension
+   * instead when the car charges at a power or current they name ("at 50 kW or more").
+   * Each keeps its condition. Shown beside what applies now, never as a later rate.
+   */
+  tiers: DisplayComponent[];
+  /**
+   * The other rates, each with when it applies in `conditions`. One that starts later
+   * in a session and adds to what applies now also has `later`.
+   */
+  others: DisplayComponent[];
+  /**
+   * A dimension has several different rates without conditions. Only the first
+   * applies; the others are in neither list.
+   */
+  unexplained: boolean;
+};
+
+/**
+ * A moment at a location: restriction times and days are on its local clock. The
+ * connector's limits, when known, settle power and current tiers it can never reach
+ * or never exceed.
+ */
+export type PriceMoment = {
+  at: Date;
+  timeZone: string;
+  maxPowerKw?: number;
+  /** Summed over all phases, as OCPI min_current and max_current are. */
+  maxCurrentA?: number;
 };
 
 export type DisplayPrice = {
@@ -49,6 +94,8 @@ export type DisplayPrice = {
   type?: Tariff["type"];
   free: boolean;
   components: DisplayComponent[];
+  /** Only when a moment was given. */
+  now?: PriceNow;
   minPrice?: string;
   maxPrice?: string;
   /** The CPO's own description, when it gave one. */
@@ -259,8 +306,14 @@ function money(p: { excl_vat: number; incl_vat?: number }, currency: string) {
     : `${formatMoney(p.excl_vat, currency)} excl. VAT`;
 }
 
-export function displayPrice(t: Tariff, language = "en"): DisplayPrice {
+export function displayPrice(
+  t: Tariff,
+  moment?: PriceMoment,
+  language = "en",
+): DisplayPrice {
   const components: DisplayComponent[] = [];
+  /** The element of each component, in the same order. */
+  const elements: TariffElement[] = [];
   const seenRestricted = new Set<TariffDimensionType>();
   for (const e of t.elements) {
     const conditions = describeRestrictions(e.restrictions);
@@ -274,6 +327,7 @@ export function displayPrice(t: Tariff, language = "en"): DisplayPrice {
           : c.type === "PARKING_TIME"
             ? `${amount} per hour parking`
             : `${amount} per ${unit}`;
+      elements.push(e);
       components.push({
         type: c.type,
         unit,
@@ -313,6 +367,7 @@ export function displayPrice(t: Tariff, language = "en"): DisplayPrice {
       ? "Free"
       : `${line || "Price varies"}${varies && line ? "; varies at other times" : ""}`,
   };
+  if (moment) value.now = priceNow(components, elements, moment);
   if (t.type) value.type = t.type;
   if (t.min_price) value.minPrice = money(t.min_price, t.currency);
   if (t.max_price) value.maxPrice = money(t.max_price, t.currency);
@@ -465,6 +520,244 @@ function active(t: Tariff, type: TariffDimensionType, m: Moment) {
     if (c && restrictionsMatch(e.restrictions, m)) return { index: i, c };
   }
   return undefined;
+}
+
+/** The order a driver reads the dimensions in: what is used first, the fee last. */
+const SHOWN: TariffDimensionType[] = ["ENERGY", "TIME", "PARKING_TIME", "FLAT"];
+
+/**
+ * Whether an element's power and current restrictions hold at a connector: "always"
+ * when no car can break them there (or there are none), "never" when no car can meet
+ * them, "maybe" when it depends on the car.
+ */
+function atConnector(
+  r: TariffRestrictions = {},
+  maxPowerKw?: number,
+  maxCurrentA?: number,
+): "always" | "never" | "maybe" {
+  let value: "always" | "maybe" = "always";
+  const limit = (min?: number, max?: number, top?: number) => {
+    const known = top !== undefined && top > 0;
+    // The car can always charge more slowly than the connector allows.
+    if (min !== undefined && min > 0) {
+      if (known && top < min) return "never";
+      value = "maybe";
+    }
+    if (max !== undefined && !(known && top < max)) value = "maybe";
+    return undefined;
+  };
+  return (
+    limit(r.min_power, r.max_power, maxPowerKw) ??
+    limit(r.min_current, r.max_current, maxCurrentA) ??
+    value
+  );
+}
+
+/**
+ * Whether an element can price a session at its start: its time, day and date hold,
+ * nothing has to be used up first (duration, energy) and it is not for a reservation.
+ * Power and current are not judged here.
+ */
+function holdsAtStart(r: TariffRestrictions = {}, start: Moment): boolean {
+  const {
+    min_power: _minPower,
+    max_power: _maxPower,
+    min_current: _minCurrent,
+    max_current: _maxCurrent,
+    ...known
+  } = r;
+  return restrictionsMatch(known, start);
+}
+
+type Rate = { c: DisplayComponent; e: TariffElement };
+
+/** Whether a rate waits for time or energy to be used up before it can apply. */
+const startsLater = (r: TariffRestrictions = {}) =>
+  (r.min_duration ?? 0) > 0 || (r.min_kwh ?? 0) > 0;
+
+/** Whether two rates can never hold at the same point of a session. */
+function apart(a: TariffRestrictions = {}, b: TariffRestrictions = {}) {
+  const endsBefore = (max: number | undefined, min: number | undefined) =>
+    max !== undefined && min !== undefined && max <= min;
+  return (
+    endsBefore(a.max_duration, b.min_duration) ||
+    endsBefore(b.max_duration, a.min_duration) ||
+    endsBefore(a.max_kwh, b.min_kwh) ||
+    endsBefore(b.max_kwh, a.min_kwh)
+  );
+}
+
+/**
+ * The rates of one dimension that are added to the price later in a session, each with
+ * the words for when. `rates` are the dimension's, in tariff order, that can apply on
+ * this day at this connector; `pick` is the one that applies as the session starts.
+ *
+ * Only a dimension that costs nothing at the start has them: beside a paid rate, a
+ * later one replaces it (first match) and is no extra fee. They are named only when
+ * every other paid rate of the dimension is one, and no rate before it in the tariff
+ * could price the same part of the session, so that "plus" never counts twice or names
+ * a rate that cannot apply. Two shapes qualify:
+ * - rates with a minimum duration or energy ("after 45 min");
+ * - the rate for any time that follows a free first period ("free for the first
+ *   30 min, then ...").
+ */
+function laterRates(
+  rates: Rate[],
+  pick: Rate | undefined,
+): Map<Rate, string[]> {
+  const none = new Map<Rate, string[]>();
+  if (pick && pick.c.priceE4 > 0) return none;
+  const paid = rates.filter((x) => x !== pick && x.c.priceE4 > 0);
+  if (!paid.length) return none;
+
+  if (pick && paid.length === 1 && rates.indexOf(pick) === 0) {
+    const [next] = paid;
+    const { max_duration, max_kwh, ...rest } = pick.e.restrictions ?? {};
+    const oneLimit = (max_duration === undefined) !== (max_kwh === undefined);
+    if (
+      rates[1] === next &&
+      !restricted(next.e) &&
+      oneLimit &&
+      !Object.keys(rest).length
+    )
+      return new Map([
+        [
+          next,
+          describeRestrictions({
+            min_duration: max_duration,
+            min_kwh: max_kwh,
+          }),
+        ],
+      ]);
+  }
+
+  const clear = paid.every(
+    (x) =>
+      startsLater(x.e.restrictions) &&
+      rates
+        .slice(0, rates.indexOf(x))
+        .every((y) => apart(x.e.restrictions, y.e.restrictions)),
+  );
+  return clear
+    ? new Map(paid.map((x) => [x, describeRestrictions(x.e.restrictions)]))
+    : none;
+}
+
+/**
+ * Whether a rate can apply at some point of a session that starts now: its day, time
+ * and date hold, it is not for a reservation, and the connector can meet its power and
+ * current. How long the session has run and what it has used are not judged.
+ */
+function canApply(
+  r: TariffRestrictions = {},
+  start: Moment,
+  maxPowerKw?: number,
+  maxCurrentA?: number,
+): boolean {
+  const {
+    min_duration: _minDuration,
+    max_duration: _maxDuration,
+    min_kwh: _minKwh,
+    max_kwh: _maxKwh,
+    ...clock
+  } = r;
+  return (
+    holdsAtStart(clock, start) &&
+    atConnector(r, maxPowerKw, maxCurrentA) !== "never"
+  );
+}
+
+/**
+ * The rates of a display price at a moment. `elements[i]` is the element of
+ * `components[i]`. Per dimension, in tariff order (OCPI first match): a rate that
+ * holds at the start whatever the car does is what applies now; a rate before it that
+ * holds at the start but depends on the car's power or current is a tier beside it.
+ * When no rate holds whatever the car does, the first tier is what applies now, with
+ * its condition. Of the other rates, those that are added later in the session are
+ * marked (see `laterRates`), provided there is a price now for them to add to.
+ */
+function priceNow(
+  components: DisplayComponent[],
+  elements: TariffElement[],
+  { at, timeZone, maxPowerKw, maxCurrentA }: PriceMoment,
+): PriceNow {
+  const value: PriceNow = {
+    components: [],
+    tiers: [],
+    others: [],
+    unexplained: false,
+  };
+  const start: Moment = {
+    ...localParts(at, timeZone),
+    kwh: 0,
+    powerKw: 0,
+    seconds: 0,
+  };
+  const withConditions = (x: { c: DisplayComponent; e: TariffElement }) => ({
+    ...x.c,
+    conditions: describeRestrictions(x.e.restrictions),
+  });
+  /** The other rates that are added later in the session, by their `components`. */
+  const later = new Map<DisplayComponent, string[]>();
+  for (const type of SHOWN) {
+    const rates = components
+      .map((c, i) => ({ c, e: elements[i] }))
+      .filter((x) => x.c.type === type);
+    const tiers: typeof rates = [];
+    let pick: (typeof rates)[number] | undefined;
+    for (const x of rates) {
+      if (!holdsAtStart(x.e.restrictions, start)) continue;
+      const fit = atConnector(x.e.restrictions, maxPowerKw, maxCurrentA);
+      if (fit === "never") continue;
+      if (fit === "maybe") tiers.push(x);
+      else {
+        pick = x;
+        break;
+      }
+    }
+    pick ??= tiers.shift();
+    if (pick) value.components.push(withConditions(pick));
+    value.tiers.push(...tiers.map(withConditions));
+    // A session fee is charged once, as the session starts: none comes later.
+    if (type !== "FLAT")
+      for (const [x, words] of laterRates(
+        rates.filter((x) =>
+          canApply(x.e.restrictions, start, maxPowerKw, maxCurrentA),
+        ),
+        pick,
+      ))
+        later.set(x.c, words);
+    const always = rates.filter((x) => !restricted(x.e));
+    if (
+      always.some(
+        (x) =>
+          x.c.priceE4 !== always[0].c.priceE4 ||
+          x.c.vatIncluded !== always[0].c.vatIncluded,
+      )
+    )
+      value.unexplained = true;
+    // Of the rates without conditions, only the first can ever apply.
+    value.others.push(
+      ...rates
+        .filter(
+          (x) =>
+            x !== pick &&
+            !tiers.includes(x) &&
+            (restricted(x.e) || x === always[0]),
+        )
+        .map((x) => x.c),
+    );
+  }
+  // A kind that costs nothing at any time is not shown, so it is no price to add to.
+  const priced = value.components.some((now) =>
+    components.some((c) => c.type === now.type && c.priceE4 > 0),
+  );
+  if (priced)
+    value.others = value.others.map((c) => {
+      const words = later.get(c);
+      return words ? { ...c, later: words } : c;
+    });
+  return value;
 }
 
 /** Line amounts are exact fractions of E4 units over this: lcm(1000 Wh, 3600 s). */

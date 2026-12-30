@@ -1,55 +1,77 @@
 name: emsp-starter
 
+# Called from ci.yml, which decides when it runs. Can also be run by hand.
 on:
-  pull_request:
-    paths:
-      - "emsp-starter/**"
-      - "tools/check-migrations/**"
-      - ".github/workflows/emsp-starter.yml"
-  push:
-    branches: [main, preproduction]
-    paths:
-      - "emsp-starter/**"
-      - "tools/check-migrations/**"
-      - ".github/workflows/emsp-starter.yml"
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# One run per workflow and PR: a new push to a PR cancels its older run.
-# Pushes to branches (preproduction, main) are never cancelled, so every
-# merge commit is verified.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
   server:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: emsp-starter/server
+    # A throwaway Postgres for the two-connection party-claims test
+    # (tests/ocpi-party-claims-postgres.test.ts). It holds no data beyond the test run
+    # and is reachable only from this job.
+    services:
+      postgres:
+        # Pinned by digest, like the actions above; update tag and digest together.
+        image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: emsp-starter/server/package-lock.json
+          cache-dependency-path: |
+            emsp-starter/server/package-lock.json
+            emsp-starter/app/package-lock.json
       - run: npm ci
       - run: npm run format:check
       - run: npm run typecheck
       # The 10-30 rule, with the shared checker in tools/check-migrations.
       - run: npm run check:migrations
       # Unit tests include the PGlite migration tests and the brand-token sync check.
+      # TEST_DATABASE_URL (the service container above) also turns on the real-Postgres
+      # party-claims race test; without it that test skips.
       - run: npm test
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+      # The migration runner through its real entry, npm run db:migrate, on the same
+      # service: all files on a fresh database, nothing on a second run, and a refused
+      # file with a commit; mid-file leaving the database unchanged. The script creates
+      # emsp_migrate_ci (and emsp_migrate_ci_txn) with the race test's Supabase stub,
+      # turns TLS on for the run (the runner requires it) and drops both at the end.
+      - name: Migration runner on Postgres
+        run: node tests/migrate-postgres.mjs
+        env:
+          SUPABASE_DB_URL: postgres://postgres:postgres@localhost:5432/emsp_migrate_ci
       # The OCPI e2e suite, against the mock CPO only. It never runs against a real
       # CPO here: those credentials stay out of the repository (see the server README).
       - run: npm run test:ocpi-e2e
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e
+      # One domain: the driver app at / and the admin at /admin, from one build (server
+      # README: One domain). The script installs and builds the app from its lockfile.
+      - run: npm run build:one-domain
+        env:
+          EXPO_PUBLIC_API_URL: http://localhost:3330
+      - run: npm run test:e2e:one-domain
 
   app:
     runs-on: ubuntu-latest

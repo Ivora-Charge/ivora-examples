@@ -1,7 +1,9 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { CrumbName } from "@/app/ui/shell-breadcrumbs";
 import { requireRole } from "@/lib/server/auth";
-import { config } from "@/lib/server/env";
+import { DRIVER_FALLBACK_NAME, sentenceName } from "@/lib/server/env";
+import { loadDriverName } from "@/lib/server/driver-name";
 import { getChargers, loadCharger } from "@/lib/server/chargers";
 import { qrBase, qrSvg } from "@/lib/server/qr";
 import { stickerUrl } from "@/lib/server/qr-base";
@@ -32,6 +34,7 @@ export default async function Page({
   const base = await qrBase();
   const back = (
     <p className="no-print">
+      <CrumbName path={`/chargers/${c.key}`} label={c.label} />
       <Link href={`/chargers/${c.key}`}>← {c.label}</Link>
     </p>
   );
@@ -45,6 +48,10 @@ export default async function Page({
         </p>
       </>
     );
+  // Who drivers pay, as the charge page names it: the saved business name in live
+  // mode, never the template brand or the staff placeholder.
+  const payee = await loadDriverName(me.operatorId);
+  const driverName = sentenceName(payee ?? DRIVER_FALLBACK_NAME);
   const coded = c.connectors.filter((k) => k.code);
   const stickers = await Promise.all(
     coded.map(async (k) => {
@@ -60,6 +67,13 @@ export default async function Page({
         <p className="notice no-print" role="note">
           Demo stickers point at this demo&apos;s own address and are marked
           &quot;Demo, not for printing&quot;.
+        </p>
+      )}
+      {!payee && (
+        <p className="notice no-print" role="note">
+          Set your business name in{" "}
+          <Link href="/onboarding?step=company">Company details</Link> or
+          OPERATOR_NAME; drivers can&apos;t pay until it is set.
         </p>
       )}
       {stickers.length === 0 ? (
@@ -88,7 +102,7 @@ export default async function Page({
                 />
                 <p className="sticker-connector">Connector {s.number}</p>
                 <p className="sticker-name">
-                  {config.operatorName} · {c.label}
+                  {driverName} · {c.label}
                 </p>
                 <p className="sticker-code">Code {s.code}</p>
                 <p className="sticker-url">{s.url}</p>

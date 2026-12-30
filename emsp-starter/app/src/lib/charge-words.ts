@@ -7,10 +7,19 @@ import type { Card, StartProblem, StopCode } from "./charging";
  */
 const PROBLEM: Record<StartProblem, () => string> = {
   card: () => t("start.problem.card"),
+  cardAuth: () => t("start.problem.cardAuth"),
+  cardExpired: () => t("start.problem.cardExpired"),
+  paused: () => t("start.problem.paused"),
+  notSetUp: () => t("start.problem.notSetUp"),
+  noCard: () => t("start.problem.noCard"),
+  blocked: () => t("start.problem.blocked"),
+  currency: () => t("start.problem.currency"),
+  payError: () => t("start.problem.payError"),
   notSupported: () => t("start.problem.notSupported"),
   occupied: () => t("start.problem.occupied"),
   inoperative: () => t("start.problem.inoperative"),
   timedOut: () => t("start.problem.timedOut"),
+  notSent: () => t("start.problem.notSent"),
   failed: () => t("start.problem.failed"),
 };
 
@@ -58,6 +67,13 @@ export function stopText(
           amount: i18n.minor(amount.minor, amount.currency),
         })
       : t("charge.declinedShort");
+  if (code === "hold_limit_reached")
+    return amount
+      ? t("guest.stoppedHold", {
+          amount: i18n.minor(amount.minor, amount.currency),
+        })
+      : t("charge.stoppedByUs");
+  if (code === "session_limit_reached") return t("guest.stoppedLimit");
   if (code === "other") return t("charge.stoppedByUs");
   return null;
 }

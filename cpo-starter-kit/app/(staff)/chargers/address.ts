@@ -3,6 +3,6 @@
 /** Shown next to the project address (connection_base_url). */
 export const PASSWORD_ONLY_LINE = "Password only is fine on this address.";
 
-/** The README paragraph on moving a charger registered by name to the project address. */
-export const MOVE_README_URL =
-  "https://github.com/Ivora-Charge/ivora-examples/tree/main/cpo-starter-kit#moving-a-charger-registered-by-name";
+/** Why a charger registered by name should move, in one line. */
+export const MOVE_REASON =
+  "The legacy address needs a username as well as the password, which many chargers can't send; the project address takes the password alone, and the password moves with it.";

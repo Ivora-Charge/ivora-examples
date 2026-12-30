@@ -19,6 +19,39 @@ async function scan(page: Page) {
     );
 }
 
+/**
+ * Waits for the map camera to stop. After a tap on a place the map flies to it for about
+ * 600 ms, and markers slide across the page edge meanwhile. axe only counts the text of a
+ * marker that is on screen, so a marker half out of view reads "22 3" without its "kW",
+ * which is not in the marker's name: a mismatch that is there for a few frames only and
+ * shows up when the machine is busy (two workers). Polls until the markers stay put.
+ */
+async function settle(page: Page) {
+  let last = "";
+  await expect
+    .poll(
+      async () => {
+        const now = await page.evaluate(() =>
+          [
+            ...document.querySelectorAll(
+              '[data-testid^="marker-"], [data-testid="cluster"]',
+            ),
+          ]
+            .map((m) => {
+              const r = m.getBoundingClientRect();
+              return `${Math.round(r.left)},${Math.round(r.top)}`;
+            })
+            .join(";"),
+        );
+        const still = now === last;
+        last = now;
+        return still;
+      },
+      { intervals: [300] },
+    )
+    .toBe(true);
+}
+
 for (const scheme of ["light", "dark"] as const)
   test(`axe finds nothing on the map, a charger and sign-in (${scheme})`, async ({
     page,
@@ -27,10 +60,12 @@ for (const scheme of ["light", "dark"] as const)
     await page.route(TILES, (r) => r.abort());
     await page.goto("/");
     await expect(page.getByTestId("place-Station Square")).toBeVisible();
+    await settle(page);
     expect(await scan(page)).toEqual([]);
 
     await page.getByTestId("place-Station Square").click();
     await expect(page.getByTestId("detail-price")).toBeVisible();
+    await settle(page);
     expect(await scan(page)).toEqual([]);
 
     await page.getByTestId("detail-close").click();

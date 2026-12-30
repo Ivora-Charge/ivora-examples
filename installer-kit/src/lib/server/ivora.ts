@@ -108,7 +108,7 @@ export class IvoraClient {
    * outcome_unknown) reuses that same key so the action happens at most once.
    */
   async request<T>(
-    method: "GET" | "POST" | "PUT",
+    method: "GET" | "POST" | "PUT" | "PATCH",
     resource: string,
     schema: z.ZodType<T>,
     opts: { body?: unknown; key?: string } = {},
@@ -170,7 +170,7 @@ export class IvoraClient {
 
   /** Dispatch an operation and wait briefly for the charger's answer. */
   async operation(
-    method: "POST" | "PUT",
+    method: "POST" | "PUT" | "PATCH",
     resource: string,
     body: unknown,
     key: string,
@@ -336,9 +336,32 @@ export function liveBackend(client: IvoraClient): Backend {
       return { stationId: String(station.id), ...addressOf(station) };
     },
 
+    async moveToProjectAddress(stationId, chargerId, key) {
+      // The operation's result is the updated station; read it again to be sure.
+      const op = await client.operation(
+        "PATCH",
+        `stations/${stationId}`,
+        { charger_id: chargerId },
+        key,
+      );
+      if (op.status !== "succeeded")
+        throw new HttpError(
+          503,
+          "move_unconfirmed",
+          "Ivora has not confirmed the move yet. Refresh the charger in a minute to see its address.",
+        );
+      return addressOf(
+        await client.request("GET", `stations/${stationId}`, stationSchema),
+      );
+    },
+
     async setPassword(stationId, password, key) {
       // A new station is offline, so Ivora stores the password for its first
       // connection. The password is never returned or logged by the API.
+      // Later: the platform's credentials answer is expected to state an
+      // explicit outcome (still pending with a 202, applied, rejected or
+      // unconfirmed). Once it does, read that outcome and poll while it is
+      // pending here, instead of trusting any 2xx answer.
       const op = await client.operation(
         "PUT",
         `stations/${stationId}/credentials`,

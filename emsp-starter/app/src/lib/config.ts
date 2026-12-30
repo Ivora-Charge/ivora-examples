@@ -5,6 +5,11 @@
  * literally.
  */
 const clean = (v: string | undefined) => v?.trim() || undefined;
+/** A link the app may open: https only, anything else counts as not set. */
+const httpsUrl = (v: string | undefined) => {
+  const url = clean(v);
+  return url && /^https:\/\//i.test(url) ? url : undefined;
+};
 
 export const config = {
   /** Origin of the eMSP Starter server, without a trailing slash. Empty in offline demo. */
@@ -24,14 +29,38 @@ export const config = {
   get mapStyleDark(): string | undefined {
     return clean(process.env.EXPO_PUBLIC_MAP_STYLE_URL_DARK);
   },
+  /**
+   * The network's terms and privacy notice (https links) and its support address, for
+   * charging without an account: shown before the card, where the driver accepts them.
+   * The deployer supplies all three; guest charging should not be switched on before.
+   */
+  get termsUrl(): string | undefined {
+    return httpsUrl(process.env.EXPO_PUBLIC_TERMS_URL);
+  },
+  get privacyUrl(): string | undefined {
+    return httpsUrl(process.env.EXPO_PUBLIC_PRIVACY_URL);
+  },
+  get supportEmail(): string | undefined {
+    const v = clean(process.env.EXPO_PUBLIC_SUPPORT_EMAIL);
+    return v && /^[^\s@<>]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,63}$/.test(v)
+      ? v
+      : undefined;
+  },
+  /**
+   * Your Stripe custom domain for Checkout, if you set one up: a host name only. A
+   * guest's card page is opened on checkout.stripe.com or here, nowhere else.
+   */
+  get checkoutDomain(): string | undefined {
+    const v = clean(process.env.EXPO_PUBLIC_CHECKOUT_DOMAIN)?.toLowerCase();
+    return v && /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(v) ? v : undefined;
+  },
   /** Attribution your map provider requires, shown on the map. */
   get mapAttribution(): string | undefined {
     return clean(process.env.EXPO_PUBLIC_MAP_ATTRIBUTION);
   },
   /** Where the attribution links to, as your map provider asks (its copyright page). */
   get mapAttributionUrl(): string | undefined {
-    const url = clean(process.env.EXPO_PUBLIC_MAP_ATTRIBUTION_URL);
-    return url && /^https:\/\//i.test(url) ? url : undefined;
+    return httpsUrl(process.env.EXPO_PUBLIC_MAP_ATTRIBUTION_URL);
   },
 };
 

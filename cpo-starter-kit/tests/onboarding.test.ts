@@ -15,7 +15,10 @@ import type {
 } from "@/lib/server/ivora/types";
 import { driverPageColor } from "@/lib/brand-colors";
 import { LOGO_MAX_BYTES, logoFileProblem } from "@/lib/logo-limits";
-import { setupChecklist } from "@/lib/server/onboarding/checklist";
+import {
+  PAYEE_NAME_TODO,
+  setupChecklist,
+} from "@/lib/server/onboarding/checklist";
 import {
   createDemoOnboardingStore,
   decodeDemoOnboarding,
@@ -213,6 +216,42 @@ describe("company details", () => {
       saveCompany(d, owner, { ...COMPANY, ...change }),
     ).rejects.toThrow(message);
     expect(api.putBranding).not.toHaveBeenCalled();
+  });
+
+  it("names the field of each problem, for the inline errors", async () => {
+    const { d } = deps();
+    const e = await saveCompany(d, owner, {
+      ...COMPANY,
+      supportEmail: "not-an-email",
+      website: "example.com",
+    }).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(OnboardingError);
+    const err = e as OnboardingError;
+    // The first problem is the form's summary; each field keeps its own message.
+    expect(err.message).toMatch(/valid support email/);
+    expect(err.fields).toEqual({
+      supportEmail: "Enter a valid support email.",
+      website: "The website must be a full https:// address.",
+    });
+  });
+
+  it("puts a wrong colour or logo under its own field", async () => {
+    const { d } = deps();
+    await saveCompany(d, owner, COMPANY);
+    await expect(
+      saveBrand(d, owner, { primaryColor: "blue", logo: null }),
+    ).rejects.toMatchObject({
+      fields: { primaryColor: expect.stringMatching(/#rrggbb/) },
+    });
+    await expect(
+      saveBrand(d, owner, {
+        primaryColor: "#17613a",
+        logo: new TextEncoder().encode("<svg/>"),
+      }),
+    ).rejects.toMatchObject({
+      code: "logo_invalid",
+      fields: { logo: expect.any(String) },
+    });
   });
 
   it("keeps the details when Ivora fails, and says so", async () => {
@@ -504,15 +543,18 @@ describe("setup checklist", () => {
     const items = async (
       chargers: number | null,
       prices = { tariffs: 0, assigned: 0 },
+      driverName: string | null = "Sample Charging Co",
     ) =>
       setupChecklist(
         await loadOnboarding(d, owner),
         await loadStripe(d),
         chargers,
         prices,
+        driverName,
       ).map((i) => [i.key, i.state]);
-    expect(await items(null)).toEqual([
+    expect(await items(null, undefined, null)).toEqual([
       ["company", "todo"],
+      ["payee", "todo"],
       ["brand", "todo"],
       ["stripe", "todo"],
       ["charger", "todo"],
@@ -522,17 +564,50 @@ describe("setup checklist", () => {
     await saveBrand(d, owner, { primaryColor: "#17613a", logo: null });
     await store.setDemoStripe!("ready");
     // A tariff alone is not enough: a charger needs it.
-    expect((await items(3, { tariffs: 1, assigned: 0 }))[4]).toEqual([
+    expect((await items(3, { tariffs: 1, assigned: 0 }))[5]).toEqual([
       "price",
       "todo",
     ]);
     expect(await items(3, { tariffs: 1, assigned: 2 })).toEqual([
       ["company", "done"],
+      ["payee", "done"],
       ["brand", "done"],
       ["stripe", "done"],
       ["charger", "done"],
       ["price", "done"],
     ]);
+  });
+});
+
+describe("the name drivers pay, on the setup checklist", () => {
+  it("is a todo with the staff message until a usable name is set", async () => {
+    const { d } = deps();
+    const o = await loadOnboarding(d, owner);
+    const stripe = await loadStripe(d);
+    const todo = setupChecklist(o, stripe, 0, undefined, null).find(
+      (i) => i.key === "payee",
+    )!;
+    expect(todo.state).toBe("todo");
+    expect(todo.detail).toBe(PAYEE_NAME_TODO);
+    expect(todo.detail).toBe(
+      "Set your business name in Company details or OPERATOR_NAME; drivers can't pay until it is set.",
+    );
+    const done = setupChecklist(o, stripe, 0, undefined, "bp pulse").find(
+      (i) => i.key === "payee",
+    )!;
+    expect(done).toMatchObject({ state: "done" });
+    expect(done.detail).toContain("bp pulse");
+  });
+
+  it("rejects the template brand and the placeholder as a company name", async () => {
+    const { d } = deps();
+    for (const name of ["Ampleaf", " ampleaf ", "YOUR CHARGING NETWORK"])
+      await expect(
+        saveCompany(d, owner, { ...COMPANY, name }),
+      ).rejects.toMatchObject({ code: "invalid" });
+    await expect(
+      saveCompany(d, owner, { ...COMPANY, name: "bp pulse" }),
+    ).resolves.not.toThrow();
   });
 });
 

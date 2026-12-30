@@ -17,7 +17,7 @@
     "test": "vitest run",
     "test:e2e": "playwright test",
     "screenshots": "node scripts/screenshots.mjs",
-    "check:migrations": "node ../tools/check-migrations supabase/migrations",
+    "check:migrations": "node scripts/check-migrations/cli.mjs supabase/migrations",
     "db:migrate": "node --env-file-if-exists=.env.local scripts/migrate.mjs",
     "ivora:webhook": "node --env-file-if-exists=.env.local scripts/ivora-webhook.mjs"
   },
@@ -25,7 +25,7 @@
     "@supabase/ssr": "^0.12.7",
     "@supabase/supabase-js": "^2.118.0",
     "leaflet": "^1.9.4",
-    "next": "^16.4.2",
+    "next": "^16.5.3",
     "postgres": "^3.4.9",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",

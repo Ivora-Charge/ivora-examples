@@ -21,6 +21,7 @@ import { t } from "../../i18n";
 import { searchLocations } from "../../lib/api";
 import { isOfflineDemo } from "../../lib/config";
 import { boundsOf, type LatLng } from "../../lib/geo";
+import { memberIds, placeRoute, selectionKey } from "../../lib/place";
 import { remember } from "../../lib/recent";
 import {
   NO_FILTERS,
@@ -34,6 +35,7 @@ import {
   elevation,
   fontSize,
   radius,
+  SHEET_PADDING,
   space,
   type,
   useScale,
@@ -49,6 +51,14 @@ const DEMO_POSITION: LatLng = {
   lat: FALLBACK_CENTER.lat - 0.0012,
   lng: FALLBACK_CENTER.lng + 0.0015,
 };
+
+/**
+ * The sheet's default height, as a share of the screen: room for the search, the chips
+ * and two and a half charger cards under the map, in a phone browser with its bars. It
+ * leaves the map at least `MAP_MIN`, and a short window keeps half the screen.
+ */
+const HALF = 0.62;
+const MAP_MIN = 200;
 
 type Sheet = "peek" | "half" | "full";
 const SHEETS: Sheet[] = ["peek", "half", "full"];
@@ -85,6 +95,8 @@ export default function MapScreen() {
       text: query,
       filters,
       near: you ? { ...you, radiusM: SEARCH_RADIUS_M } : undefined,
+      // One card and one pin per place; the members come with it.
+      group: "place",
     };
     setList((l) => (l.state === "ready" ? l : { state: "loading" }));
     searchLocations(s).then(
@@ -131,17 +143,20 @@ export default function MapScreen() {
     }
   }, []);
 
-  const select = useCallback(
-    (place: LocationSummary) => {
+  const select = useCallback<MapProps["onSelect"]>(
+    (place, from) => {
       if (wide) {
         setSelected(place);
-        setTarget({
-          key: ++targetKey.current,
-          center: place.coordinates,
-          zoom: 15,
-        });
+        // A chooser pick keeps the camera: zooming out to 15 could fold the spot the
+        // driver just opened into a wider cluster.
+        if (from !== "chooser")
+          setTarget({
+            key: ++targetKey.current,
+            center: place.coordinates,
+            zoom: 15,
+          });
       } else
-        router.push({ pathname: "/location/[id]", params: { id: place.id } });
+        router.push({ pathname: "/location/[id]", params: placeRoute(place) });
     },
     [wide],
   );
@@ -150,7 +165,7 @@ export default function MapScreen() {
   const results = (
     <PlaceList
       list={list}
-      selectedId={selected?.id}
+      selectedId={selected && selectionKey(selected)}
       onSelect={select}
       onRetry={() => setAttempt((n) => n + 1)}
       onClearFilters={() => {
@@ -181,11 +196,12 @@ export default function MapScreen() {
   const sheetHeight = useMemo(() => {
     if (!height) return 0;
     const peek = Math.min(220, height * 0.4);
-    return sheet === "peek"
-      ? peek
-      : sheet === "half"
-        ? Math.max(peek, height * 0.5)
-        : height;
+    const half = Math.max(
+      peek,
+      height * 0.5,
+      Math.min(height * HALF, height - MAP_MIN),
+    );
+    return sheet === "peek" ? peek : sheet === "half" ? half : height;
   }, [sheet, height]);
 
   // Frame the results again once the sheet's height is known (the map's padding).
@@ -243,7 +259,7 @@ export default function MapScreen() {
         <View style={[styles.flex, { backgroundColor: c.mapLand }]}>
           <LocationMap
             items={items}
-            selectedId={selected?.id}
+            selectedId={selected && selectionKey(selected)}
             onSelect={select}
             you={you}
             target={target}
@@ -260,7 +276,7 @@ export default function MapScreen() {
           {selected && (
             <View style={[styles.detailCard, elevation(c, true)]}>
               <ChargerDetail
-                id={selected.id}
+                ids={memberIds(selected)}
                 summary={selected}
                 variant="card"
                 onClose={() => setSelected(undefined)}
@@ -275,14 +291,19 @@ export default function MapScreen() {
     <View
       role="main"
       style={[styles.flex, { backgroundColor: c.mapLand }]}
-      onLayout={(e) => setHeight(e.nativeEvent.layout.height)}
+      onLayout={(e) => {
+        // On the web this screen measures 0 while a charger's page covers it. Keeping
+        // the last height leaves the sheet, its list and the camera as they were.
+        const next = e.nativeEvent.layout.height;
+        if (next > 0) setHeight(next);
+      }}
     >
       <LocationMap
         items={items}
         onSelect={select}
         you={you}
         target={target}
-        insets={{ top: 64, right: 0, bottom: sheetHeight, left: 0 }}
+        insets={{ top: 56, right: 0, bottom: sheetHeight, left: 0 }}
       />
       <View style={styles.topBar} pointerEvents="box-none">
         <View
@@ -292,7 +313,7 @@ export default function MapScreen() {
             elevation(c),
           ]}
         >
-          <Logo size={28} />
+          <Logo compact />
         </View>
         <IconButton
           icon="locate"
@@ -373,8 +394,8 @@ const styles = StyleSheet.create({
     alignItems: "flex-start",
   },
   logoPill: {
-    paddingHorizontal: space.md,
-    paddingVertical: space.sm,
+    paddingHorizontal: space.sm + space.xs,
+    paddingVertical: space.xs + 2,
     borderRadius: radius.pill,
   },
   sheet: {
@@ -388,9 +409,10 @@ const styles = StyleSheet.create({
   },
   handleHit: { alignItems: "center", justifyContent: "center", minHeight: 44 },
   handle: { width: 48, height: 5, borderRadius: radius.pill },
+  // The chips' tap targets add space.xs above and below their pills.
   sheetContent: {
-    paddingHorizontal: space.md,
+    paddingHorizontal: SHEET_PADDING,
     paddingBottom: space.lg,
-    gap: space.md,
+    gap: space.xs,
   },
 });

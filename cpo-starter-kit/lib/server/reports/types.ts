@@ -77,11 +77,35 @@ export interface ReportQuery {
   status: StatusFilter;
   /** The sessions table's page, from 1. */
   page: number;
+  /**
+   * The host filter's URL value (operator staff: a host's ID or "own"), kept in the
+   * page's links. A display choice; what a user may see is decided on the server.
+   */
+  host?: string;
 }
 
 /** What the kit's records are filtered by: one operator, made in [fromMs, toMs). */
 export interface ReportFilter {
   operatorId: string;
+  /**
+   * The chargers in view (a host user's, or an operator's host filter), derived on the
+   * server from the sites the user may see; null or absent for every charger.
+   */
+  stationIds?: number[] | null;
+  /**
+   * For a host user: the earliest time (ms) each charger's sessions count from, which
+   * is the later of when its site was assigned to their host and when the charger
+   * joined that site. A charger not listed shows nothing.
+   * Null or absent (operator staff): no limit.
+   */
+  stationSince?: Record<number, number> | null;
+  /**
+   * For a host user: their host and its sites in order (location IDs; see
+   * lib/server/hosts/site-keys.ts). Only checkouts whose own record names this host
+   * and one of these sites count (cpo_checkout_hosts, written when the checkout
+   * started). A host user's filter without it matches nothing.
+   */
+  host?: { id: string; locationIds: number[] } | null;
   fromMs: number;
   toMs: number;
   stationId: number | null;
@@ -268,4 +292,15 @@ export interface SessionRow {
   netMinor: number | null;
   refundCheckedAt: string | null;
   detailsPending: boolean;
+  /**
+   * Network mode: a session at a host's site, with the network fee (after refunds)
+   * and the host's share, as on the host's statement. Absent at the operator's own
+   * sites.
+   */
+  network?: {
+    hostName: string;
+    feeMinor: number | null;
+    hostShareMinor: number | null;
+    note: string | null;
+  } | null;
 }

@@ -24,6 +24,8 @@ export function ChoiceGroup({
 export function Choice({
   label,
   detail,
+  extra,
+  spoken,
   aside,
   selected,
   disabled = false,
@@ -32,6 +34,10 @@ export function Choice({
 }: {
   label: string;
   detail?: string;
+  /** More under the detail (an EVSE ID with its end in bold, say). */
+  extra?: ReactNode;
+  /** What a screen reader says in place of `detail`, when `extra` carries more. */
+  spoken?: string;
   aside?: ReactNode;
   selected: boolean;
   disabled?: boolean;
@@ -45,7 +51,7 @@ export function Choice({
       role="radio"
       aria-checked={selected}
       aria-disabled={disabled}
-      aria-label={[label, detail].filter(Boolean).join(", ")}
+      aria-label={[label, spoken ?? detail].filter(Boolean).join(", ")}
       onPress={disabled ? undefined : onPress}
       testID={testID}
       style={({ pressed }) => [
@@ -80,6 +86,7 @@ export function Choice({
             {detail}
           </Text>
         ) : null}
+        {extra}
       </View>
       {aside}
     </Pressable>

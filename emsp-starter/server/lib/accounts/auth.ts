@@ -1,6 +1,7 @@
 import "server-only";
 import { randomBytes, randomUUID } from "node:crypto";
 import { outboundFetch } from "@/lib/server/demo";
+import { AuthRequestError, logText } from "@/lib/server/log-error";
 
 /**
  * Passwordless sign-in with Supabase Auth: the driver (or an admin) asks for an email,
@@ -25,12 +26,22 @@ export type AuthSession = {
 /** What a driver sends back from the email: the code, or the link's token hash. */
 export type Proof = { email: string; code: string } | { tokenHash: string };
 
-/** Supabase's own limit on emails or attempts was hit: try again later. */
+/**
+ * Supabase's own limit on emails or attempts was hit: try again later. `retryAfter` is
+ * its `Retry-After` in seconds, when it sent one.
+ */
 export class AuthRateLimitedError extends Error {
-  constructor() {
+  constructor(readonly retryAfter?: number) {
     super("Too many sign-in attempts. Try again later.");
     this.name = "AuthRateLimitedError";
   }
+}
+
+/** A `Retry-After` header as whole seconds (1 second to a day), or undefined. */
+function retryAfterOf(header: string | null): number | undefined {
+  if (!header || !/^\s*\d{1,6}\s*$/.test(header)) return undefined;
+  const seconds = Number(header);
+  return seconds >= 1 && seconds <= 86_400 ? seconds : undefined;
 }
 
 export interface AuthProvider {
@@ -122,10 +133,14 @@ export class SupabaseAuth implements AuthProvider {
     } catch {
       json = undefined;
     }
-    if (res.status === 429) throw new AuthRateLimitedError();
+    if (res.status === 429)
+      throw new AuthRateLimitedError(
+        retryAfterOf(res.headers.get("retry-after")),
+      );
     if (res.status >= 500)
-      throw new Error(
+      throw new AuthRequestError(
         `Auth request failed: ${method} ${path.split("?")[0]} (HTTP ${res.status})`,
+        res.status,
       );
     return { status: res.status, json };
   }
@@ -139,7 +154,10 @@ export class SupabaseAuth implements AuthProvider {
       create_user: true,
     });
     if (status >= 400)
-      throw new Error(`Auth request failed: POST otp (HTTP ${status})`);
+      throw new AuthRequestError(
+        `Auth request failed: POST otp (HTTP ${status})`,
+        status,
+      );
   }
 
   async verify(proof: Proof) {
@@ -174,9 +192,7 @@ export class SupabaseAuth implements AuthProvider {
     try {
       await this.call("POST", "logout?scope=local", {}, accessToken);
     } catch (e) {
-      console.error(
-        `Sign-out failed: ${e instanceof Error ? e.name : "unknown error"}`,
-      );
+      console.error(`Sign-out failed: ${logText(e)}`);
     }
   }
 }

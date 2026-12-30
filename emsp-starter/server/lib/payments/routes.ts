@@ -9,13 +9,26 @@ import {
   type CommandDeps,
 } from "@/lib/commands/manage";
 import { stopCodeOf } from "@/lib/driver-app/charges";
+import { peerStore } from "@/lib/ocpi/registry";
 import { config } from "@/lib/server/config";
 import { isDemo } from "@/lib/server/demo";
-import { listCards, removeCard, setDefaultCard, setupCard } from "./cards";
+import {
+  noteWebhookLater,
+  WEBHOOK_FAILED,
+  WEBHOOK_REFUSED,
+} from "@/lib/setup/log";
+import {
+  confirmCardCheckout,
+  listCards,
+  removeCard,
+  setDefaultCard,
+  setupCard,
+  startCardCheckout,
+} from "./cards";
 import { commandDepsOf } from "./listen";
 import { paymentDeps, type PaymentDeps } from "./registry";
 import { PaymentError } from "./settle";
-import type { Payment } from "./store";
+import { underReviewForDriver, type Payment } from "./store";
 import { handleEvent, parseEvent, verifySignature } from "./webhook";
 
 /**
@@ -23,6 +36,8 @@ import { handleEvent, parseEvent, verifySignature } from "./webhook";
  *
  *   GET    /api/v1/cards                      the saved cards (brand, last 4, expiry)
  *   POST   /api/v1/cards/setup                { requestId, stripeVersion } -> PaymentSheet setup
+ *   POST   /api/v1/cards/checkout             { requestId, returnTo } -> Stripe's page (web)
+ *   POST   /api/v1/cards/checkout/confirm     { checkoutId } -> back from Stripe's page
  *   PUT    /api/v1/cards/default              { paymentMethodId }
  *   DELETE /api/v1/cards/{id}
  *   POST   /api/v1/charges                    { requestId, locationId, evseUid?, connectorId? }
@@ -48,7 +63,7 @@ export function paymentView(p: Payment) {
     stopReason: p.stopReason,
     // The app's own words for why we stopped it (hold_increment_declined, other).
     stopCode: stopCodeOf(p.stopReason),
-    underReview: p.review !== null && !p.reviewedAt,
+    underReview: underReviewForDriver(p),
     demo: isDemo(),
     createdAt: p.createdAt,
   };
@@ -87,6 +102,28 @@ export const setupRoute = (request: Request) =>
     const input = await body(request);
     if (!input) return json(request, { error: "Send a JSON object." }, 400);
     return json(request, await setupCard(driver, input, deps));
+  });
+
+export const checkoutRoute = (request: Request) =>
+  driverRoute(request, "card checkout", async (driver, deps) => {
+    const input = await body(request);
+    if (!input) return json(request, { error: "Send a JSON object." }, 400);
+    return json(
+      request,
+      await startCardCheckout(
+        driver,
+        input,
+        request.headers.get("origin"),
+        deps,
+      ),
+    );
+  });
+
+export const checkoutConfirmRoute = (request: Request) =>
+  driverRoute(request, "card checkout return", async (driver, deps) => {
+    const input = await body(request);
+    if (!input) return json(request, { error: "Send a JSON object." }, 400);
+    return json(request, await confirmCardCheckout(driver, input, deps));
   });
 
 export const defaultCardRoute = (request: Request) =>
@@ -186,6 +223,15 @@ export const paymentsRoute = (request: Request) =>
 /** Most a webhook body may be. Stripe's events are far smaller. */
 const WEBHOOK_MAX_BYTES = 512 * 1024;
 
+/** Notes a refused or failed request for the Setup page; never changes the answer. */
+function noteLater(action: typeof WEBHOOK_REFUSED | typeof WEBHOOK_FAILED) {
+  try {
+    noteWebhookLater({ peers: peerStore() }, action);
+  } catch {
+    // Not recorded: the answer to the sender is the same.
+  }
+}
+
 /** POST /api/webhooks/stripe: signature checked, each event handled once. */
 export async function stripeWebhookRoute(request: Request): Promise<Response> {
   const headers = { "Cache-Control": "no-store" };
@@ -200,13 +246,18 @@ export async function stripeWebhookRoute(request: Request): Promise<Response> {
   const payload = await request.text();
   if (payload.length > WEBHOOK_MAX_BYTES)
     return Response.json({ error: "Too large" }, { status: 413, headers });
-  if (
-    !verifySignature(payload, request.headers.get("stripe-signature"), secret)
-  )
+  const signature = request.headers.get("stripe-signature");
+  if (!verifySignature(payload, signature, secret)) {
+    // For the Setup page: when a request signed for Stripe was last refused
+    // (thinned, time only), written after this answer has gone. A request with no
+    // Stripe-Signature header at all is not a delivery attempt from Stripe: anyone
+    // can send one, so it is answered the same and not recorded.
+    if (signature?.trim()) noteLater(WEBHOOK_REFUSED);
     return Response.json(
       { error: "Invalid signature" },
       { status: 400, headers },
     );
+  }
   const event = parseEvent(payload);
   if (!event)
     return Response.json({ error: "Invalid event" }, { status: 400, headers });
@@ -215,6 +266,7 @@ export async function stripeWebhookRoute(request: Request): Promise<Response> {
     return Response.json({ received: true, outcome }, { headers });
   } catch {
     // Logged by handleEvent, by name only. Stripe delivers it again.
+    noteLater(WEBHOOK_FAILED);
     return Response.json(
       { error: "Something went wrong" },
       { status: 500, headers },

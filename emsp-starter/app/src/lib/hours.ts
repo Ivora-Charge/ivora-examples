@@ -1,4 +1,4 @@
-import type { OpeningTimes } from "./types";
+import type { LocationSummary, OpeningTimes } from "./types";
 
 /** Weekday (1 is Monday, as in OCPI) and minutes since midnight at `now` in `timeZone`. */
 export function localTime(
@@ -36,14 +36,18 @@ const mins = (hhmm: string) => {
   return m ? Number(m[1]) * 60 + Number(m[2]) : NaN;
 };
 
+/** An OCPI DateTime in milliseconds; one without a zone is UTC. NaN when unreadable. */
+const dateTimeMs = (value: string) =>
+  Date.parse(/(Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`);
+
 const within = (
   now: Date,
   ranges?: { period_begin: string; period_end: string }[],
 ) =>
   (ranges ?? []).some(
     (r) =>
-      Date.parse(r.period_begin) <= now.getTime() &&
-      now.getTime() < Date.parse(r.period_end),
+      dateTimeMs(r.period_begin) <= now.getTime() &&
+      now.getTime() < dateTimeMs(r.period_end),
   );
 
 /**
@@ -77,6 +81,32 @@ export function isOpenAt(
   });
 }
 
+/**
+ * What a driver is told about a place at `now`: open, closed, or closed while a charge
+ * in progress can continue past closing time (OCPI `charging_when_closed` is true; it
+ * does not mean a driver can arrive and start). Undefined when the hours are unknown.
+ * An exceptional closing is always plain "closed", whatever the flag. The "Open now"
+ * filter hides both closed states.
+ */
+export type OpenState = "open" | "closed" | "closedCanCharge";
+
+export function openState(
+  place: Pick<
+    LocationSummary,
+    "opening_times" | "time_zone" | "charging_when_closed" | "open_now"
+  >,
+  now = new Date(),
+): OpenState | undefined {
+  // A place whose members keep different hours has none of its own: the server says.
+  if (place.opening_times === undefined && place.open_now !== undefined)
+    return place.open_now ? "open" : "closed";
+  const open = isOpenAt(place.opening_times, place.time_zone, now);
+  if (open === undefined) return undefined;
+  if (open) return "open";
+  if (within(now, place.opening_times?.exceptional_closings)) return "closed";
+  return place.charging_when_closed === true ? "closedCanCharge" : "closed";
+}
+
 export type HoursRow = {
   /** First and last weekday of a run of days with the same hours (1 is Monday). */
   from: number;
@@ -102,4 +132,47 @@ export function hoursRows(opening: OpeningTimes | undefined): HoursRow[] {
     else rows.push({ from: i + 1, to: i + 1, periods });
   });
   return rows;
+}
+
+/** An exceptional opening or closing, its ends in milliseconds. */
+export type ExceptionalHours = { open: boolean; begin: number; end: number };
+
+/** At most this many exceptional periods are listed. */
+export const MAX_EXCEPTIONS = 5;
+
+/**
+ * The exceptional openings and closings that are not over at `now` (one in progress is
+ * included) and begin within the next 12 months, soonest first: at most
+ * `MAX_EXCEPTIONS` of them. Unreadable and empty periods are left out, and a period
+ * sent twice is listed once.
+ */
+export function upcomingExceptions(
+  opening: OpeningTimes | undefined,
+  now = new Date(),
+): ExceptionalHours[] {
+  const horizon = new Date(now);
+  horizon.setUTCFullYear(horizon.getUTCFullYear() + 1);
+  const read = (ranges: OpeningTimes["exceptional_openings"], open: boolean) =>
+    (ranges ?? []).map((r) => ({
+      open,
+      begin: dateTimeMs(r.period_begin),
+      end: dateTimeMs(r.period_end),
+    }));
+  const seen = new Set<string>();
+  return [
+    ...read(opening?.exceptional_closings, false),
+    ...read(opening?.exceptional_openings, true),
+  ]
+    .filter(
+      (p) =>
+        p.begin < p.end && now.getTime() < p.end && p.begin < horizon.getTime(),
+    )
+    .sort((a, b) => a.begin - b.begin || a.end - b.end)
+    .filter((p) => {
+      const key = `${p.open} ${p.begin} ${p.end}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, MAX_EXCEPTIONS);
 }

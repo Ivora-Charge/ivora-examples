@@ -146,6 +146,39 @@ describe("Ivora client", () => {
     });
   });
 
+  it("moves a station to the project address with PATCH charger_id, then reads it", async () => {
+    const { calls, backend } = fakeApi([
+      { status: 202, body: op("succeeded", null) },
+      { status: 200, body: projectStation },
+    ]);
+    const result = await backend.moveToProjectAddress(
+      "7",
+      "ik-depot-1",
+      "c1:address:1",
+    );
+    expect(calls[0]).toMatchObject({
+      method: "PATCH",
+      url: "https://api.ivoracharge.com/v1/tenants/42/stations/7",
+      body: { charger_id: "ik-depot-1" },
+    });
+    expect(calls[0].headers.get("idempotency-key")).toBe("c1:address:1");
+    expect(result).toEqual({
+      name: "ik-depot-1",
+      connectionUrl: "wss://ocpp.example.test/42/ik-depot-1",
+      connectionBaseUrl: "wss://ocpp.example.test/42/",
+      username: "ik-depot-1",
+    });
+  });
+
+  it("surfaces a refused move with Ivora's code", async () => {
+    const { backend } = fakeApi([
+      { status: 409, body: apiError("station_connected") },
+    ]);
+    await expect(
+      backend.moveToProjectAddress("7", "ik-depot-1", "c1:address:1"),
+    ).rejects.toMatchObject({ code: "station_connected" });
+  });
+
   it("reuses the same idempotency key across 429 and 5xx retries", async () => {
     const { calls, sleep, backend } = fakeApi([
       {

@@ -1,20 +1,28 @@
 import { PDFDocument } from "pdf-lib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LEGACY_ADDRESS_NOTICE, PASSWORD_ONLY_LINE } from "@/lib/address";
+import {
+  canMoveToProjectAddress,
+  LEGACY_ADDRESS_NOTICE,
+  PASSWORD_ONLY_LINE,
+} from "@/lib/address";
 import type { Backend } from "@/lib/server/backend";
 import { demoBackend } from "@/lib/server/demo-backend";
 import { reportPdf } from "@/lib/pdf";
+import { HttpError } from "@/lib/server/errors";
 import { IvoraClient, liveBackend } from "@/lib/server/ivora";
 import {
   addCharger,
   chargerWithSite,
   createSite,
+  moveToProjectAddress,
   setBackendForTests,
 } from "@/lib/server/service";
 import { resetStoreForTests } from "@/lib/server/store";
+import type { Charger } from "@/lib/types";
 
 // New chargers register with charger_id (the project address, which takes a password
-// alone). Only Ivora's own project_urls_disabled makes the kit register by name.
+// alone). Only Ivora's own project_urls_disabled makes the kit register by name; the
+// move to the project address is offered only before the charger first connects.
 // The Ivora API is mocked at the HTTP boundary: no network, no credentials.
 
 type Call = { method: string; path: string; key: string | null; body: unknown };
@@ -92,6 +100,16 @@ function fakeIvora() {
     }
     if (c.path.endsWith("/stations/7/credentials"))
       return { status: 202, body: op("succeeded") };
+    if (c.method === "PATCH" && c.path.endsWith("/stations/7")) {
+      const s = state.station!;
+      if (s.protocol || s.last_seen)
+        return { status: 409, body: apiError("station_connected") };
+      Object.assign(
+        s,
+        onProject((c.body as { charger_id: string }).charger_id),
+      );
+      return { status: 202, body: op("succeeded") };
+    }
     if (c.method === "GET" && c.path.endsWith("/stations/7"))
       return { status: 200, body: state.station };
     throw new Error(`Unexpected ${c.method} ${c.path}`);
@@ -158,7 +176,9 @@ describe("registering new chargers on the project address", () => {
       connectionUrl: "wss://ocpp.example.test/42/ik-depot-1",
       connectionBaseUrl: "wss://ocpp.example.test/42/",
       username: "ik-depot-1",
+      registeredByName: false,
     });
+    expect(canMoveToProjectAddress(r.charger)).toBe(false);
   });
 
   it("registers by name only after project_urls_disabled, and says so", async () => {
@@ -178,6 +198,7 @@ describe("registering new chargers on the project address", () => {
     expect(r.notice).toMatch(/Project addresses are turned off/);
     expect(r.charger).toMatchObject({
       connectionBaseUrl: null,
+      registeredByName: true,
       username: "ik-depot-1",
     });
     expect(r.password).not.toBeNull();
@@ -261,6 +282,112 @@ describe("the name the kit shows (charger_id ?? name)", () => {
     const r = await add();
     expect(api.state.station?.name).toBe("ik-depot-1");
     expect(r.charger.name).toBe("ik-depot-1");
+  });
+
+  it("keeps the name of a charger registered by name, and shows the charger ID after a move", async () => {
+    const api = fakeIvora();
+    api.state.override = (c) =>
+      isCreateWithChargerId(c)
+        ? { status: 409, body: apiError("project_urls_disabled") }
+        : undefined;
+    const r = await add();
+    expect(r.charger.name).toBe("ik-depot-1");
+    api.state.override = null;
+    const moved = await moveToProjectAddress(r.charger.id);
+    expect(api.state.station?.name).toBe("p42-ik-depot-1");
+    expect(moved.charger.name).toBe("ik-depot-1");
+  });
+});
+
+describe("moving a charger registered by name to the project address", () => {
+  beforeEach(() => resetStoreForTests());
+  afterEach(() => setBackendForTests(null));
+
+  async function byName() {
+    const api = fakeIvora();
+    api.state.override = (c) =>
+      isCreateWithChargerId(c)
+        ? { status: 409, body: apiError("project_urls_disabled") }
+        : undefined;
+    const r = await add();
+    api.state.override = null;
+    return { api, r };
+  }
+
+  it("is offered only before the first connection", () => {
+    const c: Pick<
+      Charger,
+      "registeredByName" | "connectionBaseUrl" | "state" | "boot"
+    > = {
+      registeredByName: true,
+      connectionBaseUrl: null,
+      state: "waiting",
+      boot: undefined,
+    };
+    expect(canMoveToProjectAddress(c)).toBe(true);
+    for (const state of ["connected", "booted", "offline"] as const)
+      expect(canMoveToProjectAddress({ ...c, state })).toBe(false);
+    expect(
+      canMoveToProjectAddress({
+        ...c,
+        boot: { vendor: "V", model: null, firmware: null },
+      }),
+    ).toBe(false);
+    // Registered with charger_id: nothing to move.
+    expect(canMoveToProjectAddress({ ...c, registeredByName: false })).toBe(
+      false,
+    );
+    expect(
+      canMoveToProjectAddress({
+        ...c,
+        connectionBaseUrl: "wss://ocpp.example.test/42/",
+      }),
+    ).toBe(false);
+  });
+
+  it("PATCHes charger_id before the first connection; the password moves with it", async () => {
+    const { api, r } = await byName();
+    expect(canMoveToProjectAddress(r.charger)).toBe(true);
+    const moved = await moveToProjectAddress(r.charger.id);
+    const patches = api.calls.filter((c) => c.method === "PATCH");
+    expect(patches).toHaveLength(1);
+    expect(patches[0]).toMatchObject({
+      key: `${r.charger.id}:address:1`,
+      body: { charger_id: "ik-depot-1" },
+    });
+    // No new password: the one set at registration moves with the station.
+    expect(
+      api.calls.filter((c) => c.path.endsWith("/credentials")),
+    ).toHaveLength(1);
+    expect(moved.charger).toMatchObject({
+      connectionUrl: "wss://ocpp.example.test/42/ik-depot-1",
+      connectionBaseUrl: "wss://ocpp.example.test/42/",
+      registeredByName: false,
+    });
+    expect(canMoveToProjectAddress(moved.charger)).toBe(false);
+  });
+
+  it("refuses after the first connection without sending a PATCH", async () => {
+    const { api, r } = await byName();
+    api.state.station!.last_seen = "2026-12-01T00:00:00Z";
+    const e = await moveToProjectAddress(r.charger.id).catch((x) => x);
+    expect(e).toBeInstanceOf(HttpError);
+    expect(e).toMatchObject({ code: "station_connected" });
+    expect(e.message).toMatch(/already connected/);
+    expect(api.calls.some((c) => c.method === "PATCH")).toBe(false);
+  });
+
+  it.each([
+    ["project_urls_disabled", /Project addresses are turned off/],
+    ["station_connected", /already connected/],
+  ])("explains a move Ivora refuses with %s", async (code, message) => {
+    const { api, r } = await byName();
+    api.state.override = (c) =>
+      c.method === "PATCH" ? { status: 409, body: apiError(code) } : undefined;
+    const e = await moveToProjectAddress(r.charger.id).catch((x) => x);
+    expect(e).toBeInstanceOf(HttpError);
+    expect(e).toMatchObject({ code });
+    expect(e.message).toMatch(message);
   });
 
   it("names the password-only rule for the project address", () => {

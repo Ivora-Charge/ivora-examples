@@ -1,18 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Server actions read the request's cookies and headers; tests set them here.
-const requestCookies = new Map<string, string>();
-vi.mock("next/headers", () => ({
-  cookies: async () => ({
-    get: (name: string) =>
-      requestCookies.has(name)
-        ? { name, value: requestCookies.get(name) }
-        : undefined,
-    set: (name: string, value: string) => requestCookies.set(name, value),
-    delete: (name: string) => requestCookies.delete(name),
-  }),
-  headers: async () => new Headers(),
-}));
+vi.mock(
+  "next/headers",
+  async () => (await import("./support/request")).nextHeaders,
+);
 
 import { ADMIN_COOKIE, adminFromToken } from "@/lib/accounts/admin-session";
 import { clearUserCacheForTests } from "@/lib/accounts/api";
@@ -64,6 +56,8 @@ import {
   LIVE_ENV,
   uninstallNetwork,
 } from "./support/network";
+
+import { requestCookies } from "./support/request";
 
 const saved = { ...process.env };
 const KEY = "sk_test_mock0123456789";
@@ -191,6 +185,46 @@ describe("passwordless sign-in (demo mode)", () => {
       (await meGET(req("/api/v1/me", { token: session.accessToken }))).status,
     ).toBe(401);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("records the time of each sign-in, and only of a sign-in", async () => {
+    const first = await signIn("seen@example.com");
+    const held = async () =>
+      (await accounts.getDriver(first.driver.id))!.lastSignInAt;
+    const at = await held();
+    expect(at).not.toBeNull();
+    // A request or a refreshed session is not a sign-in.
+    await accounts.recordSignIn(first.driver.id, "2026-01-01T00:00:00.000Z");
+    await meGET(req("/api/v1/me", { token: first.session.accessToken }));
+    await refreshPOST(
+      post("/api/v1/auth/refresh", {
+        refreshToken: first.session.refreshToken,
+      }),
+    );
+    expect(await held()).toBe("2026-01-01T00:00:00.000Z");
+    // Nor is a wrong code.
+    const wrong = await verifyPOST(
+      post("/api/v1/auth/verify", {
+        email: "seen@example.com",
+        code: "999999",
+      }),
+    );
+    expect(wrong.status).toBe(401);
+    expect(await held()).toBe("2026-01-01T00:00:00.000Z");
+    await signIn("seen@example.com");
+    expect(Date.parse((await held())!)).toBeGreaterThanOrEqual(Date.parse(at!));
+  });
+
+  it("signs the driver in when the time cannot be recorded", async () => {
+    vi.spyOn(accounts, "recordSignIn").mockRejectedValue(
+      new Error("no such column: seen@example.com"),
+    );
+    const { driver, session } = await signIn("seen@example.com");
+    expect(driver.email).toBe("seen@example.com");
+    expect(session.accessToken).toBeTruthy();
+    expect(console.error).toHaveBeenCalledWith(
+      "Recording a sign-in failed: Error",
+    );
   });
 
   it("refuses a wrong code, a bad email and a missing token", async () => {

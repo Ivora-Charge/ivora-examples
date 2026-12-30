@@ -1,7 +1,8 @@
 import "server-only";
 import { randomUUID } from "node:crypto";
-import type { PeerStore } from "@/lib/ocpi/store";
+import { MemoryPeerStore, type PeerStore } from "@/lib/ocpi/store";
 import type { WhitelistType } from "@/lib/ocpi/token-objects";
+import { isGuestRef } from "@/lib/guests/ref";
 import { tokenReceivers } from "./push";
 
 /**
@@ -15,7 +16,14 @@ import { tokenReceivers } from "./push";
  * push clears that; a failed one (or a server that died before pushing) leaves it for
  * the retry job, which sends the token's current version.
  */
-export type DriverTokenType = "APP_USER" | "RFID";
+/**
+ * APP_USER and RFID are accounts' tokens. AD_HOC_USER is a guest charge's one-time token
+ * (lib/guests/token.ts), whose driver reference is `guest:<id>`; a guest token may also be
+ * APP_USER at a hub that refuses AD_HOC_USER. Guest tokens are never owed to every peer
+ * and never listed by the Tokens Sender: a guest token whose charge began the push before
+ * the start is owed to that charge's own peer only (emsp_tokens_owe_push).
+ */
+export type DriverTokenType = "APP_USER" | "RFID" | "AD_HOC_USER";
 export type TokenStatus = "active" | "blocked" | "expired";
 
 export type DriverToken = {
@@ -74,6 +82,11 @@ export type PendingPush = {
   /** Safe to show: no tokens or peer data. */
   lastError: string;
   nextAttemptAt: string;
+  /**
+   * The peer's push generation the push is owed in (Peer.pushGen). A push started under
+   * an older one does not clear it.
+   */
+  pushGen: number;
 };
 
 /** Longest wait between retries of a failed push. */
@@ -106,7 +119,10 @@ export interface TokenStore {
     patch: TokenPatch,
     expectedRevision: string,
   ): Promise<DriverToken | null>;
-  /** Tokens with last_updated in [dateFrom, dateTo), oldest first, and how many in all. */
+  /**
+   * Tokens with last_updated in [dateFrom, dateTo), oldest first, and how many in all:
+   * what the Tokens Sender lists. Never a guest token.
+   */
   page(query: PageQuery): Promise<TokenPage>;
   /** Active tokens whose expiresAt has passed, at most `limit`. */
   listExpired(now: string, limit: number): Promise<DriverToken[]>;
@@ -119,11 +135,17 @@ export interface TokenStore {
     error: string;
     now: string;
   }): Promise<void>;
-  /** Clears what the peer is owed, unless the token changed again since `pushedLastUpdated`. */
+  /**
+   * Clears what the peer is owed, unless the token changed again since
+   * `pushedLastUpdated`, or the peer's push mode was switched since the push started
+   * (the push was made under push generation `pushGen`, Peer.pushGen; null on a
+   * database without the generation: no check).
+   */
   pushSucceeded(
     peerId: string,
     tokenId: string,
     pushedLastUpdated: string,
+    pushGen: number | null,
   ): Promise<void>;
   /** Pushes to retry now, oldest first. */
   duePushes(now: string, limit: number): Promise<PendingPush[]>;
@@ -141,17 +163,63 @@ const ms = (iso: string) => Date.parse(iso);
 export class MemoryTokenStore implements TokenStore {
   readonly tokens = new Map<string, DriverToken>();
   readonly pushes = new Map<string, PendingPush>();
+  /**
+   * The database trigger's guest rule: the peer a guest token is owed to (its charge's
+   * start's peer, once the push before the start began), or null. Set by whoever keeps
+   * the guest charges and commands (tests); unset, a guest token is owed to nobody.
+   */
+  guestPushPeer?: (tokenId: string) => string | null;
 
-  constructor(private readonly peers?: PeerStore) {}
-
-  private async receivers(): Promise<string[]> {
-    return (await tokenReceivers(this.peers!)).map((p) => p.id);
+  constructor(private readonly peers?: PeerStore) {
+    // The hub push-mode switch owes through this outbox in its own step (MemoryPeerStore).
+    if (peers instanceof MemoryPeerStore)
+      peers.catchUp = (peerId, gen, now, owe) =>
+        this.catchUp(peerId, gen, now, owe);
   }
 
-  /** Owes `t` to `peerIds`: the database's emsp_tokens_owe_push trigger. */
-  private owe(t: DriverToken, peerIds: string[]) {
-    const due = ms(t.lastUpdated) + FIRST_PUSH_GRACE_MS;
-    for (const peerId of peerIds) {
+  private async receivers(): Promise<{ id: string; gen: number }[]> {
+    return (await tokenReceivers(this.peers!)).map((p) => ({
+      id: p.id,
+      gen: p.pushGen ?? 0,
+    }));
+  }
+
+  /**
+   * The database's emsp_ocpi_hub_set_push_mode: moves the pushes owed to `peerId` to
+   * generation `gen`, and with `owe` owes it every token, blocked ones too.
+   */
+  private catchUp(peerId: string, gen: number, now: string, owe: boolean) {
+    for (const p of this.pushes.values())
+      if (p.peerId === peerId) p.pushGen = gen;
+    if (!owe) return 0;
+    // Like the database function: the catch-up leaves guest tokens out.
+    let owed = 0;
+    for (const t of this.tokens.values())
+      if (!isGuestRef(t.driverRef)) {
+        this.owe(t, [{ id: peerId, gen }], now);
+        owed++;
+      }
+    return owed;
+  }
+
+  /**
+   * Owes `t` to `peerIds`: the database's emsp_tokens_owe_push trigger (due after the
+   * first push's grace), or emsp_token_owe_active (due at `dueAt`).
+   */
+  private owe(
+    t: DriverToken,
+    peers: { id: string; gen: number }[],
+    dueAt?: string,
+  ) {
+    // Like the database's trigger: a guest token is never owed to every peer, only to
+    // its charge's peer once the push before the start began.
+    if (isGuestRef(t.driverRef)) {
+      const peerId = this.guestPushPeer?.(t.id);
+      if (!peerId) return;
+      peers = [{ id: peerId, gen: 0 }];
+    }
+    const due = dueAt ? ms(dueAt) : ms(t.lastUpdated) + FIRST_PUSH_GRACE_MS;
+    for (const { id: peerId, gen } of peers) {
       const key = `${peerId}:${t.id}`;
       const held = this.pushes.get(key);
       this.pushes.set(key, {
@@ -166,6 +234,7 @@ export class MemoryTokenStore implements TokenStore {
         nextAttemptAt: new Date(
           held ? Math.min(ms(held.nextAttemptAt), due) : due,
         ).toISOString(),
+        pushGen: Math.max(held?.pushGen ?? 0, gen),
       });
     }
   }
@@ -178,10 +247,12 @@ export class MemoryTokenStore implements TokenStore {
     for (const held of this.tokens.values()) {
       if (held.uid === t.uid && held.type === t.type) return null;
       // Like the database's unique indexes: one APP_USER per driver, one contract per driver.
+      // A guest has one token per charge, so guests are left out of the first.
       if (
         t.type === "APP_USER" &&
         held.type === "APP_USER" &&
-        (held.driverRef === t.driverRef || held.contractId === t.contractId)
+        ((held.driverRef === t.driverRef && !isGuestRef(t.driverRef)) ||
+          held.contractId === t.contractId)
       )
         throw new Error("duplicate driver or contract");
     }
@@ -232,6 +303,7 @@ export class MemoryTokenStore implements TokenStore {
     const all = [...this.tokens.values()]
       .filter(
         (t) =>
+          !isGuestRef(t.driverRef) &&
           (!dateFrom || ms(t.lastUpdated) >= ms(dateFrom)) &&
           (!dateTo || ms(t.lastUpdated) < ms(dateTo)),
       )
@@ -277,6 +349,8 @@ export class MemoryTokenStore implements TokenStore {
       nextAttemptAt: new Date(
         ms(input.now) + pushBackoffMs(attempts),
       ).toISOString(),
+      // A failure never lowers the generation; a row made by it is the oldest.
+      pushGen: held?.pushGen ?? 0,
     });
   }
 
@@ -284,10 +358,15 @@ export class MemoryTokenStore implements TokenStore {
     peerId: string,
     tokenId: string,
     pushedLastUpdated: string,
+    pushGen: number | null,
   ) {
     const key = `${peerId}:${tokenId}`;
     const held = this.pushes.get(key);
-    if (held && ms(held.tokenLastUpdated) <= ms(pushedLastUpdated))
+    if (
+      held &&
+      ms(held.tokenLastUpdated) <= ms(pushedLastUpdated) &&
+      (pushGen === null || held.pushGen <= pushGen)
+    )
       this.pushes.delete(key);
   }
 

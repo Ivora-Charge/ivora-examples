@@ -11,6 +11,7 @@ import {
 import { configErrors, missingForLive } from "@/lib/server/config";
 import { GET } from "@/app/api/v1/status/route";
 import { peerFetch, setPeerNetworkForTests } from "@/lib/server/peer-fetch";
+import { setDatabaseCheckForTests } from "@/lib/setup/database";
 
 const LIVE = {
   EMSP_COUNTRY_CODE: "nl",
@@ -20,7 +21,17 @@ const LIVE = {
   SUPABASE_SERVICE_ROLE_KEY: "test-service-role-key",
   OCPI_TOKEN_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64"),
 };
-const VARS = [...Object.keys(LIVE), "DEMO_MODE"];
+const VARS = [
+  ...Object.keys(LIVE),
+  "SUPABASE_SECRET_KEY",
+  "VERCEL",
+  "DEMO_MODE",
+];
+/** What missingForLive() calls each, when unset. */
+const listed = (name: string) =>
+  name === "SUPABASE_SERVICE_ROLE_KEY"
+    ? "SUPABASE_SERVICE_ROLE_KEY or SUPABASE_SECRET_KEY"
+    : name;
 
 describe("demo mode", () => {
   const saved = { ...process.env };
@@ -36,12 +47,13 @@ describe("demo mode", () => {
   });
   afterEach(() => {
     vi.unstubAllGlobals();
+    setDatabaseCheckForTests(undefined);
     process.env = { ...saved };
   });
 
   it("is on with no credentials, with any one missing or empty, and when forced", () => {
     expect(isDemo()).toBe(true);
-    expect(missingForLive()).toEqual(Object.keys(LIVE));
+    expect(missingForLive()).toEqual(Object.keys(LIVE).map(listed));
     Object.assign(process.env, LIVE);
     expect(isDemo()).toBe(false);
     expect(mode()).toBe("live");
@@ -50,7 +62,7 @@ describe("demo mode", () => {
       for (const unset of ["  ", "demo", " Demo "]) {
         process.env[name] = unset;
         expect(isDemo()).toBe(true);
-        expect(missingForLive()).toEqual([name]);
+        expect(missingForLive()).toEqual([listed(name)]);
         expect(configErrors()).toEqual([]);
       }
       process.env[name] = LIVE[name as keyof typeof LIVE];
@@ -94,10 +106,11 @@ describe("demo mode", () => {
   });
 
   it("serves the status API offline, labelled demo, with no secrets", async () => {
-    const res = GET();
+    const res = await GET();
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       mode: "demo",
+      guest_charging: false,
       name: expect.any(String),
       ocpi: { version: "2.2.1", country_code: "ZZ", party_id: "DMO" },
     });
@@ -106,13 +119,36 @@ describe("demo mode", () => {
 
   it("reports the configured OCPI identity in live mode, still without secrets", async () => {
     Object.assign(process.env, LIVE);
-    const body = await GET().text();
+    // "live" needs the database check to pass too (tests/setup-status.test.ts).
+    setDatabaseCheckForTests(async () => ({
+      state: "ok",
+      shipped: 1,
+      applied: 1,
+      pending: [],
+      newest: "x.sql",
+    }));
+    const body = await (await GET()).text();
     expect(JSON.parse(body)).toMatchObject({
       mode: "live",
       ocpi: { country_code: "NL", party_id: "ABC" },
     });
     expect(body).not.toContain(LIVE.SUPABASE_SERVICE_ROLE_KEY);
     expect(body).not.toContain(LIVE.SUPABASE_URL);
+  });
+
+  it("says setup, not live, while the database does not answer", async () => {
+    Object.assign(process.env, LIVE);
+    // The stubbed fetch throws: no probe gets an answer.
+    const body = await (await GET()).text();
+    expect(Object.keys(JSON.parse(body)).sort()).toEqual([
+      "guest_charging",
+      "mode",
+      "name",
+      "ocpi",
+    ]);
+    expect(JSON.parse(body).mode).toBe("setup");
+    expect(body).not.toContain(LIVE.SUPABASE_SERVICE_ROLE_KEY);
+    expect(body).not.toContain("db.example.test");
   });
 
   it("lets outboundFetch through only in live mode", async () => {

@@ -4,6 +4,12 @@ import { config, OCPI_VERSION, ocpiUrls } from "@/lib/server/config";
 import { assertLive } from "@/lib/server/demo";
 import { ocpiRequest, type ClientOptions } from "./client";
 import { OcpiError, OcpiProblem, OcpiUnauthorizedError } from "./errors";
+import {
+  editHubParties,
+  isHubRoles,
+  isPartyOfPeer,
+  offerDeclaredParties,
+} from "./parties";
 import { ourCredentials, ourParty } from "./identity";
 import {
   parseCredentials,
@@ -12,7 +18,7 @@ import {
   TOKEN_PATTERN,
 } from "./schema";
 import { ocpiResponse, readJson, type OcpiContext } from "./server";
-import type { Peer, PeerStore } from "./store";
+import { PartyClaimedError, type Peer, type PeerStore } from "./store";
 import { decryptToken, encryptToken, generateToken, hashToken } from "./tokens";
 import {
   sameParty,
@@ -142,17 +148,27 @@ export function credentialsEndpoint(endpoints: Endpoint[]): string | undefined {
 }
 
 /**
- * A peer's roles must include a CPO, must not be this eMSP, and must not belong to
- * another peer that is registered or registering.
+ * A peer's roles must include a CPO or a roaming hub, must not be this eMSP, and must
+ * not be a party of another registered peer (a direct peer's roles, a hub's own HUB
+ * role, or a party another hub's operator trusts). A registered peer cannot switch
+ * between hub and direct CPO (`current`: its roles now): it registers again instead.
  */
 async function checkRoles(
   store: PeerStore,
   roles: CredentialsRole[],
   peerId: string,
+  current?: CredentialsRole[],
 ): Promise<void> {
-  if (!roles.some((r) => r.role === "CPO"))
+  if (!roles.some((r) => r.role === "CPO" || r.role === "HUB"))
     throw new HandshakeError(
-      "The peer has no CPO role: this eMSP connects to CPOs",
+      "The peer has no CPO or HUB role: this eMSP connects to CPOs and roaming hubs",
+      STATUS.CLIENT_ERROR,
+    );
+  if (current?.length && isHubRoles(current) !== isHubRoles(roles))
+    throw new HandshakeError(
+      isHubRoles(current)
+        ? "A roaming hub cannot drop its HUB role: unregister and register again"
+        : "A CPO cannot add a HUB role: unregister and register again",
       STATUS.CLIENT_ERROR,
     );
   const party = (r: CredentialsRole) => ({
@@ -169,11 +185,58 @@ async function checkRoles(
   );
   for (const r of roles)
     for (const other of others)
-      if (other.roles.some((o) => sameParty(party(o), party(r))))
+      if (isPartyOfPeer(other, party(r)))
         throw new HandshakeError(
-          `Party ${r.country_code}-${r.party_id} is already registered by another peer`,
+          other.roles.some((o) => sameParty(party(o), party(r)))
+            ? `Party ${r.country_code}-${r.party_id} is already registered by another peer`
+            : `Party ${r.country_code}-${r.party_id} is already reached through a roaming hub`,
           STATUS.CLIENT_ERROR,
         );
+}
+
+/**
+ * Why the store refused a write with PartyClaimedError. checkRoles reads the other peers
+ * before the write; the store's unique claim per party (PeerStore.updatePeer) is what
+ * keeps two peers from holding one party when two writes race past that read. The
+ * refused write changed nothing, so there is nothing to back out: this only words the
+ * refusal, with the other peer's name when it is found.
+ */
+async function claimRefusal(
+  store: PeerStore,
+  roles: CredentialsRole[],
+  peerId: string,
+): Promise<HandshakeError> {
+  try {
+    await checkRoles(store, roles, peerId);
+  } catch (e) {
+    return asHandshakeError(e, "The peer's roles were refused");
+  }
+  return new HandshakeError(
+    "A party of the peer is already registered by another peer",
+    STATUS.CLIENT_ERROR,
+  );
+}
+
+/**
+ * The CPO roles a hub declares in its credentials go to its party list as offered,
+ * never trusted (parties.ts). Merged into the list as it is now, so an operator's
+ * concurrent accept or removal is kept.
+ */
+async function offerDeclared(
+  store: PeerStore,
+  peerId: string,
+  roles: CredentialsRole[],
+): Promise<Peer | null> {
+  if (!isHubRoles(roles) || !roles.some((r) => r.role === "CPO")) return null;
+  const done = await editHubParties(store, peerId, (peer) => {
+    const hubParties = offerDeclaredParties(peer.hubParties, roles);
+    // Nothing new offered: leave the peer alone. (Not a length check: at the cap a new
+    // offer pushes an old one out and the length stays.)
+    return hubParties.some((h) => !peer.hubParties.includes(h))
+      ? { hubParties, result: null }
+      : null;
+  });
+  return done?.peer ?? null;
 }
 
 /** For the audit log and the admin web: who the peer is, no secrets. */
@@ -264,19 +327,26 @@ export async function connectToCpo(
       correlationId,
       client,
     );
-    const registered = await store.updatePeer(
-      peer.id,
-      {
-        status: "registered",
-        versionsUrl: final.versionsUrl,
-        version: final.version,
-        roles: theirs.roles,
-        endpoints: final.endpoints,
-        tokenCiphertext: encryptToken(theirs.token, peer.id),
-        registeredAt: new Date().toISOString(),
-      },
-      "pending",
-    );
+    let registered: Peer | null;
+    try {
+      registered = await store.updatePeer(
+        peer.id,
+        {
+          status: "registered",
+          versionsUrl: final.versionsUrl,
+          version: final.version,
+          roles: theirs.roles,
+          endpoints: final.endpoints,
+          tokenCiphertext: encryptToken(theirs.token, peer.id),
+          registeredAt: new Date().toISOString(),
+        },
+        "pending",
+      );
+    } catch (e) {
+      if (e instanceof PartyClaimedError)
+        throw await claimRefusal(store, theirs.roles, peer.id);
+      throw e;
+    }
     if (!registered)
       throw new HandshakeError("The peer changed during registration");
     await store.audit({
@@ -286,7 +356,12 @@ export async function connectToCpo(
       requestId: correlationId,
       details: { direction: "outbound", parties: partiesOf(theirs.roles) },
     });
-    return registered;
+    // Offers are a convenience for the operator: failing to note them is not a reason
+    // to undo the registration.
+    return (
+      (await offerDeclared(store, peer.id, theirs.roles).catch(() => null)) ??
+      registered
+    );
   } catch (e) {
     const endpoint = credentialsEndpoint(first.endpoints)!;
     await ocpiRequest(
@@ -455,19 +530,29 @@ export async function postCredentials(ctx: OcpiContext): Promise<Response> {
   const tokenC = generateToken();
   const hashC = hashToken(tokenC);
   await store.issueToken({ hash: hashC, peerId: peer.id, scope: "full" });
-  const registered = await store.updatePeer(
-    peer.id,
-    {
-      status: "registered",
-      versionsUrl: found.versionsUrl,
-      version: found.version,
-      roles: theirs.roles,
-      endpoints: found.endpoints,
-      tokenCiphertext: encryptToken(theirs.token, peer.id),
-      registeredAt: new Date().toISOString(),
-    },
-    "pending",
-  );
+  let registered: Peer | null;
+  try {
+    registered = await store.updatePeer(
+      peer.id,
+      {
+        status: "registered",
+        versionsUrl: found.versionsUrl,
+        version: found.version,
+        roles: theirs.roles,
+        endpoints: found.endpoints,
+        tokenCiphertext: encryptToken(theirs.token, peer.id),
+        registeredAt: new Date().toISOString(),
+      },
+      "pending",
+    );
+  } catch (e) {
+    // The party was taken between the check and the write: nothing was written, and
+    // the invitation (Token A) stays as it was.
+    await store.revokeToken(hashC);
+    if (e instanceof PartyClaimedError)
+      toProblem(await claimRefusal(store, theirs.roles, peer.id));
+    throw e;
+  }
   if (!registered) {
     await store.revokeToken(hashC);
     throw notAllowed("Already registered");
@@ -481,6 +566,7 @@ export async function postCredentials(ctx: OcpiContext): Promise<Response> {
     requestId: ctx.requestId,
     details: { direction: "inbound", parties: partiesOf(theirs.roles) },
   });
+  await offerDeclared(store, peer.id, theirs.roles).catch(() => null);
   return ocpiResponse(ourCredentials(tokenC), ctx);
 }
 
@@ -491,7 +577,7 @@ export async function putCredentials(ctx: OcpiContext): Promise<Response> {
     throw notAllowed("Not registered: use POST to register");
   const theirs = await incomingCredentials(ctx);
   try {
-    await checkRoles(store, theirs.roles, peer.id);
+    await checkRoles(store, theirs.roles, peer.id, peer.roles);
   } catch (e) {
     toProblem(e);
   }
@@ -500,17 +586,28 @@ export async function putCredentials(ctx: OcpiContext): Promise<Response> {
   const tokenC = generateToken();
   const hashC = hashToken(tokenC);
   await store.issueToken({ hash: hashC, peerId: peer.id, scope: "full" });
-  const updated = await store.updatePeer(
-    peer.id,
-    {
-      versionsUrl: found.versionsUrl,
-      version: found.version,
-      roles: theirs.roles,
-      endpoints: found.endpoints,
-      tokenCiphertext: encryptToken(theirs.token, peer.id),
-    },
-    "registered",
-  );
+  let updated: Peer | null;
+  try {
+    updated = await store.updatePeer(
+      peer.id,
+      {
+        versionsUrl: found.versionsUrl,
+        version: found.version,
+        roles: theirs.roles,
+        endpoints: found.endpoints,
+        tokenCiphertext: encryptToken(theirs.token, peer.id),
+      },
+      "registered",
+    );
+  } catch (e) {
+    // The party was taken between the check and the write. Nothing was written, and no
+    // token was revoked yet: the peer keeps its roles and the token it called with, and
+    // may try again. Only the new token we issued is dropped; it was never returned.
+    await store.revokeToken(hashC);
+    if (e instanceof PartyClaimedError)
+      toProblem(await claimRefusal(store, theirs.roles, peer.id));
+    throw e;
+  }
   if (!updated) {
     await store.revokeToken(hashC);
     throw notAllowed("Not registered");
@@ -524,6 +621,7 @@ export async function putCredentials(ctx: OcpiContext): Promise<Response> {
     requestId: ctx.requestId,
     details: { parties: partiesOf(theirs.roles) },
   });
+  await offerDeclared(store, peer.id, theirs.roles).catch(() => null);
   return ocpiResponse(ourCredentials(tokenC), ctx);
 }
 
@@ -612,7 +710,7 @@ export async function rotateCredentials(
   let roles = theirs.roles;
   let refused: HandshakeError | undefined;
   try {
-    await checkRoles(store, theirs.roles, peerId);
+    await checkRoles(store, theirs.roles, peerId, peer.roles);
   } catch (e) {
     refused = asHandshakeError(e, "The CPO's new roles were refused");
     roles = peer.roles;
@@ -631,16 +729,29 @@ export async function rotateCredentials(
   } catch {
     // Keep the endpoints we had; the next rotation reads them again.
   }
-  const updated = await store.updatePeer(
-    peerId,
-    {
-      tokenCiphertext: encryptToken(theirs.token, peerId),
-      roles,
-      endpoints,
-      versionsUrl,
-    },
-    "registered",
-  );
+  const write = (r?: CredentialsRole[]) =>
+    store.updatePeer(
+      peerId,
+      {
+        tokenCiphertext: encryptToken(theirs.token, peerId),
+        ...(r && { roles: r }),
+        endpoints,
+        versionsUrl,
+      },
+      "registered",
+    );
+  let updated: Peer | null;
+  try {
+    updated = await write(roles);
+  } catch (e) {
+    if (!(e instanceof PartyClaimedError)) throw e;
+    // A party of the new roles was taken after the check: that write changed nothing.
+    // Store the new token and leave the stored roles as they are (a write without
+    // roles claims nothing new, so it cannot be refused the same way).
+    refused = await claimRefusal(store, roles, peerId);
+    roles = peer.roles;
+    updated = await write();
+  }
   await store.revokePeerTokens(peerId, hashB);
   await store.audit({
     actor: deps.actor ?? "admin",
@@ -650,11 +761,14 @@ export async function rotateCredentials(
     details: { parties: partiesOf(roles), rolesRefused: !!refused },
   });
   if (!updated) throw new HandshakeError("The peer changed during the update");
+  const offered = refused
+    ? null
+    : await offerDeclared(store, peerId, roles).catch(() => null);
   if (refused)
     throw new HandshakeError(
       `Tokens rotated with ${updated.label}, but its new roles were refused and the old ones kept: ${refused.message}`,
     );
-  return updated;
+  return offered ?? updated;
 }
 
 /**

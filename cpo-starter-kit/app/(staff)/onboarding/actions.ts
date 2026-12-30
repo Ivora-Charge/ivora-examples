@@ -9,6 +9,7 @@ import {
 } from "@/lib/brand-colors";
 import { actionError } from "@/lib/server/action-errors";
 import { requireRole } from "@/lib/server/auth";
+import { publicBase } from "@/lib/server/checkout";
 import { isDemo } from "@/lib/server/env";
 import {
   DEMO_STRIPE_STATES,
@@ -22,6 +23,10 @@ import {
   syncBranding,
   type SyncResult,
 } from "@/lib/server/onboarding";
+import {
+  registerReturnDomain,
+  verifyReturnDomain,
+} from "@/lib/server/onboarding/return-domain";
 import { resetDemoOnboarding } from "@/lib/server/onboarding/demo-cookie";
 import { LOGO_MAX_BYTES } from "@/lib/server/onboarding/image";
 
@@ -33,6 +38,18 @@ const str = (form: FormData, name: string) => {
   const v = form.get(name);
   return typeof v === "string" ? v : undefined;
 };
+
+const COMPANY_FIELDS = [
+  "name",
+  "supportEmail",
+  "supportUrl",
+  "website",
+  "timeZone",
+  "currency",
+] as const;
+
+const LOGO_TOO_LARGE =
+  "The logo is larger than 512 KB. Export a smaller image.";
 
 const demoNote = () => (isDemo() ? " Demo: nothing was sent to Ivora." : "");
 
@@ -62,9 +79,13 @@ export async function saveCompanyAction(
           ? `Company details saved, and the name and support contacts are on your driver payment pages.${demoNote()}`
           : "Company details saved.",
       warning: syncWarning(sync),
+      savedAt: Date.now(),
     };
   } catch (e) {
-    return actionError(e, "company save");
+    // The form keeps what was typed, so the error under a field matches its text.
+    const values: Record<string, string> = {};
+    for (const k of COMPANY_FIELDS) values[k] = str(form, k) ?? "";
+    return { ...actionError(e, "company save"), values };
   }
 }
 
@@ -78,10 +99,9 @@ export async function saveBrandAction(
     let logo: Uint8Array | null = null;
     if (file instanceof File && file.size > 0) {
       if (file.size > LOGO_MAX_BYTES)
-        throw new OnboardingError(
-          "logo_invalid",
-          "The logo is larger than 512 KB. Export a smaller image.",
-        );
+        throw new OnboardingError("logo_invalid", LOGO_TOO_LARGE, {
+          logo: LOGO_TOO_LARGE,
+        });
       logo = new Uint8Array(await file.arrayBuffer());
     }
     const color = str(form, "primaryColor");
@@ -115,6 +135,7 @@ export async function saveBrandAction(
         (r.logo?.state === "failed"
           ? `The brand was saved, but the logo was not uploaded: ${r.logo.error}`
           : undefined),
+      savedAt: Date.now(),
     };
   } catch (e) {
     return actionError(e, "brand save");
@@ -163,4 +184,43 @@ export async function resetDemoOnboardingAction(): Promise<void> {
   await requireRole("manager");
   await resetDemoOnboarding();
   revalidatePath("/", "layout");
+}
+
+/** Registers the kit's hostname as a return domain, and shows the TXT record. */
+export async function registerReturnDomainAction(
+  _prev: ActionState,
+  _form: FormData,
+): Promise<ActionState> {
+  try {
+    const actor = await requireRole("manager");
+    if (isDemo()) return { ok: `Demo: nothing was sent to Ivora.` };
+    const r = await registerReturnDomain(getOnboarding(), actor, publicBase());
+    revalidatePath("/", "layout");
+    return r.ok
+      ? { ok: "Registered. Publish the TXT record below, then choose Verify." }
+      : { error: r.error };
+  } catch (e) {
+    return actionError(e, "return domain register");
+  }
+}
+
+/** Asks Ivora to check the TXT record now. */
+export async function verifyReturnDomainAction(
+  _prev: ActionState,
+  _form: FormData,
+): Promise<ActionState> {
+  try {
+    const actor = await requireRole("manager");
+    if (isDemo()) return { ok: `Demo: nothing was sent to Ivora.` };
+    const r = await verifyReturnDomain(getOnboarding(), actor, publicBase());
+    revalidatePath("/", "layout");
+    if (!r.ok) return { error: r.error };
+    return r.view.state === "ready"
+      ? { ok: `${r.view.hostname} is verified.` }
+      : {
+          warning: `Not verified yet: Ivora doesn't see the TXT record at _ivora-return.${r.view.hostname}. DNS changes can take a few minutes; check the record and try again.`,
+        };
+  } catch (e) {
+    return actionError(e, "return domain verify");
+  }
 }

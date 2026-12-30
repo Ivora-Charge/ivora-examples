@@ -1,6 +1,9 @@
 import { deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Role } from "@/lib/roles";
+import { NO_PERMISSIONS } from "@/lib/hosts";
+import { demoSiteKey } from "@/lib/server/hosts/site-keys";
+import { createDemoStationSites } from "@/lib/server/hosts/station-sites";
+import { HOST_ROLE, type Role } from "@/lib/roles";
 import { SYNC_INTERVAL_MS } from "@/lib/server/live/active";
 import { createLiveClient } from "@/lib/server/ivora/live";
 import type {
@@ -16,8 +19,8 @@ import {
   encodeDemoLive,
   memoryDemoLive,
 } from "@/lib/server/live/demo";
+import { handleEvent } from "@/lib/server/live/events";
 import {
-  handleEvent,
   isStaffSession,
   loadLive,
   loadStation,
@@ -141,6 +144,7 @@ function fakeIvora() {
   const s = {
     calls,
     stations,
+    locations,
     transactions,
     ops,
     tokens,
@@ -160,27 +164,44 @@ function fakeIvora() {
       return { body: { data: locations, next_cursor: null } };
     if (c.method === "GET" && p === "stations")
       return { body: { data: stations, next_cursor: null } };
-    // Like Ivora: oldest first, paged with `after` (a transaction ID), and list items
-    // without the ID token or connector (the read by ID has them).
+    // Like Ivora's filtered list: `active` and `order=desc` filters, an opaque cursor
+    // (returned also on the last page), and the masked ID token and connector in
+    // each item. Without `order=desc` the old oldest-first list is refused here.
     if (c.method === "GET" && p === "transactions") {
+      if (q.get("order") !== "desc")
+        throw new Error("Live must read the filtered, newest-first list");
       const st = q.get("station_id");
-      const after = Number(q.get("after") ?? 0);
+      const active = q.get("active");
+      const cursor = q.get("cursor");
+      const below = cursor
+        ? (
+            JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as {
+              id: number;
+            }
+          ).id
+        : Infinity;
       const limit = Number(q.get("limit") ?? 50);
-      const rows = transactions
-        .filter((t) => (!st || t.station_id === Number(st)) && t.id > after)
-        .sort((a, b) => a.id - b.id);
-      const data = rows.slice(0, limit).map((t) => ({
-        id: t.id,
-        station_id: t.station_id,
-        active: t.active,
-        started_at: t.started_at,
-        ended_at: t.ended_at,
-      }));
-      // As Ivora: the last item's ID, also on the last page; `after` when empty.
+      const data = transactions
+        .filter(
+          (t) =>
+            (!st || t.station_id === Number(st)) &&
+            (active === null || String(t.active === true) === active) &&
+            t.id < below,
+        )
+        .sort((a, b) => b.id - a.id)
+        .slice(0, limit);
       return {
         body: {
           data,
-          next_cursor: data.length ? data[data.length - 1].id : after,
+          next_cursor: null,
+          // Ivora's shape: base64url JSON of {"order":"desc","id":N}.
+          next_page_cursor: Buffer.from(
+            JSON.stringify({
+              order: "desc",
+              id: data.length ? data[data.length - 1].id : 0,
+            }),
+            "utf8",
+          ).toString("base64url"),
         },
       };
     }
@@ -288,6 +309,7 @@ function deps() {
   const d: LiveDeps = {
     store: createDemoLiveStore(cookie),
     ivora: api.ivora,
+    stationSites: createDemoStationSites(),
     now: () => api.state.clock,
     sleep: async () => {},
   };
@@ -1117,5 +1139,92 @@ describe("live view (live API mocked)", () => {
     expect(decodeDemoLive(forged).commands).toEqual([]);
     const list: LiveCommand[] = await store.listCommands(OPERATOR);
     expect(list.every((c) => (c.error ?? "").length <= 600)).toBe(true);
+  });
+
+  // SQD-209: a host user's recent commands start at the site's assignment, like their
+  // sessions and faults; operator staff keep every command.
+  it("cuts a host user's recent commands at the site's assignment", async () => {
+    const { d, api } = deps();
+    // Site 5 carries its site key in Ivora, and each command records the site it was
+    // sent at (the demo store's sample key for it).
+    const key = demoSiteKey(5);
+    api.locations[0].metadata = { cpo_site_id: key, other_tool: "kept" };
+    const at = { siteId: 5 };
+    const old = await d.store.claim(
+      technician,
+      {
+        requestId: rid(),
+        stationId: 70,
+        action: "reset",
+        connectorId: null,
+        transactionId: null,
+        mode: "soft",
+        confirmedSessions: [],
+      },
+      at,
+    );
+    await d.store.record(OPERATOR, old.command.id, {
+      phase: "failed",
+      error: "Stop session 1 failed",
+    });
+    vi.setSystemTime(T0 + 3_600_000);
+    const since = new Date(T0 + 1_800_000).toISOString();
+    const fresh = await d.store.claim(
+      technician,
+      {
+        requestId: rid(),
+        stationId: 70,
+        action: "reset",
+        connectorId: null,
+        transactionId: null,
+        mode: "soft",
+        confirmedSessions: [],
+      },
+      at,
+    );
+    await d.store.record(OPERATOR, fresh.command.id, { phase: "failed" });
+    // Also after the assignment, but with no site recorded (as a command from before
+    // the kit recorded sites): never a host user's.
+    vi.setSystemTime(T0 + 3_700_000);
+    const unsited = await d.store.claim(technician, {
+      requestId: rid(),
+      stationId: 70,
+      action: "reset",
+      connectorId: null,
+      transactionId: null,
+      mode: "soft",
+      confirmedSessions: [],
+    });
+    await d.store.record(OPERATOR, unsited.command.id, { phase: "failed" });
+    const host: Staff = {
+      ...staff("viewer"),
+      role: HOST_ROLE,
+      host: {
+        id: "host-1",
+        name: "Sample Host",
+        siteIds: [5],
+        siteSince: { 5: since },
+        siteKeys: { 5: key },
+        permissions: NO_PERMISSIONS,
+      },
+    };
+    const live = await loadLive(d, host);
+    const page = await loadStation(d, host, 70);
+    const ids = (list: { id: string }[]) => list.map((c) => c.id);
+    expect(live.ok && ids(live.live.commands)).toEqual([fresh.command.id]);
+    expect(page.ok && page.detail && ids(page.detail.commands)).toEqual([
+      fresh.command.id,
+    ]);
+    // Operator staff keep the whole history.
+    const all = await loadLive(d, manager);
+    const allPage = await loadStation(d, manager, 70);
+    expect(all.ok && ids(all.live.commands)).toEqual([
+      unsited.command.id,
+      fresh.command.id,
+      old.command.id,
+    ]);
+    expect(
+      allPage.ok && allPage.detail && ids(allPage.detail.commands),
+    ).toEqual([unsited.command.id, fresh.command.id, old.command.id]);
   });
 });

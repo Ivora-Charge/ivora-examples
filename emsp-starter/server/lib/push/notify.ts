@@ -1,10 +1,12 @@
 import "server-only";
+import { isGuestRef } from "@/lib/guests/ref";
 import { after } from "next/server";
 import { onCommandEvent, type CommandEvent } from "@/lib/commands/events";
 import { driverAppStore } from "@/lib/driver-app/registry";
 import type { DriverAppStore } from "@/lib/driver-app/store";
 import { onPaymentEvent, type PaymentEvent } from "@/lib/payments/events";
 import { INCREMENT_DECLINED_REASON } from "@/lib/payments/settle";
+import { logText } from "@/lib/server/log-error";
 import { onSessionEvent, type SessionEvent } from "@/lib/sessions/events";
 import { formatAmount, formatKwh, pushText, type PushKind } from "./messages";
 import { pushSender, type PushSender } from "./sender";
@@ -44,7 +46,8 @@ export async function notifyDriver(
   data: Record<string, string>,
   deps: NotifyDeps = defaults(),
 ): Promise<number> {
-  if (!deps.sender) return 0;
+  // A guest has no push tokens (decision 14): nothing is looked up for one.
+  if (!deps.sender || isGuestRef(driverRef)) return 0;
   const tokens = await deps.store.listPushTokens(driverRef);
   if (!tokens.length) return 0;
   const messages = tokens.map((t) => ({
@@ -63,9 +66,7 @@ export async function notifyDriver(
       else console.warn(`Push ${kind} was not delivered: ${t.code}`);
     }
   } catch (e) {
-    console.error(
-      `Push ${kind} failed: ${e instanceof Error ? e.name : "unknown error"}`,
-    );
+    console.error(`Push ${kind} failed: ${logText(e)}`);
   }
   return sent;
 }
@@ -105,8 +106,15 @@ export async function onCommand(
 ) {
   const c = event.command;
   // Not pushed: a start that succeeded, or whose hold was refused (the app shows it).
-  const kind = (c.type === "START_SESSION" ? START_KIND : STOP_KIND)[c.status];
+  let kind = (c.type === "START_SESSION" ? START_KIND : STOP_KIND)[c.status];
   if (!kind) return;
+  // A start that failed before any request went out (its claim expired unsent).
+  if (
+    c.type === "START_SESSION" &&
+    c.status === "failed" &&
+    c.delivery === "not_sent"
+  )
+    kind = "start_not_sent";
   // A stop the payments module sent after a declined raise is told by that push.
   if (c.type === "STOP_SESSION" && c.requestId.startsWith("hold-declined:"))
     return;
@@ -148,9 +156,7 @@ export function later(task: () => Promise<unknown>): void {
     const p: Promise<void> = task()
       .then(() => undefined)
       .catch((e: unknown) =>
-        console.error(
-          `A push notification failed: ${e instanceof Error ? e.name : "unknown error"}`,
-        ),
+        console.error(`A push notification failed: ${logText(e)}`),
       )
       .finally(() => pending().delete(p));
     pending().add(p);

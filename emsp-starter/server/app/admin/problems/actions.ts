@@ -6,6 +6,8 @@ import { locationStore } from "@/lib/locations/registry";
 import { parseLocationAppId } from "@/lib/locations/search";
 import { peerStore } from "@/lib/ocpi/registry";
 import { asAdmin as gate, field } from "@/lib/server/admin-action";
+import { logText } from "@/lib/server/log-error";
+import { isDriverReference } from "../drivers/reference";
 
 /** A problem report as the admin web shows it. */
 export type ProblemRow = {
@@ -20,6 +22,8 @@ export type ProblemRow = {
   peerId: string | null;
   evseUid: string | null;
   driverRef: string;
+  /** The guest charge a guest reported it from. */
+  commandId?: string | null;
   hasPhoto: boolean;
   resolvedBy: string | null;
   resolvedAt: string | null;
@@ -54,13 +58,14 @@ async function row(r: ProblemReport): Promise<ProblemRow> {
     peerId: key?.peerId ?? null,
     evseUid: r.evseUid,
     driverRef: r.driverRef,
+    commandId: r.commandId,
     hasPhoto: r.photoType !== null,
     resolvedBy: r.resolvedBy,
     resolvedAt: r.resolvedAt,
   };
 }
 
-/** Problems drivers reported from the app, newest first. */
+/** Problems drivers reported from the app, newest first; one driver's with `driver`. */
 export async function listProblemsAction(
   _prev: ProblemsState,
   form: FormData,
@@ -71,8 +76,12 @@ export async function listProblemsAction(
       const status = field(form, "status") || "open";
       if (!["open", "resolved", "all"].includes(status))
         return { ok: false, message: "Unknown status." };
+      const driver = field(form, "driver").trim() || undefined;
+      if (driver !== undefined && !isDriverReference(driver))
+        return { ok: false, message: "Unknown driver reference." };
       const reports = await driverAppStore().listReports({
         status: status === "all" ? undefined : (status as "open" | "resolved"),
+        driverRef: driver,
         limit: LIST_LIMIT,
       });
       return {
@@ -151,9 +160,7 @@ export async function resolveProblemAction(
           details: { category: done.category },
         });
       } catch (e) {
-        console.error(
-          `Audit of report ${done.id} failed: ${e instanceof Error ? e.name : "unknown error"}`,
-        );
+        console.error(`Audit of report ${done.id} failed: ${logText(e)}`);
       }
       return { ok: true, message: `Report ${done.id} is resolved.` };
     },

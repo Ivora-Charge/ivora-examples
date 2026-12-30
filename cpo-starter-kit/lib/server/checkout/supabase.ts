@@ -125,6 +125,10 @@ export function createSupabaseCheckoutStore(): CheckoutStore {
         await select().eq("operator_id", operatorId).eq("id", id).maybeSingle(),
       );
     },
+    async getById(id) {
+      if (!UUID.test(id)) return null;
+      return one(await select().eq("id", id.toLowerCase()).maybeSingle());
+    },
     async getByRequest(operatorId, requestId) {
       if (!UUID.test(requestId)) return null;
       return one(
@@ -180,6 +184,19 @@ export function createSupabaseCheckoutStore(): CheckoutStore {
         }),
       );
       return data === true;
+    },
+    async markSwept(at) {
+      check(await svc().rpc("cpo_mark_settlement_sweep", { p_swept_at: at }));
+    },
+    async lastSweptAt() {
+      const { data } = check(
+        await svc()
+          .from("cpo_settlement_sweeps")
+          .select("swept_at")
+          .eq("id", 1)
+          .maybeSingle(),
+      );
+      return (data as { swept_at: string } | null)?.swept_at ?? null;
     },
   };
 }

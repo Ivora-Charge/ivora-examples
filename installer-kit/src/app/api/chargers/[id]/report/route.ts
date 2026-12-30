@@ -20,6 +20,8 @@ export const GET = guarded({ write: false }, async (req, ctx: IdContext) => {
     charger,
     site,
     stickerBase: qr.ok ? qr.base : null,
+    // The browser sends its time zone, so the times read as local ones.
+    timeZone: req.nextUrl.searchParams.get("tz"),
   });
   return pdfResponse(pdf, `commissioning-${charger.name}.pdf`);
 });

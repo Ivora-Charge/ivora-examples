@@ -8,11 +8,12 @@ import { HttpError, IvoraError } from "./errors";
 import { publicError, type PublicError } from "./http";
 import { IvoraClient, liveBackend } from "./ivora";
 import { db } from "./store";
-import { LEGACY_ADDRESS_NOTICE } from "../address";
+import { canMoveToProjectAddress, LEGACY_ADDRESS_NOTICE } from "../address";
 import { newStickerCode } from "../codes";
 import { firstDisplay, generatePassword, maskSecret } from "../credentials";
 import { mapEvent } from "../status";
 import { isCurrencyCode } from "../money";
+import { MAX_MINOR_PER_KWH } from "../tariff";
 import type { Charger, ConfigKey, Site, TestRun } from "../types";
 
 let override: Backend | null = null;
@@ -127,6 +128,10 @@ export const PROJECT_URLS_DISABLED = "project_urls_disabled";
  * a password alone). Only when Ivora answers with its own code that project addresses
  * are off does it register by name (the legacy address, which needs the username),
  * with a key of its own; any other refusal goes back unchanged. Never a guess.
+ *
+ * `id` is a new random ID per add, and nothing is stored before the create answers,
+ * so `<id>:station` is never sent again later with another body (no pending record
+ * finishes under an older key): it cannot hit idempotency_key_reused.
  */
 async function registerStation(
   b: Backend,
@@ -182,6 +187,7 @@ export async function addCharger(raw: unknown): Promise<AddChargerResult> {
     stationId: station.stationId,
     connectionUrl: station.connectionUrl,
     connectionBaseUrl: station.connectionBaseUrl,
+    registeredByName: station.byName,
     username: station.username,
     createdAt: now,
     demo: b.demo,
@@ -206,16 +212,80 @@ export async function addCharger(raw: unknown): Promise<AddChargerResult> {
   }
 }
 
+/**
+ * Moves a charger registered by name to the project address (`PATCH` with
+ * charger_id), only while it has never connected. The station is read again first,
+ * and the move is refused here, before any call, once it has connected; Ivora checks
+ * the same rule (409 station_connected). The password moves with it.
+ */
+export async function moveToProjectAddress(id: string) {
+  const c = await refresh(id);
+  if (!c.registeredByName || c.connectionBaseUrl)
+    throw new HttpError(
+      409,
+      "already_on_project_address",
+      "This charger is already on the project address.",
+    );
+  if (!canMoveToProjectAddress(c))
+    throw new HttpError(409, "station_connected", MOVE_AFTER_CONNECT);
+  c.seq.address = (c.seq.address ?? 0) + 1;
+  let address;
+  try {
+    address = await backend().moveToProjectAddress(
+      c.stationId,
+      c.name,
+      `${c.id}:address:${c.seq.address}`,
+    );
+  } catch (e) {
+    const code =
+      e instanceof IvoraError || e instanceof HttpError ? e.code : "";
+    if (code === PROJECT_URLS_DISABLED)
+      throw new HttpError(409, code, PROJECT_ADDRESSES_OFF);
+    if (code === "station_connected")
+      throw new HttpError(409, code, MOVE_AFTER_CONNECT);
+    throw e;
+  }
+  c.name = address.name;
+  c.connectionUrl = address.connectionUrl;
+  c.connectionBaseUrl = address.connectionBaseUrl;
+  c.username = address.username;
+  c.registeredByName = false;
+  return { charger: c };
+}
+
+const PROJECT_ADDRESSES_OFF =
+  "Project addresses are turned off for this Ivora project, so the charger stays on the legacy address. Ask Ivora to turn them on, then try again.";
+const MOVE_AFTER_CONNECT =
+  "This charger has already connected, so it stays on its current address. To use the project address, register it again under a new station.";
+
+/**
+ * Refusals of a password change that leave the current password in place.
+ * Only a rotation of a connected OCPP 1.6 charger (a live push) can hit them.
+ */
+const PASSWORD_REFUSED = new Set([
+  "stations_admin_required",
+  "password_not_hex",
+  "password_push_unproven_vendor",
+]);
+
 /** Set a fresh password on the station. Returned once, never stored in plain text. */
 async function newPassword(c: Charger): Promise<string> {
   c.seq.credentials += 1;
   const password = generatePassword();
+  const before = c.passwordSet;
   c.passwordSet = false;
-  await backend().setPassword(
-    c.stationId,
-    password,
-    `${c.id}:credentials:${c.seq.credentials}`,
-  );
+  try {
+    await backend().setPassword(
+      c.stationId,
+      password,
+      `${c.id}:credentials:${c.seq.credentials}`,
+    );
+  } catch (e) {
+    // Ivora refused the change outright: the charger keeps its old password.
+    if (e instanceof IvoraError && PASSWORD_REFUSED.has(e.code))
+      c.passwordSet = before;
+    throw e;
+  }
   c.passwordSet = true;
   c.passwordMasked = firstDisplay(password).masked;
   return password;
@@ -498,7 +568,8 @@ export async function changeConfig(id: string, raw: unknown) {
 export async function setTariff(id: string, raw: unknown) {
   const { minorPerKwh, currency } = z
     .object({
-      minorPerKwh: z.coerce.number().int().min(0).max(10_000),
+      // A strict integer: no coercion, so null, "" and true are refused, not stored as 0 or 1.
+      minorPerKwh: z.number().int().min(0).max(MAX_MINOR_PER_KWH),
       currency: z
         .string()
         .transform((v) => v.toUpperCase())

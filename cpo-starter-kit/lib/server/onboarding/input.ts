@@ -2,6 +2,7 @@ import "server-only";
 import { z } from "zod";
 import { normalizeHex } from "@/lib/brand-colors";
 import { TIME_ZONES, CURRENCIES } from "@/lib/locale-options";
+import { isUsableDriverName } from "../env";
 
 const optional = (v: unknown) =>
   typeof v === "string" && v.trim() === "" ? null : v;
@@ -32,6 +33,10 @@ export const companyInput = z.object({
     // Plain text: Ivora shows it as the operator name on the driver pages.
     .refine((v) => !/[<>\p{Cc}]/u.test(v), {
       error: "The name can't contain < > or control characters.",
+    })
+    // Drivers see and pay this name: not the kit's template brand or placeholder.
+    .refine(isUsableDriverName, {
+      error: "Enter your own company name, not the kit's placeholder.",
     }),
   supportEmail: z
     .string({ error: "Enter a support email." })

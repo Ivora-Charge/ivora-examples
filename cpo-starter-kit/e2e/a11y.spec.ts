@@ -14,9 +14,13 @@ const PAGES = [
   "/pricing",
   "/reports",
   "/team",
+  "/hosts",
   "/settings",
+  "/settings/modules",
   "/settings/roaming",
   "/chargers/station-9101",
+  "/chargers/station-9101?tab=configuration",
+  "/chargers/station-9101?tab=test",
   "/live/stations/9102",
   "/pricing/new",
   "/pricing/demo-standard",
@@ -75,7 +79,7 @@ test("main screens do not scroll sideways on a tablet or a desktop", async ({
 });
 
 async function createSticker(page: Page) {
-  await page.goto("/chargers/station-9101");
+  await page.goto("/chargers/station-9101?tab=stickers");
   await page.getByRole("button", { name: "Create sticker codes" }).click();
   const url = await page.locator(".sticker-url").first().textContent();
   return new URL(url!).pathname;
@@ -108,6 +112,10 @@ test("driver pages send their title in the first HTML response", async ({
   expect(headTitle(await checkout.text()), "demo checkout").toMatch(
     /^Demo checkout · .+/,
   );
+  const session = await page.request.get("/s/demo-charging", { headers });
+  expect(headTitle(await session.text()), "session page").toMatch(
+    /^Your charging session · .+/,
+  );
 });
 
 test("driver pages pass axe in light and dark and do not scroll sideways on a phone", async ({
@@ -123,6 +131,14 @@ test("driver pages pass axe in light and dark and do not scroll sideways on a ph
   await page.getByRole("button", { name: /^Pay and charge/ }).click();
   await expect(page).toHaveURL(/\/demo\/checkout\//);
   await checkPage(page, "demo checkout");
+  // The driver session page on the operator's own domain, in each state.
+  for (const scheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
+    for (const id of ["starting", "charging", "stopping", "finished"]) {
+      await page.goto(`/s/demo-${id}`);
+      await checkPage(page, `session page ${id} (${scheme})`);
+    }
+  }
 });
 
 test("missing pages answer 404, outside and inside the staff app", async ({
@@ -139,6 +155,9 @@ test("missing pages answer 404, outside and inside the staff app", async ({
     "/live/stations/99999",
     "/cards/99999",
     "/demo/checkout/nope",
+    // The driver session page: unknown and malformed ids.
+    "/s/nope",
+    "/s/30000000-0000-4000-8000-0000000000ff",
   ]) {
     const res = await page.goto(path);
     expect(res?.status(), path).toBe(404);
@@ -150,7 +169,7 @@ test("missing pages answer 404, outside and inside the staff app", async ({
 
 test("the landing page leads into the demo", async ({ page }) => {
   await page.goto("/welcome");
-  await expect(page.getByText("Demo mode:")).toBeVisible();
+  await expect(page.getByText("Demo data")).toBeVisible();
   await page
     .getByRole("main")
     .getByRole("link", { name: "Try the demo" })

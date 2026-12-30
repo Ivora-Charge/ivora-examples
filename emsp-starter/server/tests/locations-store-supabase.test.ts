@@ -58,7 +58,8 @@ describe("Supabase location store (PostgREST)", () => {
       publish: true,
       latitude: 52.09274,
       longitude: expect.any(Number),
-      search_text: "station square 1 station square 1000 aa sample city",
+      search_text:
+        "station square 1 station square 1000 aa sample city sample charging operator",
       search_ids: [
         "LOC1",
         "LOC11",
@@ -74,6 +75,25 @@ describe("Supabase location store (PostgREST)", () => {
     expect(body.p_rows[1].last_updated).toBe(locations[1].last_updated);
     await store.saveLocations(PEER, [], "2026-10-21T10:00:00Z");
     expect(requests).toHaveLength(1);
+  });
+
+  it("writes the operator's name into the search text, pulled or pushed", async () => {
+    const [sample] = sampleLocations(PARTY, 1);
+    const named = { ...sample, operator: { name: "Example Volt Network" } };
+    const unnamed = { ...sample, id: "LOC2", operator: undefined };
+    const base = "station square 1 station square 1000 aa sample city";
+    await store.saveLocations(PEER, [named, unnamed], "2026-10-21T10:00:00Z");
+    const { p_rows } = await requests[0].json();
+    expect(p_rows.map((r: { search_text: string }) => r.search_text)).toEqual([
+      `${base} example volt network`,
+      base,
+    ]);
+    // A push: an update of the row read, then an insert of a new one.
+    await store.putLocation(PEER, named, "2026-10-21T10:00:00Z", "r1");
+    await store.putLocation(PEER, named, "2026-10-21T10:00:00Z", null);
+    expect(requests.slice(1).map((r) => r.method)).toEqual(["PATCH", "POST"]);
+    for (const r of requests.slice(1))
+      expect((await r.json()).search_text).toBe(`${base} example volt network`);
   });
 
   it("writes a pushed location only if its revision is the one read", async () => {
@@ -217,17 +237,26 @@ describe("Supabase location store (PostgREST)", () => {
   });
 
   it("reports failures by table and status only", async () => {
-    replies.push(new Response(`{"message":"bad ${KEY}"}`, { status: 400 }));
-    await expect(
-      store.getLocation({
+    replies.push(
+      new Response(`{"code":"42501","message":"bad ${KEY}"}`, { status: 400 }),
+    );
+    const error = await store
+      .getLocation({
         peerId: PEER,
         countryCode: "ZZ",
         partyId: "MCK",
         id: "1",
-      }),
-    ).rejects.toThrow(
-      new Error("Database request failed: GET emsp_ocpi_locations (HTTP 400)"),
-    );
+      })
+      .catch((e: unknown) => e);
+    // The table, the status and the answer's error code; nothing else of the answer.
+    expect(error).toBeInstanceOf(Error);
+    expect({ ...(error as Error), message: (error as Error).message }).toEqual({
+      name: "DatabaseRequestError",
+      message: "Database request failed: GET emsp_ocpi_locations (HTTP 400)",
+      status: 400,
+      code: "42501",
+    });
+    expect(String((error as Error).stack)).not.toContain(KEY);
   });
 });
 
@@ -258,5 +287,32 @@ describe("location store selection", () => {
     const live = new SupabaseLocationStore("https://db.example.test", KEY);
     await expect(live.findTariffs(PEER, ["x"])).rejects.toThrow(/Demo mode/);
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("pruning one party's objects (behind a roaming hub)", () => {
+  it("adds the party to the delete filter, and leaves it out for a direct peer", async () => {
+    replies.push(Response.json([{ location_id: "a" }]));
+    expect(
+      await store.pruneLocations(PEER, "2026-10-21T10:00:00Z", {
+        countryCode: "zz",
+        partyId: "aaa",
+      }),
+    ).toBe(1);
+    replies.push(Response.json([]));
+    await store.pruneTariffs(PEER, "2026-10-21T10:00:00Z", PARTY);
+    replies.push(Response.json([]));
+    await store.pruneTariffs(PEER, "2026-10-21T10:00:00Z");
+    expect(query(requests[0])).toContain(
+      "&country_code=eq.ZZ&party_id=eq.AAA&select=location_id",
+    );
+    expect(query(requests[1])).toContain("&country_code=eq.ZZ&party_id=eq.MCK");
+    expect(query(requests[2])).not.toContain("country_code");
+  });
+
+  it("keeps a party's pull state under its own key", async () => {
+    replies.push(Response.json([]));
+    await store.getSyncState(PEER, "locations@ZZ-AAA");
+    expect(query(requests[0])).toContain("module=eq.locations@ZZ-AAA");
   });
 });

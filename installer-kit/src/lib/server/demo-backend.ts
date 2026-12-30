@@ -111,6 +111,18 @@ export const demoBackend: Backend = {
     return { stationId, ...addressOf(s) };
   },
 
+  async moveToProjectAddress(stationId, chargerId) {
+    const s = station(stationId);
+    if (demoState(s.createdAt) !== "waiting")
+      throw new HttpError(
+        409,
+        "station_connected",
+        "The charger has already connected under its name.",
+      );
+    Object.assign(s, onProject(chargerId));
+    return addressOf(s);
+  },
+
   async setPassword(stationId) {
     station(stationId);
   },

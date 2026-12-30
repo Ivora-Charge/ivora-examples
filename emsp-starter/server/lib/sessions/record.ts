@@ -1,4 +1,5 @@
 import "server-only";
+import { isGuestRef } from "@/lib/guests/ref";
 import { linkSession } from "@/lib/commands/manage";
 import type { CommandStore } from "@/lib/commands/store";
 import { OcpiProblem } from "@/lib/ocpi/errors";
@@ -12,6 +13,7 @@ import {
 } from "@/lib/ocpi/session-objects";
 import type { Peer, PeerStore } from "@/lib/ocpi/store";
 import { sameParty, STATUS, type Party } from "@/lib/ocpi/types";
+import { logText } from "@/lib/server/log-error";
 import type { TokenStore } from "@/lib/tokens/store";
 import { emitSessionEvent, type SessionEvent } from "./events";
 import type {
@@ -133,9 +135,7 @@ async function audit(
       details,
     });
   } catch (e) {
-    console.error(
-      `Audit of ${action} ${subjectId} failed: ${e instanceof Error ? e.name : "unknown error"}`,
-    );
+    console.error(`Audit of ${action} ${subjectId} failed: ${logText(e)}`);
   }
 }
 
@@ -166,7 +166,11 @@ async function emit(event: SessionEvent, deps: SessionDeps) {
   await emitSessionEvent(event);
 }
 
-/** The driver of a token we issued, by its uid and type. */
+/**
+ * The driver of an account's token we issued, by its uid and type. Never a guest: a
+ * guest's session links only through its own start (authorization_reference), so a
+ * guest token seen on a session that is not its start's links nobody.
+ */
 async function tokenDriver(
   t: CdrToken,
   deps: SessionDeps,
@@ -176,9 +180,10 @@ async function tokenDriver(
   )
     return null;
   if (t.type !== "APP_USER" && t.type !== "RFID") return null;
-  return (
-    (await deps.tokens.getToken(t.uid.toUpperCase(), t.type))?.driverRef ?? null
-  );
+  const ref =
+    (await deps.tokens.getToken(t.uid.toUpperCase(), t.type))?.driverRef ??
+    null;
+  return ref && !isGuestRef(ref) ? ref : null;
 }
 
 /**

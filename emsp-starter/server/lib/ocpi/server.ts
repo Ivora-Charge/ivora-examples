@@ -1,9 +1,13 @@
 import "server-only";
-import { randomUUID } from "node:crypto";
+import { logText } from "@/lib/server/log-error";
 import { BodyTooLargeError, readLimitedText } from "./body";
 import { OcpiProblem } from "./errors";
 import { ourParty } from "./identity";
+import { isPartyOfPeer } from "./parties";
+import { noteRefused, pathParty, RefusedPartyProblem } from "./refusals";
 import { peerStore } from "./registry";
+import { redactTokensPath } from "./redact-uid";
+import { ocpiRequestIds } from "./request-ids";
 import type { IssuedToken, Peer, PeerStore } from "./store";
 import { hashToken, tokensFromHeader } from "./tokens";
 import { ocpiTimestamp, sameParty, STATUS, type Party } from "./types";
@@ -21,6 +25,9 @@ import { ocpiTimestamp, sameParty, STATUS, type Party } from "./types";
  *   this eMSP and "from" one of the peer's roles. The versions and credentials modules
  *   do not use routing headers.
  * - Echoes X-Request-ID and X-Correlation-ID, generating them when missing.
+ * - A hub's push refused for its party (RefusedPartyProblem, here or in receiver.ts)
+ *   is noted for the hub's page (refusals.ts); the 403 waits for that write at most
+ *   REFUSAL_WRITE_WAIT_MS (1.5 s) and is the same whatever the write does.
  */
 export type OcpiContext = {
   request: Request;
@@ -42,7 +49,6 @@ export type OcpiRouteOptions = {
   routing: "none" | "required";
 };
 
-const ID = /^[\x21-\x7e]{1,255}$/;
 /** The largest request body a peer may send. */
 export const MAX_REQUEST_BYTES = 256 * 1024;
 
@@ -123,13 +129,8 @@ function routingParty(h: Headers, side: "from" | "to"): Party | undefined {
 export function withOcpi(handler: OcpiHandler, options: OcpiRouteOptions) {
   return async function ocpiRoute(request: Request): Promise<Response> {
     const h = request.headers;
-    const requestId = ID.test(h.get("X-Request-ID") ?? "")
-      ? h.get("X-Request-ID")!
-      : randomUUID();
-    const correlationId = ID.test(h.get("X-Correlation-ID") ?? "")
-      ? h.get("X-Correlation-ID")!
-      : randomUUID();
-    const ids = { requestId, correlationId };
+    const ids = ocpiRequestIds(h);
+    const { requestId, correlationId } = ids;
     const problem = (p: OcpiProblem) =>
       ocpiResponse(undefined, ids, {
         httpStatus: p.httpStatus,
@@ -137,8 +138,10 @@ export function withOcpi(handler: OcpiHandler, options: OcpiRouteOptions) {
         message: p.message,
       });
 
+    let store: PeerStore | undefined;
+    let peer: Peer | null = null;
     try {
-      const store = peerStore();
+      store = peerStore();
       let token: IssuedToken | null = null;
       let tokenValue = "";
       for (const candidate of tokensFromHeader(h.get("Authorization"))) {
@@ -148,7 +151,7 @@ export function withOcpi(handler: OcpiHandler, options: OcpiRouteOptions) {
           break;
         }
       }
-      const peer = token ? await store.getPeer(token.peerId) : null;
+      peer = token ? await store.getPeer(token.peerId) : null;
       if (
         !token ||
         !peer ||
@@ -186,18 +189,10 @@ export function withOcpi(handler: OcpiHandler, options: OcpiRouteOptions) {
             STATUS.INVALID_PARAMETERS,
             "OCPI-to-country-code and OCPI-to-party-id do not match this eMSP",
           );
-        if (
-          !peer.roles.some((r) =>
-            sameParty(
-              { countryCode: r.country_code, partyId: r.party_id },
-              from!,
-            ),
-          )
-        )
-          throw new OcpiProblem(
-            403,
-            STATUS.CLIENT_ERROR,
+        if (!isPartyOfPeer(peer, from))
+          throw new RefusedPartyProblem(
             "OCPI-from-country-code and OCPI-from-party-id are not a party of this token",
+            { party: from, kind: "routing", other: pathParty(request.url) },
           );
       }
 
@@ -215,10 +210,20 @@ export function withOcpi(handler: OcpiHandler, options: OcpiRouteOptions) {
       res.headers.set("X-Correlation-ID", correlationId);
       return res;
     } catch (e) {
+      if (e instanceof RefusedPartyProblem && store && peer) {
+        // Noting must never change the answer: a throw here still gets the 403.
+        try {
+          await noteRefused(store, peer, request, e.refused);
+        } catch (noteError) {
+          console.error(
+            `Noting a refused push through peer ${peer.id} failed: ${logText(noteError)}`,
+          );
+        }
+      }
       if (e instanceof OcpiProblem) return problem(e);
       // Name the error, not its details: they may include peer data.
       console.error(
-        `OCPI ${request.method} ${new URL(request.url).pathname} failed (request ${requestId}): ${e instanceof Error ? e.name : "unknown error"}`,
+        `OCPI ${request.method} ${redactTokensPath(new URL(request.url).pathname)} failed (request ${requestId}): ${logText(e)}`,
       );
       return problem(
         new OcpiProblem(500, STATUS.SERVER_ERROR, "Internal server error"),

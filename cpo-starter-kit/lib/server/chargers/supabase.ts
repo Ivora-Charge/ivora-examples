@@ -1,6 +1,7 @@
 import "server-only";
 import { isStickerCode } from "@/lib/sticker-codes";
 import type { Json } from "../database.types";
+import { liveDriverName } from "../env";
 import { serviceClient } from "../supabase";
 import {
   ChargerError,
@@ -201,7 +202,7 @@ export function createSupabaseChargerStore(): ChargerStore {
         connectorNumber: c.connector_number,
         chargerName: charger.label ?? charger.name,
         inService: !charger.removed_at,
-        operatorName: profile?.name ?? operator?.name ?? null,
+        operatorName: liveDriverName(profile?.name, operator?.name),
       };
     },
   };

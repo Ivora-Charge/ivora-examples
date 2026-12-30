@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { ownLoginQuota } from "./client";
 
 // Pay in store, end to end in demo mode on a desktop and a tablet: the
 // cashier console, prepay with change, postpay with mark paid, the driver's
@@ -18,7 +19,9 @@ function offline(page: Page) {
   return external;
 }
 
-// Logins are rate-limited per client, so only one test tries a wrong password.
+// Each test signs in as its own client (see client.ts).
+ownLoginQuota();
+
 async function signIn(page: Page, tryWrong = false) {
   await page.goto("/cashier");
   await expect(page).toHaveURL(/\/cashier\/login/);

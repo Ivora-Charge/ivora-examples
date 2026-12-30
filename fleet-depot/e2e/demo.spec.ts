@@ -407,3 +407,182 @@ test("wall display opens from a direct link and keeps the visitor's night", asyn
   await page.keyboard.press("Escape");
   await expect(page).toHaveURL(/\/depot$/);
 });
+
+// A read sent before an action (or a month switch) is answered 3 s late, after
+// the reload that follows it. `acted()` marks the moment; reads sent before it
+// are the stale ones. Resolves `landed` when the first such read is delivered.
+async function delayReadsSentBeforeAction(page: Page, url: RegExp) {
+  let acted = false;
+  let landed: () => void = () => {};
+  const staleLanded = new Promise<void>((resolve) => (landed = resolve));
+  let holding: () => void = () => {};
+  const held = new Promise<void>((resolve) => (holding = resolve));
+  await page.route(url, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    if (acted) return route.fallback();
+    const response = await route.fetch();
+    holding();
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await route.fulfill({ response }).catch(() => {});
+    if (acted) landed();
+  });
+  return {
+    held,
+    acted: () => void (acted = true),
+    staleLanded,
+  };
+}
+
+const frames = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+
+test("a slow state poll sent before an action cannot undo it on screen", async ({
+  page,
+}) => {
+  await openDepot(page);
+  const poll = await delayReadsSentBeforeAction(page, /\/api\/state$/);
+  // Wait for a poll to be held back (they run every 10 s while paused).
+  await poll.held;
+  poll.acted();
+  await page.getByRole("button", { name: "Advance 1 h" }).click();
+  await expect(page.locator(".top .clock")).toHaveText("17:30");
+
+  // From here, record whether the clock ever goes back to the old time.
+  await page.evaluate(() => {
+    const w = window as unknown as { clockBack: boolean };
+    w.clockBack = false;
+    new MutationObserver(() => {
+      if (document.querySelector(".top .clock")?.textContent === "16:30")
+        w.clockBack = true;
+    }).observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+  });
+  await poll.staleLanded;
+  await frames(page);
+  await expect(page.locator(".top .clock")).toHaveText("17:30");
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { clockBack: boolean }).clockBack,
+    ),
+  ).toBe(false);
+});
+
+test("a slow report answer for the old month or grouping is not shown", async ({
+  page,
+}) => {
+  await openDepot(page);
+  const advanced = state(page);
+  await page.getByRole("button", { name: "Advance 8 h" }).click();
+  await advanced;
+  await page.getByRole("tab", { name: "Sessions" }).click();
+  await expect(page.getByRole("heading", { name: "Cost" })).toBeVisible();
+
+  // Group by driver sends a read for this month; it is answered late, after
+  // the one for last month that the next change sends.
+  const poll = await delayReadsSentBeforeAction(page, /\/api\/reports\?/);
+  const panel = page.getByRole("tabpanel");
+  const before = await panel.textContent();
+  const firstRead = page.waitForRequest((r) =>
+    r.url().includes("/api/reports?"),
+  );
+  await page.getByLabel("Group by").selectOption("driver");
+  const thisMonth = new URL((await firstRead).url()).searchParams.get("month");
+  await poll.held;
+  poll.acted();
+  // The answer for last month, so a periodic report poll cannot race the snapshot.
+  const lastMonth = page.waitForResponse((r) => {
+    const u = new URL(r.url());
+    return (
+      u.pathname === "/api/reports" && u.searchParams.get("month") !== thisMonth
+    );
+  });
+  await page.getByLabel("Month").selectOption("last");
+  await lastMonth;
+  await expect(panel).not.toHaveText(before!);
+
+  // From here, record whether the shown report ever changes again.
+  await page.evaluate(() => {
+    const panel = document.querySelector('[role="tabpanel"]')!;
+    const shown = panel.textContent;
+    const w = window as unknown as { shownOld: boolean };
+    w.shownOld = false;
+    new MutationObserver(() => {
+      if (panel.textContent !== shown) w.shownOld = true;
+    }).observe(panel, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+    });
+  });
+  await poll.staleLanded;
+  await frames(page);
+  expect(
+    await page.evaluate(
+      () => (window as unknown as { shownOld: boolean }).shownOld,
+    ),
+  ).toBe(false);
+});
+
+test("a report reload after an action shows the Month chosen while it was in flight", async ({
+  page,
+}) => {
+  await openDepot(page);
+  await page.getByRole("tab", { name: "Sessions" }).click();
+  await expect(page.getByRole("heading", { name: "Cost" })).toBeVisible();
+  const panel = page.getByRole("tabpanel");
+  // What last month looks like, then back to this month.
+  const thisMonth = await panel.textContent();
+  const lastRead = page.waitForRequest((r) =>
+    r.url().includes("/api/reports?"),
+  );
+  await page.getByLabel("Month").selectOption("last");
+  const lastKey = new URL((await lastRead).url()).searchParams.get("month");
+  await expect(panel).not.toHaveText(thisMonth!);
+  const lastMonth = await panel.textContent();
+  await page.getByLabel("Month").selectOption("this");
+  await expect(panel).toHaveText(thisMonth!);
+  await page.getByRole("tab", { name: "Overview" }).click();
+
+  // Hold the action's answer while the operator switches Month.
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let held: () => void = () => {};
+  const inFlight = new Promise<void>((resolve) => (held = resolve));
+  await page.route("**/api/state", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    held();
+    await gate;
+    await route.fallback();
+  });
+  // The read for last month is answered only after the action has ended, so
+  // it overlapped the action and is dropped.
+  await page.route("**/api/reports?*", async (route) => {
+    if (
+      !route
+        .request()
+        .url()
+        .includes("month=" + lastKey)
+    )
+      return route.fallback();
+    const response = await route.fetch();
+    await gate;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await route.fulfill({ response }).catch(() => {});
+  });
+  await page.getByRole("button", { name: "Advance 1 h" }).click();
+  await inFlight;
+  await page.getByRole("tab", { name: "Sessions" }).click();
+  await page.getByLabel("Month").selectOption("last");
+  release();
+  // The reload that follows the action must read last month, well before the
+  // ten-second report poll would.
+  await expect(panel).toHaveText(lastMonth!, { timeout: 5_000 });
+});

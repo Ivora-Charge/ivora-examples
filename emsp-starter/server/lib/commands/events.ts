@@ -1,4 +1,6 @@
 import "server-only";
+import { logText } from "@/lib/server/log-error";
+import type { Delivery } from "./outcome";
 import type { Command } from "./store";
 
 /**
@@ -24,7 +26,10 @@ export type CommandEvent = {
     | "requestId"
     | "createdAt"
     | "finishedAt"
-  >;
+  > & {
+    /** Whether the request left this server (the command outcome's `delivery`). */
+    delivery: Delivery;
+  };
 };
 
 export type CommandEventListener = (
@@ -48,8 +53,6 @@ export async function emitCommandEvent(event: CommandEvent): Promise<void> {
     try {
       await listener(structuredClone(event));
     } catch (e) {
-      console.error(
-        `A ${event.type} listener failed: ${e instanceof Error ? e.name : "unknown error"}`,
-      );
+      console.error(`A ${event.type} listener failed: ${logText(e)}`);
     }
 }

@@ -31,6 +31,7 @@ import {
   type ReportFilter,
   type ReportsStore,
   type SessionDetails,
+  PAGE_ROWS,
 } from "@/lib/server/reports";
 import {
   afterCursor,
@@ -659,15 +660,16 @@ describe("sessions table", () => {
     const first = await loadSessions({ store }, october(), 1, places);
     expect(first.ok).toBe(true);
     if (!first.ok) return;
-    expect(first).toMatchObject({ page: 1, pages: 3 });
-    expect(first.rows).toHaveLength(50);
+    const pages = Math.ceil(120 / PAGE_ROWS);
+    expect(first).toMatchObject({ page: 1, pages });
+    expect(first.rows).toHaveLength(PAGE_ROWS);
     expect(first.rows[0].createdAt).toBe(rows[119].createdAt);
     expect(first.totals.checkouts).toBe(120);
     // A page past the end shows the last one.
     const last = await loadSessions({ store }, october(), 9, places);
     if (!last.ok) throw new Error("expected rows");
-    expect(last).toMatchObject({ page: 3, pages: 3 });
-    expect(last.rows).toHaveLength(20);
+    expect(last).toMatchObject({ page: pages, pages });
+    expect(last.rows).toHaveLength(120 - (pages - 1) * PAGE_ROWS);
     expect(last.rows.at(-1)!.createdAt).toBe(rows[0].createdAt);
   });
 
@@ -1169,7 +1171,7 @@ describe("reports in demo mode", () => {
     expect(stats.ok).toBe(true);
     const sessions = await loadSessions(
       d,
-      reportFilter(demoStaff, q),
+      reportFilter(demoStaff, { query: q, stationIds: null }),
       1,
       r.context.places,
     );
@@ -1185,7 +1187,7 @@ describe("reports in demo mode", () => {
     expect(usd.capturedMinor).toBeLessThan(usd.billedMinor);
     const csv = await sessionsCsv(
       d,
-      reportFilter(demoStaff, q),
+      reportFilter(demoStaff, { query: q, stationIds: null }),
       r.context.places,
       { startedAt: Date.now() },
     );
@@ -1206,10 +1208,10 @@ describe("reports in demo mode", () => {
       own,
       now: () => NOW,
     });
-    const f = reportFilter(
-      demoStaff,
-      parseReportQuery(params({}), "UTC", NOW).query,
-    );
+    const f = reportFilter(demoStaff, {
+      query: parseReportQuery(params({}), "UTC", NOW).query,
+      stationIds: null,
+    });
     const totals = await store.totals(f);
     const rows = await store.list(f, { limit: 500 });
     expect(rows).toHaveLength(Math.min(totals.checkouts, 500));
@@ -1245,7 +1247,12 @@ describe("reports in demo mode", () => {
     const r = await loadStats(d.ivora, query);
     expect(r).toMatchObject({ ok: false, tooLarge: true });
     // The sessions table still works for the same period.
-    const s = await loadSessions(d, reportFilter(demoStaff, query), 1, places);
+    const s = await loadSessions(
+      d,
+      reportFilter(demoStaff, { query, stationIds: null }),
+      1,
+      places,
+    );
     expect(s.ok).toBe(true);
   });
 
@@ -1253,5 +1260,67 @@ describe("reports in demo mode", () => {
     const ivora = getIvora() as unknown as Record<string, unknown>;
     expect(ivora.listTransactionPage).toBeUndefined();
     expect(ivora.listBillPage).toBeUndefined();
+  });
+});
+
+describe("a host user's report history starts at the site's assignment", () => {
+  const base = {
+    operatorId: "op",
+    fromMs: Date.parse("2026-10-01T00:00:00Z"),
+    toMs: Date.parse("2026-11-01T00:00:00Z"),
+    stationId: null,
+    status: "all" as const,
+  };
+  const before = checkout({
+    stationId: 7,
+    createdAt: "2026-10-05T10:00:00Z",
+    sessionStartedAt: null,
+  });
+  const after = checkout({
+    stationId: 7,
+    createdAt: "2026-10-15T10:00:00Z",
+    sessionStartedAt: null,
+  });
+  const other = checkout({
+    stationId: 8,
+    createdAt: "2026-10-05T10:00:00Z",
+    sessionStartedAt: null,
+  });
+
+  it("hides sessions made before the charger's site was assigned", () => {
+    const f = {
+      ...base,
+      stationIds: [7, 8],
+      stationSince: { 7: Date.parse("2026-10-10T00:00:00Z") },
+    };
+    expect(matchesFilter(before, f)).toBe(false);
+    expect(matchesFilter(after, f)).toBe(true);
+    // A charger with no start shows nothing.
+    expect(matchesFilter(other, f)).toBe(false);
+  });
+
+  it("counts by the session's start, not the tap (SQD-209)", () => {
+    const f = {
+      ...base,
+      stationIds: [7],
+      stationSince: { 7: Date.parse("2026-10-10T00:00:00Z") },
+    };
+    const tappedBefore = checkout({
+      stationId: 7,
+      createdAt: "2026-10-09T23:58:00Z",
+      sessionStartedAt: "2026-10-10T00:02:00Z",
+    });
+    expect(matchesFilter(tappedBefore, f)).toBe(true);
+    expect(
+      matchesFilter(
+        { ...tappedBefore, sessionStartedAt: "2026-10-09T23:59:00Z" },
+        f,
+      ),
+    ).toBe(false);
+  });
+
+  it("limits nothing without a start", () => {
+    const f = { ...base, stationIds: [7] };
+    expect(matchesFilter(before, f)).toBe(true);
   });
 });

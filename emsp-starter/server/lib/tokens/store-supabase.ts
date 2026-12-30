@@ -44,6 +44,8 @@ type PushRow = {
   attempts: number;
   last_error: string;
   next_attempt_at: string;
+  /** Absent before the 202611250001 migration. */
+  push_gen?: number | string;
 };
 
 /** Postgres returns `+00:00`; the rest of the server works with `Z` ISO strings. */
@@ -77,6 +79,7 @@ const push = (r: PushRow): PendingPush => ({
   attempts: r.attempts,
   lastError: r.last_error,
   nextAttemptAt: iso(r.next_attempt_at),
+  pushGen: Number(r.push_gen ?? 0),
 });
 
 const ORDER = "order=last_updated.asc,id.asc";
@@ -147,6 +150,13 @@ export class SupabaseTokenStore implements TokenStore {
     return rows.map(token);
   }
 
+  // Lock strength: the PATCH sets status, whitelist, expires_at, last_updated
+  // and revision only. None is in a unique index or an FK target, so the UPDATE takes
+  // FOR NO KEY UPDATE, which does not conflict with the FOR KEY SHARE that the hub
+  // push-mode switch's catch-up rows (emsp_token_pushes -> emsp_tokens) take. uid, type,
+  // driver_ref and contract_id (the unique keys) are written by insertToken only. If a
+  // path ever changes one of them, the UPDATE takes FOR UPDATE and waits for a running
+  // switch (lock order: peer, outbox rows, token): make them immutable or re-check it.
   async updateToken(id: string, patch: TokenPatch, expectedRevision: string) {
     const body: Record<string, unknown> = {
       last_updated: patch.lastUpdated,
@@ -166,6 +176,8 @@ export class SupabaseTokenStore implements TokenStore {
 
   async page({ dateFrom, dateTo, offset, limit }: PageQuery) {
     const filters = [
+      // The Tokens Sender lists no guest token (emsp_tokens_count leaves them out too).
+      `driver_ref=not.like.${enc("guest:*")}`,
       dateFrom ? `last_updated=gte.${enc(dateFrom)}` : "",
       dateTo ? `last_updated=lt.${enc(dateTo)}` : "",
     ]
@@ -213,10 +225,11 @@ export class SupabaseTokenStore implements TokenStore {
     peerId: string,
     tokenId: string,
     pushedLastUpdated: string,
+    pushGen: number | null,
   ) {
     await this.rest(
       "DELETE",
-      `emsp_token_pushes?peer_id=${eq(peerId)}&token_id=${eq(tokenId)}&token_last_updated=lte.${enc(pushedLastUpdated)}`,
+      `emsp_token_pushes?peer_id=${eq(peerId)}&token_id=${eq(tokenId)}&token_last_updated=lte.${enc(pushedLastUpdated)}${pushGen === null ? "" : `&push_gen=lte.${Math.trunc(pushGen)}`}`,
       undefined,
       "return=minimal",
     );

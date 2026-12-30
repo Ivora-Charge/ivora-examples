@@ -1,6 +1,7 @@
 import "server-only";
 import {
   CONNECTOR_TYPES,
+  connectorPhases,
   connectorPowerW,
   EVSE_STATUSES,
   FACILITIES,
@@ -20,6 +21,7 @@ import {
   primaryTariff,
   type DisplayComponent,
   type DisplayPrice,
+  type PriceMoment,
 } from "./pricing";
 import {
   normaliseId,
@@ -50,7 +52,7 @@ export const SEARCH_LIMITS = {
 
 export type SearchQuery = {
   near?: { lat: number; lng: number; radiusM: number };
-  /** Words that must all appear in the name or address. */
+  /** Words that must all appear in searchText(). */
   text?: string;
   /** An EVSE ID, for example NL*ABC*E12345 (separators and case ignored). */
   evseId?: string;
@@ -69,6 +71,11 @@ export type SearchQuery = {
   /** An EVSE with none of these parking restrictions (for example CUSTOMERS). */
   excludeParking?: ParkingRestriction[];
   price?: "free" | "paid";
+  /**
+   * `place`: the API answers with places, locations of one operator at one spot
+   * grouped into one item (see places.ts). Absent: one item per location, as before.
+   */
+  group?: "place";
   limit: number;
   offset: number;
 };
@@ -134,7 +141,11 @@ export function parseSearchQuery(q: URLSearchParams): SearchQuery {
   const price = q.get("price")?.trim().toLowerCase() || undefined;
   if (price && price !== "free" && price !== "paid")
     throw new SearchQueryError("price must be free or paid");
+  const group = q.get("group")?.trim().toLowerCase() || undefined;
+  if (group && group !== "place")
+    throw new SearchQueryError("group must be place");
   const query: SearchQuery = {
+    group: group as SearchQuery["group"],
     text: text(q, "q", 100),
     evseId: text(q, "evse_id", 48),
     chargerId: text(q, "charger_id", 36),
@@ -227,12 +238,12 @@ export function parseLocationAppId(id: string): ObjectKey | undefined {
   return undefined;
 }
 
-const coords = (l: Location) => ({
+export const coords = (l: Location) => ({
   lat: Number(l.coordinates.latitude),
   lng: Number(l.coordinates.longitude),
 });
 
-const visibleEvses = (l: Location) =>
+export const visibleEvses = (l: Location) =>
   (l.evses ?? []).filter((e) => e.status !== "REMOVED");
 
 function connectorMatches(
@@ -268,7 +279,7 @@ function evseMatches(
   return e.connectors.some((c) => connectorMatches(c, q, tariffs, now));
 }
 
-function chargerMatches(l: Location, e: Evse, id: string): boolean {
+export function chargerMatches(l: Location, e: Evse, id: string): boolean {
   const n = normaliseId(id);
   return [l.id, e.uid, e.evse_id, e.physical_reference].some(
     (v) => v !== undefined && normaliseId(v) === n,
@@ -280,6 +291,8 @@ export type LocationSummary = {
   name: string;
   address: string;
   postal_code?: string;
+  /** OCPI `state`: state or province, when the CPO sent one. Display only. */
+  state?: string;
   city: string;
   country: string;
   coordinates: { lat: number; lng: number };
@@ -290,6 +303,8 @@ export type LocationSummary = {
   parking_type?: Location["parking_type"];
   time_zone: string;
   opening_times?: Location["opening_times"];
+  /** OCPI: charging goes on outside the opening times. Absent when the CPO says nothing. */
+  charging_when_closed?: boolean;
   evse_count: number;
   available_count: number;
   /** How many EVSEs are in each status, so an app can tell "in use" from "out of order". */
@@ -301,13 +316,19 @@ export type LocationSummary = {
   /**
    * From the cheapest-looking connector tariff; null when no tariff is known. `lead`
    * is its main price component (energy first), for apps that format prices in the
-   * driver's own language; absent when free.
+   * driver's own language; absent when free. `others` are the other dimensions that
+   * cost something (the first rate of each kind), so a list can say "plus fees"; absent
+   * when there are none. `minimum` is set when the tariff has a min_price: a session
+   * can cost more than its rates add up to, which a list should say too. A max_price is
+   * not an extra charge (it only caps the total), so it is left out on purpose.
    */
   price: {
     free: boolean;
     summary: string;
     currency: string;
     lead?: LeadPrice;
+    others?: OtherPrice[];
+    minimum?: true;
   } | null;
   last_updated: string;
 };
@@ -316,6 +337,9 @@ export type LeadPrice = Pick<
   DisplayComponent,
   "type" | "unit" | "priceE4" | "vatIncluded"
 >;
+
+/** A paid dimension besides the lead, and whether the tariff puts a condition on it. */
+export type OtherPrice = LeadPrice & { conditional: boolean };
 
 /** The component a list shows first: energy, else the first one that costs something. */
 function leadPrice(p: DisplayPrice): LeadPrice | undefined {
@@ -329,6 +353,24 @@ function leadPrice(p: DisplayPrice): LeadPrice | undefined {
         vatIncluded: c.vatIncluded,
       }
     : undefined;
+}
+
+/** The paid dimensions other than the lead's, the first rate of each. */
+function otherPrices(p: DisplayPrice, lead: LeadPrice): OtherPrice[] {
+  const seen = new Set<string>([lead.type]);
+  const others: OtherPrice[] = [];
+  for (const c of p.components) {
+    if (c.priceE4 <= 0 || seen.has(c.type)) continue;
+    seen.add(c.type);
+    others.push({
+      type: c.type,
+      unit: c.unit,
+      priceE4: c.priceE4,
+      vatIncluded: c.vatIncluded,
+      conditional: c.conditions.length > 0,
+    });
+  }
+  return others;
 }
 
 export type ConnectorDetail = {
@@ -355,22 +397,38 @@ export type EvseDetail = {
 
 export type LocationDetail = LocationSummary & {
   directions?: Location["directions"];
-  charging_when_closed?: boolean;
   evses: EvseDetail[];
 };
 
-const kw = (w: number) => Math.round(w / 100) / 10;
+export const kw = (w: number) => Math.round(w / 100) / 10;
 
-function priceOf(
+/** A session starting at a connector: the location's clock and the connector's limits. */
+export function priceMoment(
+  c: Connector,
+  at: Date,
+  timeZone: string,
+): PriceMoment {
+  const moment: PriceMoment = { at, timeZone };
+  const w = connectorPowerW(c);
+  if (w > 0) moment.maxPowerKw = w / 1000;
+  // max_amperage is per phase; OCPI min_current and max_current are the sum over
+  // all phases, so a three-phase 32 A connector can draw up to 96 A.
+  if (c.max_amperage > 0)
+    moment.maxCurrentA = c.max_amperage * connectorPhases(c);
+  return moment;
+}
+
+export function priceOf(
   c: Connector,
   tariffs: Tariff[],
   now: Date,
+  timeZone: string,
 ): DisplayPrice | null {
   const t = primaryTariff(c.tariff_ids, tariffs, now);
-  return t ? displayPrice(t) : null;
+  return t ? displayPrice(t, priceMoment(c, now, timeZone)) : null;
 }
 
-function summarise(
+export function summarise(
   s: StoredLocation,
   tariffs: Tariff[],
   matching: number,
@@ -387,6 +445,7 @@ function summarise(
   const shown = free ?? prices[0];
   const display = shown ? displayPrice(shown) : undefined;
   const lead = display && !display.free ? leadPrice(display) : undefined;
+  const others = display && lead ? otherPrices(display, lead) : [];
   const summary: LocationSummary = {
     id: locationAppId({
       peerId: s.peerId,
@@ -416,15 +475,22 @@ function summarise(
           summary: display.summary,
           currency: display.currency,
           ...(lead ? { lead } : {}),
+          ...(others.length ? { others } : {}),
+          ...(shown?.min_price && shown.min_price.excl_vat > 0
+            ? { minimum: true as const }
+            : {}),
         }
       : null,
     last_updated: l.last_updated,
   };
   if (l.postal_code) summary.postal_code = l.postal_code;
+  if (l.state) summary.state = l.state;
   if (from) summary.distance_m = Math.round(distanceM(from, coords(l)));
   if (l.operator) summary.operator = l.operator.name;
   if (l.parking_type) summary.parking_type = l.parking_type;
   if (l.opening_times) summary.opening_times = l.opening_times;
+  if (l.charging_when_closed !== undefined)
+    summary.charging_when_closed = l.charging_when_closed;
   return summary;
 }
 
@@ -450,7 +516,7 @@ export function locationDetail(
             format: c.format,
             power_type: c.power_type,
             max_power_kw: kw(connectorPowerW(c)),
-            price: priceOf(c, tariffs, now),
+            price: priceOf(c, tariffs, now, l.time_zone),
           };
           if (c.terms_and_conditions)
             cd.terms_and_conditions = c.terms_and_conditions;
@@ -465,8 +531,6 @@ export function locationDetail(
     }),
   };
   if (l.directions) detail.directions = l.directions;
-  if (l.charging_when_closed !== undefined)
-    detail.charging_when_closed = l.charging_when_closed;
   return detail;
 }
 
@@ -516,12 +580,57 @@ export type SearchResult = {
   offset: number;
 };
 
-export async function searchLocations(
+/** Whether an EVSE passes the search's EVSE and connector filters. */
+export function evseMatchesQuery(
+  l: Location,
+  e: Evse,
+  q: SearchQuery,
+  tariffs: Tariff[],
+  now: Date,
+): boolean {
+  return (
+    evseMatches(e, q, tariffs, now) &&
+    (!q.chargerId || chargerMatches(l, e, q.chargerId))
+  );
+}
+
+/**
+ * One location against the search: how many EVSEs pass the EVSE filters, its distance
+ * from the search point, and whether it is a hit (in the radius, matching the words and
+ * facilities, with at least one matching EVSE).
+ */
+export function assess(
+  s: StoredLocation,
+  q: SearchQuery,
+  tariffs: Tariff[],
+  now: Date,
+): { matching: number; distance?: number; hit: boolean } {
+  const l = s.location;
+  const distance = q.near ? distanceM(q.near, coords(l)) : undefined;
+  const matching = visibleEvses(l).filter((e) =>
+    evseMatchesQuery(l, e, q, tariffs, now),
+  ).length;
+  const inRadius = !q.near || distance! <= q.near.radiusM;
+  const wordsHold =
+    !q.text || words(q.text).every((w) => searchText(l).includes(w));
+  const facilitiesHold = !q.facilities?.some(
+    (f) => !(l.facilities ?? []).includes(f),
+  );
+  return {
+    matching,
+    distance,
+    hit: inRadius && wordsHold && facilitiesHold && matching > 0,
+  };
+}
+
+/**
+ * The store's candidates for a search, and their tariffs.
+ */
+export async function candidatesFor(
   store: LocationStore,
   peerIds: string[],
   q: SearchQuery,
-  now = new Date(),
-): Promise<SearchResult> {
+) {
   const filter: CandidateFilter = {
     peerIds,
     limit: SEARCH_LIMITS.candidates,
@@ -534,27 +643,22 @@ export async function searchLocations(
   const id = q.evseId ?? q.chargerId;
   if (id) filter.id = normaliseId(id);
   const candidates = peerIds.length ? await store.findLocations(filter) : [];
-  const byPeer = await tariffsFor(store, candidates);
+  return { candidates, byPeer: await tariffsFor(store, candidates) };
+}
+
+export async function searchLocations(
+  store: LocationStore,
+  peerIds: string[],
+  q: SearchQuery,
+  now = new Date(),
+): Promise<SearchResult> {
+  const { candidates, byPeer } = await candidatesFor(store, peerIds, q);
 
   const hits: { s: StoredLocation; matching: number; distance?: number }[] = [];
   for (const s of candidates) {
-    const l = s.location;
-    if (!l.publish || !peerIds.includes(s.peerId)) continue;
-    const distance = q.near ? distanceM(q.near, coords(l)) : undefined;
-    if (q.near && distance! > q.near.radiusM) continue;
-    if (q.text) {
-      const t = searchText(l);
-      if (!words(q.text).every((w) => t.includes(w))) continue;
-    }
-    if (q.facilities?.some((f) => !(l.facilities ?? []).includes(f))) continue;
-    const tariffs = tariffsOfLocation(s, byPeer);
-    const matching = visibleEvses(l).filter(
-      (e) =>
-        evseMatches(e, q, tariffs, now) &&
-        (!q.chargerId || chargerMatches(l, e, q.chargerId)),
-    ).length;
-    if (matching === 0) continue;
-    hits.push({ s, matching, distance });
+    if (!s.location.publish || !peerIds.includes(s.peerId)) continue;
+    const a = assess(s, q, tariffsOfLocation(s, byPeer), now);
+    if (a.hit) hits.push({ s, matching: a.matching, distance: a.distance });
   }
   hits.sort((a, b) =>
     a.distance !== undefined && b.distance !== undefined

@@ -28,7 +28,15 @@ export interface Location {
   /** IANA time zone of the site, when set: reports show its local times in it. */
   time_zone?: string | null;
   external_reference?: string | null;
+  /**
+   * The project's own key/value pairs on the location. The kit reads and writes one
+   * key, `cpo_site_id` (lib/server/hosts/site-keys.ts), and leaves every other alone.
+   */
+  metadata?: Metadata | null;
 }
+
+/** Metadata as Ivora returns it: string keys and string values. */
+export type Metadata = Record<string, string>;
 
 export interface LocationInput {
   /** 2 to 80 characters. */
@@ -145,6 +153,13 @@ interface StationInputBase {
 export interface StationUpdate {
   /** Move the station to another location of this tenant. */
   location_id?: number;
+  /**
+   * Move a station registered by name to the project address, under this charger ID.
+   * Only while the charger has never connected (409 station_connected afterwards);
+   * a password set earlier moves with it. 409 project_urls_disabled where project
+   * addresses are off.
+   */
+  charger_id?: string;
 }
 
 /**
@@ -251,6 +266,11 @@ export interface Transaction {
   started_at: string | null;
   ended_at: string | null;
   energy_wh?: number | null;
+  /**
+   * The location's metadata as it was when the session started; Ivora never changes
+   * it afterwards. `{}` for a location without metadata, and for older sessions.
+   */
+  location_metadata?: Metadata | null;
 }
 
 /** The bill a transaction settles, as `GET /transactions/{id}` shows it. */
@@ -265,8 +285,9 @@ export interface TransactionBill {
 
 /**
  * `GET /transactions/{id}` (needs billing:read): the session with its stop reason,
- * duration and bill. The list (`GET /transactions`) carries none of these, has no date
- * filter and lists oldest first, so reports never scan it for a period.
+ * duration and bill in full. The filtered list (`listSessions`) carries the station
+ * name, stop reason and bill ID per item, so Reports and Live page it rather than
+ * reading each session; this read is for one session a webhook or command names.
  */
 export interface TransactionDetail extends Transaction {
   /** The station's OCPP connection name. */
@@ -373,9 +394,59 @@ export interface ReadLimits {
   failOn429?: boolean;
 }
 
+/**
+ * One item of `GET /transactions` on an Ivora API version with the filtered
+ * transaction list (`active`, `started_from`/`started_to`, `order`, `cursor`): the
+ * masked ID token, connector, station name and bill ID are in the list itself.
+ */
+export interface SessionListItem extends Transaction {
+  station_name?: string | null;
+  evse_number?: number | null;
+  stop_reason?: string | null;
+  /** The bill this session settles; null when none. */
+  bill_id?: string | null;
+}
+
+/** A page of the filtered lists: `next_cursor` is opaque, null on the last page. */
+export interface CursorPage<T> {
+  data: T[];
+  next_cursor: string | null;
+  /**
+   * Kit only, set by a host-scoped client (lib/server/scope.ts): how many rows Ivora
+   * returned before the host filter, so a filtered page is not taken for the last one.
+   */
+  unfiltered?: number;
+}
+
+/** Query of the filtered session list (`GET /transactions`). Dates are ISO 8601. */
+export interface SessionQuery {
+  /** Started at or after (inclusive). */
+  started_from?: string;
+  /** Started before (exclusive). */
+  started_to?: string;
+  /** true: in progress; false: ended; unset: both. */
+  active?: boolean;
+  station_id?: number;
+  /** Always newest first: the kit never needs oldest first from this list. */
+  cursor?: string | null;
+  limit?: number;
+}
+
+/** Query of the filtered bill list (`GET /bills`), newest first by (created_at, id). */
+export interface BillQuery {
+  created_from?: string;
+  created_to?: string;
+  station_id?: number;
+  cursor?: string | null;
+  limit?: number;
+}
+
 export type TransactionListItem = Pick<Transaction, "id"> &
   Partial<
-    Pick<Transaction, "station_id" | "active" | "started_at" | "ended_at">
+    Pick<
+      Transaction,
+      "station_id" | "active" | "started_at" | "ended_at" | "location_metadata"
+    >
   >;
 
 /** `PUT /v1/tenants/{id}/branding`: what drivers see on Ivora's payment pages. */
@@ -722,19 +793,60 @@ export interface Bill {
   start_operation?: Operation | null;
   /** Null for externally settled bills and in lists. */
   progress?: BillProgress | null;
+  /** The location's metadata as it was when the bill was created; never changed. */
+  location_metadata?: Metadata | null;
 }
 
 /**
- * `POST /payment/stripe/…/payments`: a hosted authorization for a bill. With
- * return_surface driver, Stripe Checkout returns the driver to Ivora's driver page for
- * the bill's station and connector (URLs chosen by the API), which resumes the session
- * named by return_reference.
+ * `POST /payment/stripe/…/payments`: a hosted authorization for a bill. Where Stripe
+ * Checkout returns the driver is one of two (setting both answers 422):
+ * - `return_surface: "driver"`: Ivora's driver page for the bill's station and
+ *   connector (URLs chosen by the API), which resumes the session named by
+ *   return_reference. A bill read then starts the charger once the hold is authorized.
+ * - `return_url`: a page of your own, on one of the tenant's verified return domains
+ *   (an unverified hostname answers 409 return_url_not_verified). The redirect is not
+ *   proof of payment and a bill read never starts the charger: read the payment, and
+ *   start the bill yourself once it is `authorized`.
  */
-export interface PaymentInput {
-  bill_id: string;
-  return_surface: "driver";
-  /** ^[A-Za-z0-9_-]{1,128}$: our own session record, never a URL. */
-  return_reference: string;
+export type PaymentInput =
+  | {
+      bill_id: string;
+      return_surface: "driver";
+      /** ^[A-Za-z0-9_-]{1,128}$: our own session record, never a URL. */
+      return_reference: string;
+      return_url?: undefined;
+    }
+  | {
+      bill_id: string;
+      /** Only bill_id with it: Ivora answers 422 to return_surface or return_reference. */
+      return_url: string;
+      return_surface?: undefined;
+      return_reference?: undefined;
+    };
+
+/** One DNS record Ivora asks the tenant to publish for a return domain. */
+export interface ReturnDomainDnsRecord {
+  type: string;
+  name: string;
+  value: string;
+  ttl?: number | null;
+}
+
+/**
+ * A hostname the tenant may send drivers back to (`/return-domains`), as Ivora returns
+ * it. `ready` is true once the TXT record in `dns_records`
+ * (`_ivora-return.<hostname>`) was found. A `disabled` domain counts as not
+ * registered: registering it again issues a new challenge, and verifying it is a 409.
+ */
+export interface ReturnDomain {
+  id: string;
+  hostname: string;
+  status: "pending_dns" | "dns_verified" | "disabled";
+  dns_records: ReturnDomainDnsRecord[];
+  return_url_prefix: string | null;
+  ready: boolean;
+  checked_at: string | null;
+  verified_at: string | null;
 }
 
 export interface Payment {
@@ -787,6 +899,18 @@ export interface IvoraClient {
   /** Every page, up to MAX_LIST_PAGES pages. */
   listAllLocations(): Promise<Listed<Location>>;
   createLocation(input: LocationInput, key: string): Promise<Location>;
+  /** One location, read fresh (`GET /locations/{id}`). */
+  getLocation(locationId: number): Promise<Location>;
+  /**
+   * Merges these pairs into the location's metadata (`PATCH /locations/{id}` with only
+   * `metadata`): a key sent is set, every key left out keeps its value, and nothing
+   * else on the location changes. Needs stations:write. Answers the location after.
+   */
+  mergeLocationMetadata(
+    locationId: number,
+    metadata: Metadata,
+    key: string,
+  ): Promise<Location>;
   listStations(o?: ListOptions): Promise<Station[]>;
   /** With `limits`, every page stays within its deadline (and hands back a 429). */
   listAllStations(limits?: ReadLimits): Promise<Listed<Station>>;
@@ -835,6 +959,19 @@ export interface IvoraClient {
     },
     limits?: ReadLimits,
   ): Promise<Page<TransactionListItem>>;
+  /**
+   * One page of the filtered session list, newest first (`order=desc`; needs the API
+   * version with the filtered transaction list). Pass `next_cursor` back as `cursor`.
+   */
+  listSessions(
+    q: SessionQuery,
+    limits?: ReadLimits,
+  ): Promise<CursorPage<SessionListItem>>;
+  /**
+   * One page of bills created in a period, newest first (needs the API version with
+   * the filtered bill list, `created_from`/`created_to`, `order`). Needs billing:read.
+   */
+  listBills(q: BillQuery, limits?: ReadLimits): Promise<CursorPage<Bill>>;
   getTransaction(
     transactionId: number,
     limits?: ReadLimits,
@@ -925,6 +1062,12 @@ export interface IvoraClient {
   startBill(billId: string, key: string): Promise<Operation>;
   /** One payment per bill: a retry with the same key answers with the same payment. */
   createPayment(input: PaymentInput, key: string): Promise<Payment>;
+  /** The tenant's return domains (`stations:read`). */
+  listReturnDomains(): Promise<ReturnDomain[]>;
+  /** Registers a hostname (`stations:write`); the same hostname answers with the same record. */
+  createReturnDomain(hostname: string, key: string): Promise<ReturnDomain>;
+  /** Checks the TXT record now (`stations:write`). Repeat until `ready` is true. */
+  verifyReturnDomain(id: string, key: string): Promise<ReturnDomain>;
   /** One tariff by its Ivora ID (its authorization_minor is the card hold). */
   getTariff(tariffId: number): Promise<Tariff>;
   /**

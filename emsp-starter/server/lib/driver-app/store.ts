@@ -36,6 +36,8 @@ export type ProblemReport = {
   driverRef: string;
   locationId: string;
   evseUid: string | null;
+  /** The guest charge it was reported from; null for an account's report. */
+  commandId: string | null;
   category: ProblemCategory;
   message: string;
   photoType: PhotoType | null;
@@ -55,7 +57,8 @@ export type NewProblemReport = Pick<
   | "message"
   | "photoType"
   | "photoBase64"
->;
+> &
+  Partial<Pick<ProblemReport, "commandId">>;
 
 /** Most push tokens kept per driver: the oldest goes first. */
 export const MAX_PUSH_TOKENS = 10;
@@ -90,6 +93,8 @@ export interface DriverAppStore {
   /** Newest first. Without the photo, which `getReport` gives. */
   listReports(q: {
     status?: "open" | "resolved";
+    /** Only this driver's reports. */
+    driverRef?: string;
     limit: number;
   }): Promise<ProblemReport[]>;
   /** How many reports this driver sent since `since`, for the rate limit. */
@@ -166,6 +171,7 @@ export class MemoryDriverAppStore implements DriverAppStore {
   async addReport(r: NewProblemReport, now: string) {
     const report: ProblemReport = {
       ...r,
+      commandId: r.commandId ?? null,
       id: randomUUID(),
       status: "open",
       resolvedBy: null,
@@ -181,9 +187,14 @@ export class MemoryDriverAppStore implements DriverAppStore {
     return r ? { ...r } : null;
   }
 
-  async listReports(q: { status?: "open" | "resolved"; limit: number }) {
+  async listReports(q: {
+    status?: "open" | "resolved";
+    driverRef?: string;
+    limit: number;
+  }) {
     return [...this.reports.values()]
       .filter((r) => !q.status || r.status === q.status)
+      .filter((r) => q.driverRef === undefined || r.driverRef === q.driverRef)
       .sort(newestFirst)
       .slice(0, q.limit)
       .map((r) => ({ ...r, photoBase64: null }));

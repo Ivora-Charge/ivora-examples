@@ -40,6 +40,7 @@ beforeEach(async () => {
   await db.exec(`
     delete from public.emsp_payment_refunds; delete from public.emsp_payments;
     delete from public.emsp_stripe_events; delete from public.emsp_drivers;
+    delete from public.emsp_payment_sweeps;
     delete from public.emsp_admins;
     delete from public.emsp_sessions; delete from public.emsp_commands;
     delete from public.emsp_ocpi_peers;`);
@@ -132,6 +133,7 @@ describe("driver accounts and admin roles in Supabase", () => {
         "emsp_payments",
         "emsp_payment_refunds",
         "emsp_stripe_events",
+        "emsp_payment_sweeps",
       ])
         await expect(
           asRole(db, role, () => db.query(`select * from public.${table}`)),
@@ -224,6 +226,189 @@ describe("payments in Supabase", () => {
 
     expect(await payments.claimReceipt(p.id, NOW)).toBe(true);
     expect(await payments.claimReceipt(p.id, NOW)).toBe(false);
+  });
+
+  it("lists payments with a hold of unknown outcome and a PaymentIntent, the one changed longest ago first", async () => {
+    const at = (minute: number) =>
+      `2026-10-22T10:${String(minute).padStart(2, "0")}:00.000Z`;
+    const flagged = async (
+      review: "hold_unknown" | "sweep_hold_unknown" | "hold_expired",
+      intent: string | null,
+      changed: string,
+    ) => {
+      const p = await newPayment();
+      // One open start per driver: this one ended, as a refused start does.
+      await db.query(
+        "update public.emsp_commands set status = 'hold_failed' where id = $1",
+        [p.commandId],
+      );
+      await payments.transition(
+        p.id,
+        ["pending"],
+        { status: "failed", review, paymentIntentId: intent },
+        changed,
+      );
+      return p.id;
+    };
+    const late = await flagged("hold_unknown", "pi_late", at(30));
+    const early = await flagged("sweep_hold_unknown", "pi_early", at(10));
+    await flagged("hold_unknown", null, at(10));
+    await flagged("hold_expired", "pi_other", at(10));
+    const closed = await flagged("hold_unknown", "pi_closed", at(10));
+    await payments.transition(
+      closed,
+      ["failed"],
+      { reviewedAt: at(11) },
+      at(11),
+    );
+    const list = async (createdFrom: string, changedBefore: string, n = 10) =>
+      (await payments.listHoldUnknown(createdFrom, changedBefore, n)).map(
+        (x) => x.id,
+      );
+    const START = "2026-10-22T00:00:00.000Z";
+    expect(await list(START, at(59))).toEqual([early, late]);
+    expect(await list(START, at(59), 1)).toEqual([early]);
+    // Changed since `changedBefore`: not yet. Made before `createdFrom`: no more.
+    expect(await list(START, at(30))).toEqual([early]);
+    expect(await list(START, at(10))).toEqual([]);
+    expect(await list("2026-10-23T00:00:00.000Z", at(59))).toEqual([]);
+    // A write with nothing to change still moves a payment to the back.
+    expect(
+      await payments.transition(early, ["failed"], {}, at(45)),
+    ).toMatchObject({ id: early, review: "sweep_hold_unknown" });
+    expect(await list(START, at(59))).toEqual([late, early]);
+  });
+
+  it("queues a release only while the payment has no CDR and no release queued", async () => {
+    const p = await newPayment();
+    // Pending payments made before a moment, oldest first; none once it is held.
+    expect(
+      (await payments.listPending("2100-01-01T00:00:00.000Z", 10)).map(
+        (x) => x.id,
+      ),
+    ).toEqual([p.id]);
+    expect(await payments.listPending("2000-01-01T00:00:00.000Z", 10)).toEqual(
+      [],
+    );
+    expect(p.releaseReason).toBeNull();
+    await payments.transition(
+      p.id,
+      ["pending"],
+      { status: "held", authorizedAmount: 2500 },
+      NOW,
+    );
+    expect(await payments.listPending("2100-01-01T00:00:00.000Z", 10)).toEqual(
+      [],
+    );
+    const queue = () =>
+      payments.transition(
+        p.id,
+        ["held"],
+        { releaseAfter: NOW, releaseReason: "start_ended_no_session" },
+        NOW,
+        { ifUnsettled: true },
+      );
+    expect(await queue()).toMatchObject({
+      releaseAfter: NOW,
+      releaseReason: "start_ended_no_session",
+    });
+    // Queued already: a second pass does not queue it again.
+    expect(await queue()).toBeNull();
+    // A write that names the review it read is refused once the review is another.
+    const flagIf = (ifReview: "hold_unknown" | null) =>
+      payments.transition(p.id, ["held"], { review: "refund_outside" }, NOW, {
+        ifReview,
+      });
+    expect(await flagIf("hold_unknown")).toBeNull();
+    expect((await payments.get(p.id))!.review).toBeNull();
+    expect(await flagIf(null)).toMatchObject({ review: "refund_outside" });
+    expect(await flagIf(null)).toBeNull();
+    expect(await flagIf("hold_unknown")).toBeNull();
+    await payments.transition(p.id, ["held"], { review: "hold_unknown" }, NOW);
+    expect(await flagIf("hold_unknown")).toMatchObject({
+      review: "refund_outside",
+    });
+    await payments.transition(p.id, ["held"], { review: null }, NOW);
+    // A write for a payment that is not queued refuses this one, and changes nothing.
+    expect(
+      await payments.transition(p.id, ["held"], { status: "expired" }, NOW, {
+        ifUnqueued: true,
+      }),
+    ).toBeNull();
+    // A release that asks for the payment to be queued still: refused once a session
+    // took it off the queue, done while it is queued.
+    const release = () =>
+      payments.transition(
+        p.id,
+        ["held"],
+        { status: "released", releaseAfter: null, review: "sweep_released" },
+        NOW,
+        { ifQueued: true },
+      );
+    await payments.transition(p.id, ["held"], { releaseAfter: null }, NOW);
+    expect(await release()).toBeNull();
+    expect(await payments.get(p.id)).toMatchObject({ status: "held" });
+    await payments.transition(p.id, ["held"], { releaseAfter: NOW }, NOW);
+    // Released with the review reason of a hold the sweep took.
+    expect(await release()).toMatchObject({
+      status: "released",
+      review: "sweep_released",
+      releaseReason: "start_ended_no_session",
+    });
+    // The review check takes the reason of a pending payment the sweep ended.
+    expect(
+      await payments.transition(
+        p.id,
+        ["released"],
+        { review: "sweep_hold_unknown" },
+        NOW,
+      ),
+    ).toMatchObject({ review: "sweep_hold_unknown" });
+    await payments.transition(
+      p.id,
+      ["released"],
+      { review: "sweep_released" },
+      NOW,
+    );
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+
+    // The same request also asks for no CDR: one compare-and-set in the database.
+    // (CDR rows cannot be removed again here, so the filter itself is checked.)
+    const asked: string[] = [];
+    const recording = new SupabasePaymentStore(
+      "https://db.example.test",
+      "test-service-role-key",
+      async (url, init) => {
+        asked.push(`${init?.method} ${String(url)}`);
+        return new Response("[]", {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    );
+    expect(
+      await recording.transition(
+        p.id,
+        ["held"],
+        { releaseAfter: NOW, releaseReason: "start_ended_no_session" },
+        NOW,
+        { ifUnsettled: true },
+      ),
+    ).toBeNull();
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toMatch(/^PATCH /);
+    expect(asked[0]).toContain("status=in.(");
+    expect(asked[0]).toContain("cdr_id=is.null");
+    expect(asked[0]).toContain("release_after=is.null");
+    // Only the two known reasons are stored.
+    await expect(
+      payments.transition(
+        p.id,
+        ["released"],
+        { releaseReason: "anything" as never },
+        NOW,
+      ),
+    ).rejects.toThrow();
   });
 
   it("never captures more than was authorised", async () => {
@@ -342,6 +527,28 @@ describe("payments in Supabase", () => {
       expect((await payments.get(p.id))!.refundedAmount).toBe(0);
     },
   );
+
+  it("records the payment sweep's last pass, only ever later", async () => {
+    expect(await payments.lastSweptAt()).toBeNull();
+    await payments.markSwept(NOW);
+    expect(Date.parse((await payments.lastSweptAt())!)).toBe(Date.parse(NOW));
+    const later = "2026-10-22T10:01:00.000Z";
+    await payments.markSwept(later);
+    await payments.markSwept(NOW); // an older pass that finished last
+    expect(Date.parse((await payments.lastSweptAt())!)).toBe(Date.parse(later));
+  });
+
+  it("takes capture_refused as a review reason", async () => {
+    const p = await newPayment();
+    expect(
+      await payments.transition(
+        p.id,
+        ["pending"],
+        { review: "capture_refused" },
+        NOW,
+      ),
+    ).toMatchObject({ review: "capture_refused" });
+  });
 
   it("records each Stripe event once", async () => {
     expect(await payments.hasEvent("evt_1Abc")).toBe(false);

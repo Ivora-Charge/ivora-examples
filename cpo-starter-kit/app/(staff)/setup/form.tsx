@@ -27,9 +27,14 @@ export function SetupForm({ operatorName }: { operatorName: string }) {
             id="setup-operator"
             name="operatorName"
             defaultValue={operatorName}
+            placeholder="For example Harbour Charging Co"
             maxLength={80}
             required
+            aria-describedby="setup-operator-hint"
           />
+          <span id="setup-operator-hint" className="hint">
+            Drivers see this name on the charge page and stickers, and pay it.
+          </span>
         </div>
         <div className="field">
           <label htmlFor="setup-email">Your email</label>

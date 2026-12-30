@@ -136,27 +136,60 @@ describe("Stripe settings link", () => {
   });
 });
 
-describe("fleet module flag", () => {
+describe("module defaults (MODULE_* and the FLEET_MODULE alias)", () => {
   const saved = { ...process.env };
+  const clear = () => {
+    for (const k of Object.keys(process.env))
+      if (k.startsWith("MODULE_") || k === "FLEET_MODULE")
+        delete process.env[k];
+  };
   afterEach(() => {
     process.env = { ...saved };
   });
 
-  it("is off by default and on only with FLEET_MODULE=1 or true", () => {
-    delete process.env.FLEET_MODULE;
-    expect(config.fleetModule).toBe(false);
-    for (const [v, on] of [
-      ["1", true],
-      ["true", true],
-      ["TRUE", true],
-      [" 1 ", true],
-      ["", false],
-      ["0", false],
-      ["false", false],
-      ["yes", false],
+  it("has no default unless a variable says on or off", () => {
+    clear();
+    expect(config.moduleDefaults).toEqual({ defaults: {}, warnings: [] });
+    for (const [v, want] of [
+      ["on", "on"],
+      ["1", "on"],
+      ["TRUE", "on"],
+      [" yes ", "on"],
+      ["off", "off"],
+      ["0", "off"],
+      ["False", "off"],
+      ["no", "off"],
+      ["", undefined],
+      ["demo", undefined],
     ] as const) {
-      process.env.FLEET_MODULE = v;
-      expect(config.fleetModule, v).toBe(on);
+      clear();
+      process.env.MODULE_ROAMING = v;
+      const r = config.moduleDefaults;
+      expect(r.defaults.roaming, v).toBe(want);
+      expect(r.warnings, v).toEqual([]);
     }
+  });
+
+  it("ignores any other value with a warning that names the variable only", () => {
+    clear();
+    process.env.MODULE_FIRMWARE = "maybe-secret-looking";
+    const r = config.moduleDefaults;
+    expect(r.defaults.firmware).toBeUndefined();
+    expect(r.warnings).toHaveLength(1);
+    expect(r.warnings[0]).toContain("MODULE_FIRMWARE");
+    expect(r.warnings[0]).not.toContain("maybe-secret-looking");
+  });
+
+  it("keeps FLEET_MODULE as an alias of MODULE_FLEET, which wins", () => {
+    clear();
+    process.env.FLEET_MODULE = "1";
+    expect(config.moduleDefaults.defaults.fleet).toBe("on");
+    process.env.MODULE_FLEET = "off";
+    expect(config.moduleDefaults.defaults.fleet).toBe("off");
+    process.env.MODULE_FLEET = "";
+    expect(config.moduleDefaults.defaults.fleet).toBe("on");
+    process.env.MODULE_FLEET = "on";
+    process.env.FLEET_MODULE = "0";
+    expect(config.moduleDefaults.defaults.fleet).toBe("on");
   });
 });

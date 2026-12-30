@@ -14,7 +14,19 @@ export function receiptEmail(
   to: string,
   payment: Payment,
   cdr: Cdr,
-  options: { demo?: boolean } = {},
+  options: {
+    demo?: boolean;
+    /** Words for a shortfall other than the account's (a guest's, by its reason). */
+    shortfallNote?: string | null;
+    /** Lines after the notes (a guest's charge link). */
+    closing?: string[];
+    /**
+     * The second charge of a guest's Charge the rest payment that was paid, in minor
+     * units of the payment's currency: the receipt then shows both charges and their
+     * total.
+     */
+    restCharged?: number;
+  } = {},
 ): Email {
   const where = [
     cdr.cdr_location.name,
@@ -37,16 +49,35 @@ export function receiptEmail(
         ? `${total} (excl. VAT)`
         : `${total} incl. VAT`,
     ],
-    ["Charged to your card", charged],
+    ...(options.restCharged
+      ? ([
+          ["Charged from the hold", charged],
+          [
+            "Charged above the hold",
+            formatMinor(options.restCharged, payment.currency),
+          ],
+          [
+            "Charged to your card in total",
+            formatMinor(
+              payment.capturedAmount + options.restCharged,
+              payment.currency,
+            ),
+          ],
+        ] as [string, string][])
+      : ([["Charged to your card", charged]] as [string, string][])),
   ];
   if (payment.stopReason) lines.push(["Stopped", payment.stopReason]);
   const notes: string[] = [];
   if (payment.status === "released")
     notes.push("Nothing was charged: the hold on your card has been released.");
+  if (options.restCharged)
+    notes.push("Your statement shows two charges for this session.");
   if (payment.shortfallAmount)
     notes.push(
-      `The session cost more than the amount held on your card. Only ${charged} was charged; the rest is not charged automatically.`,
+      options.shortfallNote ??
+        `The session cost more than the amount held on your card. Only ${charged} was charged; the rest is not charged automatically.`,
     );
+  notes.push(...(options.closing ?? []));
   if (options.demo)
     notes.unshift(
       "Demo mode: this receipt was not sent and nothing was charged.",

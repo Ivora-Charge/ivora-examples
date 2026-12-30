@@ -1,5 +1,5 @@
 import { router, useFocusEffect } from "expo-router";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { AddCard } from "../../components/AddCard";
 import { useAuth } from "../../components/AuthProvider";
@@ -15,6 +15,7 @@ import {
   removeCard,
   setDefaultCard,
 } from "../../lib/api";
+import { cardReturnNotice, useCardReturn } from "../../lib/card-return";
 import { cardExpiry, cardLabel } from "../../lib/charge-words";
 import type { Card as SavedCard, HistoryItem } from "../../lib/charging";
 import { DEMO_DECLINE_CARD_ID } from "../../lib/demo-charge";
@@ -23,7 +24,8 @@ import { fontSize, radius, space, type, useScale, useTheme } from "../../theme";
 /**
  * The Wallet tab: the driver's saved cards (Stripe holds them; the app sees the brand,
  * the last 4 digits and the expiry), which one pays, adding and removing cards, and the
- * receipts of past charges.
+ * receipts of past charges. On the web, "Add a card" opens Stripe's page and comes
+ * back here.
  */
 export default function Wallet() {
   const { c } = useTheme();
@@ -57,6 +59,13 @@ export default function Wallet() {
       void load();
     }, [load]),
   );
+
+  // Back from Stripe's page (the web build).
+  const back = useCardReturn(token, () => void load());
+  useEffect(() => {
+    const notice = cardReturnNotice(back);
+    if (notice) setMessage(notice);
+  }, [back]);
 
   const act = async (id: string, fn: () => Promise<unknown>, done: string) => {
     setBusy(id);
@@ -183,6 +192,7 @@ export default function Wallet() {
         )}
         <AddCard
           token={token}
+          variant={cards?.length === 0 ? "primary" : "secondary"}
           onDone={(outcome) => {
             setMessage(
               outcome === "demo"

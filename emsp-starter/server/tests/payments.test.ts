@@ -167,6 +167,8 @@ beforeEach(async () => {
   await accounts.setCustomer(DRIVER, customer, now);
   card = stripe.attachCard(customer, "visa");
   await accounts.updateDriver(DRIVER, { defaultPaymentMethodId: card }, now);
+  // The payment sweep runs every minute in live mode: holds need a recent pass.
+  await payments.markSwept(now);
 });
 
 afterEach(() => {
@@ -346,37 +348,65 @@ describe("the hold before START_SESSION", () => {
   });
 
   it("refuses the start, sending nothing, without an account, a card or Stripe", async () => {
-    const refused = async (driverRef: string, reason: string) => {
+    const refused = async (
+      driverRef: string,
+      reason: string,
+      holdCode: string,
+    ) => {
       const { command } = await tapStart(driverRef);
-      expect(command).toMatchObject({ status: "hold_failed", message: reason });
+      expect(command).toMatchObject({
+        status: "hold_failed",
+        message: reason,
+        holdCode,
+      });
     };
-    await refused("driver-2", "Sign in to the app to charge.");
+    await refused("driver-2", "Sign in to the app to charge.", "error");
     const now = new Date().toISOString();
     await accounts.ensureDriver("driver-2", "d2@example.com", now);
     await refused(
       "driver-2",
       "Add a payment card in the app before you charge.",
+      "no_card",
     );
     await accounts.updateDriver(DRIVER, { status: "restricted" }, now);
-    await refused(DRIVER, "This account may not charge. Contact support.");
+    await refused(
+      DRIVER,
+      "This account may not charge. Contact support.",
+      "account_blocked",
+    );
     await accounts.updateDriver(DRIVER, { status: "active" }, now);
     setStripeForTests(null);
-    await refused(DRIVER, "Payments are not set up on this network yet.");
+    await refused(
+      DRIVER,
+      "Payments are not set up on this network yet.",
+      "not_set_up",
+    );
     expect(cpo.state.commands).toHaveLength(0);
     expect(stripe.state.calls).toHaveLength(0);
   });
 
   it("fails the hold of a declined card with words for the driver, and sends nothing", async () => {
     const customer = (await accounts.getDriver(DRIVER))!.stripeCustomerId!;
-    for (const [behaviour, words] of [
-      ["declined", "Your card was declined. Choose another card in the app."],
+    for (const [behaviour, words, code] of [
+      [
+        "declined",
+        "Your card was declined. Choose another card in the app.",
+        "card_declined",
+      ],
       [
         "insufficient",
         "Your card was declined (insufficient funds). Choose another card in the app.",
+        "card_declined",
+      ],
+      [
+        "expired",
+        "Your card has expired. Add another card in the app.",
+        "expired_card",
       ],
       [
         "sca",
         "Your bank wants to confirm this card. Add it again in the app, or choose another card.",
+        "authentication_required",
       ],
     ]) {
       const pm = stripe.attachCard(customer, behaviour);
@@ -386,10 +416,32 @@ describe("the hold before START_SESSION", () => {
         new Date().toISOString(),
       );
       const { command } = await tapStart();
-      expect(command).toMatchObject({ status: "hold_failed", message: words });
+      expect(command).toMatchObject({
+        status: "hold_failed",
+        message: words,
+        holdCode: code,
+      });
       expect((await paymentOf(command.id)).status).toBe("failed");
     }
     expect(cpo.state.commands).toHaveLength(0);
+  });
+
+  it("gives a charger billing in a currency without a hold amount the currency code, before Stripe is called", async () => {
+    const tariff = cpo.state.tariffs.find((t) =>
+      cpo.state.locations[0].evses![0].connectors[0].tariff_ids?.includes(t.id),
+    )!;
+    await locations.saveTariffs(
+      one.id,
+      [{ ...tariff, currency: "CHF", last_updated: "2026-10-21T11:00:00Z" }],
+      T0.toISOString(),
+    );
+    const { command } = await tapStart();
+    expect(command).toMatchObject({
+      status: "hold_failed",
+      message: "This network takes no app payments in CHF.",
+      holdCode: "currency",
+    });
+    expect(stripe.callsTo(/^\/v1\/payment_intents$/)).toHaveLength(0);
   });
 
   it("retries an unanswered hold once with the same key, then flags it and sends nothing", async () => {
@@ -399,7 +451,7 @@ describe("the hold before START_SESSION", () => {
       times: 2,
     });
     const { command } = await tapStart();
-    expect(command.status).toBe("hold_failed");
+    expect(command).toMatchObject({ status: "hold_failed", holdCode: "error" });
     const calls = stripe.callsTo(/^\/v1\/payment_intents$/);
     expect(calls.map((c) => c.key)).toEqual([
       `emsp:${command.id}:hold`,
@@ -791,6 +843,125 @@ describe("release", () => {
       expired: 1,
     });
     expect((await payments.get(payment.id))!.status).toBe("expired");
+  });
+});
+
+describe("payment safety", () => {
+  it("queues the hold of an accepted start that never got a session, and releases it", async () => {
+    const { command } = await tapStart();
+    await cpo.sendCommandResult("ACCEPTED");
+    expect((await commands.get(command.id))!.status).toBe("succeeded");
+    // The charger accepted, but the car never plugged in: no session comes.
+    const kept = await paymentOf(command.id);
+    expect(kept.status).toBe("held");
+    expect(Date.parse(kept.releaseAfter!)).toBeGreaterThan(
+      Date.now() + UNCERTAIN_KEEP_MS - 60_000,
+    );
+    const later = new Date(Date.now() + UNCERTAIN_KEEP_MS + 60_000);
+    expect(await sweepPayments(deps({ now: () => later }))).toEqual({
+      settled: 0,
+      released: 1,
+      expired: 0,
+    });
+    expect((await paymentOf(command.id)).status).toBe("released");
+    expect(stripe.callsTo(/\/cancel$/).map((c) => c.key)).toEqual([
+      `emsp:${command.id}:cancel`,
+    ]);
+  });
+
+  it("keeps the hold of an accepted start whose session came, for its CDR", async () => {
+    const { command } = await charging();
+    // The session's arrival took the hold off the release queue, before any sweep.
+    expect((await paymentOf(command.id)).releaseAfter).toBeNull();
+    expect(peers.auditLog.map((a) => a.action)).toContain(
+      "payment.session_linked",
+    );
+    const later = new Date(Date.now() + UNCERTAIN_KEEP_MS + 60_000);
+    await sweepPayments(deps({ now: () => later }));
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "held",
+      releaseAfter: null,
+    });
+    expect(stripe.callsTo(/\/cancel$/)).toHaveLength(0);
+  });
+
+  it("sends a capture Stripe refuses to review instead of retrying it until expiry", async () => {
+    const { command } = await charging();
+    stripe.state.failures.push({
+      path: /\/capture$/,
+      kind: "refused",
+      times: 1,
+    });
+    await cdr("SESSION-1", { excl_vat: 10, incl_vat: 12 });
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "held",
+      review: "capture_refused",
+      cdrAmount: 1200,
+      error: "Stripe parameter_invalid",
+    });
+    expect(events.map((e) => e.type)).toContain("payment.review");
+    // The sweep and a redelivered CDR leave it for a person: no second capture.
+    await sweepPayments(deps());
+    await cdr("SESSION-1", { excl_vat: 10, incl_vat: 12 });
+    expect(stripe.callsTo(/\/capture$/)).toHaveLength(1);
+    // The admin decides.
+    const p = await paymentOf(command.id);
+    expect(
+      await captureForReview({ paymentId: p.id, amount: 1200 }, deps()),
+    ).toMatchObject({ status: "captured", capturedAmount: 1200 });
+  });
+
+  it("keeps a session charging when Stripe refuses a raise for a reason other than the card", async () => {
+    process.env.STRIPE_INCREMENTAL_AUTH = "on";
+    const { command } = await charging();
+    stripe.state.failures.push({
+      path: /increment_authorization$/,
+      kind: "refused",
+      times: 1,
+    });
+    await cpo.patchSession(
+      "SESSION-1",
+      { total_cost: { excl_vat: 17.5, incl_vat: 21 }, kwh: 42 },
+      { push: true, at: new Date(T0.getTime() + 60_000) },
+    );
+    expect(
+      cpo.state.commands.filter((c) => c.type === "STOP_SESSION"),
+    ).toHaveLength(0);
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "held",
+      authorizedAmount: 2500,
+      incrementalAvailable: false,
+      review: null,
+      stopReason: null,
+      error: "Stripe parameter_invalid",
+    });
+    expect(events.map((e) => e.type)).not.toContain("hold_increment_declined");
+    // Not raised again: the capture stays within the hold.
+    await cpo.patchSession(
+      "SESSION-1",
+      { total_cost: { excl_vat: 19, incl_vat: 22.8 }, kwh: 45 },
+      { push: true, at: new Date(T0.getTime() + 120_000) },
+    );
+    expect(stripe.callsTo(/increment_authorization/)).toHaveLength(1);
+  });
+
+  it("refuses live holds while the payment sweep isn't running, then takes them once it runs", async () => {
+    payments.sweptAt = null;
+    const { command } = await tapStart();
+    expect(command).toMatchObject({
+      status: "hold_failed",
+      message:
+        "Payments are paused on this network right now. Try again later.",
+      holdCode: "paused",
+    });
+    // A pass more than 5 minutes ago is not recent either.
+    await payments.markSwept(new Date(Date.now() - 6 * 60_000).toISOString());
+    expect((await tapStart()).command.status).toBe("hold_failed");
+    expect(stripe.callsTo(/^\/v1\/payment_intents$/)).toHaveLength(0);
+    expect(cpo.state.commands).toHaveLength(0);
+
+    await sweepPayments(deps());
+    expect((await tapStart()).command.status).toBe("accepted");
   });
 });
 
@@ -1257,6 +1428,344 @@ describe("the Stripe webhook", () => {
       outcome: "duplicate",
     });
     expect(stripe.callsTo(/\/cancel$/)).toHaveLength(1);
+  });
+
+  /** A start whose hold Stripe placed but never answered, and the event that reports it. */
+  async function unansweredHold() {
+    process.env.STRIPE_WEBHOOK_SECRET = WHSEC;
+    stripe.state.failures.push({
+      path: /^\/v1\/payment_intents$/,
+      kind: "network",
+      times: 2,
+      after: true,
+    });
+    const { command } = await tapStart();
+    expect(await paymentOf(command.id)).toMatchObject({
+      status: "failed",
+      review: "hold_unknown",
+      reviewedAt: null,
+      paymentIntentId: null,
+    });
+    const pi = [...stripe.state.intents.values()][0];
+    const payload = event("payment_intent.amount_capturable_updated", {
+      ...pi,
+      latest_charge: null,
+    });
+    return { command, pi, payload };
+  }
+  const orphanAudits = () =>
+    peers.auditLog.filter((a) => a.action === "payment.orphan_cancelled");
+
+  it("marks an orphan reviewed once Stripe confirms the cancellation", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    const res = await post(payload, sign(payload));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    const p = await paymentOf(command.id);
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "hold_unknown",
+      paymentIntentId: pi.id,
+    });
+    expect(p.reviewedAt).not.toBeNull();
+    expect(await payments.listReview(10)).toEqual([]);
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(true);
+    expect(orphanAudits()).toHaveLength(1);
+  });
+
+  it("keeps an orphan under review while Stripe does not answer the cancellation, and cancels it on redelivery", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const res = await post(payload, sign(payload));
+    // An error, so Stripe delivers the event again; it is not recorded as handled.
+    expect(res.status).toBe(500);
+    expect(await res.json()).toEqual({ error: "Something went wrong" });
+    expect(logged.mock.calls.flat().join(" ")).toContain(
+      "no answer from Stripe",
+    );
+    logged.mockRestore();
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(false);
+    // The hold is still on the card, and the payment still in To review, now with
+    // the PaymentIntent to look for.
+    expect(stripe.intent(pi.id)!.status).toBe("requires_capture");
+    const open = await paymentOf(command.id);
+    expect(open).toMatchObject({
+      status: "failed",
+      review: "hold_unknown",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([open.id]);
+    expect(orphanAudits()).toHaveLength(0);
+    // Redelivered: the same key, and this time Stripe answers.
+    const again = await post(payload, sign(payload));
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ received: true, outcome: "handled" });
+    expect(stripe.intent(pi.id)!.status).toBe("canceled");
+    expect(new Set(stripe.callsTo(/\/cancel$/).map((c) => c.key))).toEqual(
+      new Set([`emsp:${command.id}:cancel-orphan`]),
+    );
+    expect((await paymentOf(command.id)).reviewedAt).not.toBeNull();
+    expect(await payments.listReview(10)).toEqual([]);
+    expect(orphanAudits()).toHaveLength(1);
+  });
+
+  it("marks an orphan reviewed when its PaymentIntent is cancelled already", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    // Cancelled elsewhere since the event was sent: Stripe refuses the cancellation,
+    // and shows the PaymentIntent cancelled.
+    stripe.expire(pi.id);
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "refused",
+      times: 1,
+    });
+    const res = await post(payload, sign(payload));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    expect(stripe.callsTo(/\/cancel$/)).toHaveLength(1);
+    expect(
+      stripe.callsTo(new RegExp(`/payment_intents/${pi.id}$`), "GET"),
+    ).toHaveLength(1);
+    const p = await paymentOf(command.id);
+    expect(p.paymentIntentId).toBe(pi.id);
+    expect(p.reviewedAt).not.toBeNull();
+    expect(await payments.listReview(10)).toEqual([]);
+    expect(orphanAudits()).toHaveLength(1);
+  });
+
+  it("keeps an orphan under review when Stripe refuses the cancellation and still shows the hold", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "refused",
+      times: 1,
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await post(payload, sign(payload))).status).toBe(500);
+    expect(logged.mock.calls.flat().join(" ")).toContain(
+      "Stripe shows requires_capture",
+    );
+    logged.mockRestore();
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(false);
+    expect(await paymentOf(command.id)).toMatchObject({
+      review: "hold_unknown",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+    });
+    expect(await payments.listReview(10)).toHaveLength(1);
+    expect(orphanAudits()).toHaveLength(0);
+  });
+
+  it("flags an orphan refund_outside, with the amount, when Stripe shows it captured", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    // Captured outside this server (the Dashboard, say) since the event was sent.
+    await stripeClient(KEY, { retryDelayMs: 0 }).capture(
+      pi.id,
+      700,
+      "dashboard-capture-0001",
+    );
+    const res = await post(payload, sign(payload));
+    // Final: no delivery could cancel it, so the event is handled, not failed.
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    expect(stripe.intent(pi.id)!.status).toBe("succeeded");
+    const p = await paymentOf(command.id);
+    // Money was taken: for a person. Nothing is recorded as captured by this server.
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "refund_outside",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+      capturedAmount: 0,
+    });
+    expect(p.error).toContain(`700 ${p.currency}`);
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(true);
+    expect(orphanAudits()).toHaveLength(0);
+    const reviews = peers.auditLog.filter((a) => a.action === "payment.review");
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0].details).toMatchObject({
+      reason: "refund_outside",
+      amount: 700,
+      review: "refund_outside",
+    });
+    // Delivered again: a duplicate, and nothing more is asked of Stripe or written.
+    const cancelCalls = stripe.callsTo(/\/cancel$/).length;
+    const again = await post(payload, sign(payload));
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({
+      received: true,
+      outcome: "duplicate",
+    });
+    expect(stripe.callsTo(/\/cancel$/)).toHaveLength(cancelCalls);
+    expect(await paymentOf(command.id)).toEqual(p);
+    expect(
+      peers.auditLog.filter((a) => a.action === "payment.review"),
+    ).toHaveLength(1);
+  });
+
+  const reviewAudits = () =>
+    peers.auditLog.filter((a) => a.action === "payment.review");
+  const dashboardCapture = (id: string, amount: number) =>
+    stripeClient(KEY, { retryDelayMs: 0 }).capture(
+      id,
+      amount,
+      `dashboard-capture-${id}`,
+    );
+
+  it("writes nothing more when another event reports a hold already flagged as captured outside", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    await dashboardCapture(pi.id, 700);
+    expect((await post(payload, sign(payload))).status).toBe(200);
+    const p = await paymentOf(command.id);
+    expect(p).toMatchObject({
+      review: "refund_outside",
+      paymentIntentId: pi.id,
+    });
+    expect(reviewAudits()).toHaveLength(1);
+    // Not the same event again (that one is a duplicate by its ID): another event for
+    // the same PaymentIntent, as when the first was flagged but never recorded.
+    const other = event("payment_intent.amount_capturable_updated", {
+      ...pi,
+      status: "requires_capture",
+      latest_charge: null,
+    });
+    expect(JSON.parse(other).id).not.toBe(JSON.parse(payload).id);
+    const res = await post(other, sign(other));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    // The row is exactly as the first delivery left it, updatedAt included.
+    expect(await paymentOf(command.id)).toEqual(p);
+    expect(reviewAudits()).toHaveLength(1);
+    expect(orphanAudits()).toHaveLength(0);
+  });
+
+  it("puts a hold a person had marked reviewed back in To review when it is captured outside", async () => {
+    const { command, pi, payload } = await unansweredHold();
+    const closed = await markReviewed((await paymentOf(command.id)).id, deps());
+    expect(closed).toMatchObject({ review: "hold_unknown" });
+    expect(closed.reviewedAt).not.toBeNull();
+    expect(await payments.listReview(10)).toEqual([]);
+    await dashboardCapture(pi.id, 700);
+    expect((await post(payload, sign(payload))).status).toBe(200);
+    const p = await paymentOf(command.id);
+    // Money was taken since: open again, whatever was decided before.
+    expect(p).toMatchObject({
+      status: "failed",
+      review: "refund_outside",
+      reviewedAt: null,
+      paymentIntentId: pi.id,
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+    expect(p.error).toContain("Earlier review: hold_unknown, closed");
+    expect(reviewAudits().at(-1)!.details).toMatchObject({
+      reason: "refund_outside",
+      amount: 700,
+      earlier_review: "hold_unknown",
+      earlier_reviewed_at: closed.reviewedAt,
+    });
+  });
+
+  it("keeps an open hold_expired review in the note and the audit entry when the expired hold is captured outside", async () => {
+    process.env.STRIPE_WEBHOOK_SECRET = WHSEC;
+    const { command, payment } = await charging();
+    await payments.transition(
+      payment.id,
+      ["held"],
+      { holdExpiresAt: "2026-10-20T00:00:00.000Z" },
+      T0.toISOString(),
+    );
+    await cdr("SESSION-1", { excl_vat: 10, incl_vat: 12 });
+    const expired = await paymentOf(command.id);
+    expect(expired).toMatchObject({
+      status: "expired",
+      review: "hold_expired",
+      reviewedAt: null,
+      shortfallAmount: 1200,
+      cdrAmount: 1200,
+    });
+    // Stripe still had the hold, and someone captured it there.
+    const pi = stripe.intent(payment.paymentIntentId!)!;
+    expect(pi.status).toBe("requires_capture");
+    await dashboardCapture(pi.id, 700);
+    const payload = event("payment_intent.amount_capturable_updated", {
+      ...pi,
+      status: "requires_capture",
+      latest_charge: null,
+    });
+    const before = reviewAudits().length;
+    const res = await post(payload, sign(payload));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ received: true, outcome: "handled" });
+    const p = await paymentOf(command.id);
+    // One review per payment: the newer one, about money taken, replaces the older.
+    // What the older one said stays: the CDR, its amount and the shortfall on the
+    // payment, and its name in the note and the audit entry.
+    expect(p).toMatchObject({
+      status: "expired",
+      review: "refund_outside",
+      reviewedAt: null,
+      capturedAmount: 0,
+      cdrId: expired.cdrId,
+      cdrAmount: 1200,
+      shortfallAmount: 1200,
+    });
+    expect(p.error).toContain(`700 ${p.currency}`);
+    expect(p.error).toContain("Earlier review: hold_expired, open");
+    expect(reviewAudits()).toHaveLength(before + 1);
+    expect(reviewAudits().at(-1)!.details).toMatchObject({
+      reason: "refund_outside",
+      amount: 700,
+      earlier_review: "hold_expired",
+      earlier_reviewed_at: null,
+    });
+    expect((await payments.listReview(10)).map((x) => x.id)).toEqual([p.id]);
+  });
+
+  it("fails a late hold event for a released payment while Stripe does not answer, then handles it", async () => {
+    process.env.STRIPE_WEBHOOK_SECRET = WHSEC;
+    const { command, payment } = await charging();
+    await cdr("SESSION-1", { excl_vat: 0, incl_vat: 0 });
+    const released = await paymentOf(command.id);
+    expect(released.status).toBe("released");
+    const cancelCalls = stripe.callsTo(/\/cancel$/).length;
+    // An event from before the release, delivered late: it still reports the hold.
+    const payload = event("payment_intent.amount_capturable_updated", {
+      ...stripe.intent(payment.paymentIntentId!)!,
+      status: "requires_capture",
+      latest_charge: null,
+    });
+    stripe.state.failures.push({
+      path: /\/cancel$/,
+      kind: "network",
+      times: 2,
+    });
+    const res = await post(payload, sign(payload));
+    expect(res.status).toBe(500);
+    expect(await payments.hasEvent(JSON.parse(payload).id)).toBe(false);
+    expect(await paymentOf(command.id)).toEqual(released);
+    expect(orphanAudits()).toHaveLength(0);
+    // Redelivered, and Stripe answers: cancelled already.
+    const again = await post(payload, sign(payload));
+    expect(again.status).toBe(200);
+    expect(await again.json()).toEqual({ received: true, outcome: "handled" });
+    expect(
+      new Set(
+        stripe
+          .callsTo(/\/cancel$/)
+          .slice(cancelCalls)
+          .map((c) => c.key),
+      ),
+    ).toEqual(new Set([`emsp:${command.id}:cancel-orphan`]));
+    expect(await paymentOf(command.id)).toEqual(released);
+    expect(orphanAudits()).toHaveLength(1);
   });
 
   it("follows holds dropped on Stripe's side, disputes, outside refunds and new cards", async () => {

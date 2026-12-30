@@ -1,68 +1,135 @@
 import Link from "next/link";
-import { requireRole } from "@/lib/server/auth";
-import { config } from "@/lib/server/env";
+import { notFound } from "next/navigation";
+import { HOST_ROLE } from "@/lib/roles";
+import { requireNetworkReader, requireRole } from "@/lib/server/auth";
+import type { Staff } from "@/lib/server/team";
+import { moduleOn } from "@/lib/server/modules";
 import { MAX_LIST_PAGES } from "@/lib/server/ivora/live";
 import { getPricing, loadPricing } from "@/lib/server/pricing";
 import { resetDemoPricingAction } from "./actions";
 import { StationPricingForm } from "./forms";
 import { Loading } from "@/app/loading-skeleton";
+import { EmptyState } from "@/app/ui/empty-state";
+import { DataTable, type DataTableRow } from "@/app/ui/data-table";
+import { PageHeader } from "@/app/ui/page-header";
+import { Chip } from "@/app/ui/status-chip";
+import {
+  tariffEnergy,
+  tariffIdle,
+  tariffState,
+  tariffType,
+} from "@/lib/tariff-table";
 
 export const metadata = { title: "Pricing" };
 
+/**
+ * Owners and managers: prices decide what drivers pay. A host user only while the
+ * operator lets their host edit prices, for the chargers at its own sites; anyone else
+ * on a host gets 404.
+ */
+async function pricingUser(): Promise<Staff> {
+  const me = await requireNetworkReader();
+  if (me.role !== HOST_ROLE) return requireRole("manager");
+  if (!me.host?.permissions.editPrices) notFound();
+  return me;
+}
+
 async function Content() {
-  // Owners and managers only: prices decide what drivers pay.
-  const me = await requireRole("manager");
+  const me = await pricingUser();
+  const hostView = me.role === HOST_ROLE;
+  const fleetOn = await moduleOn("fleet");
   const r = await loadPricing(getPricing(), me);
   const assignable = r.tariffs
     .filter((t) => t.current)
     .map((t) => ({ id: t.id, name: t.name }));
   return (
     <>
-      <h1>Pricing</h1>
-      <section className="card" aria-labelledby="tariffs-heading">
-        <h2 id="tariffs-heading">
-          Tariffs
-          {me.demo && <span className="badge">Sample</span>}
-        </h2>
-        <p className="muted">
-          Each change saves a new version in Ivora. Bills keep the price they
-          were made with; new sessions use the newest version.
-        </p>
-        {r.tariffs.length === 0 ? (
-          <p className="muted">No tariffs yet.</p>
-        ) : (
-          <ul className="rows" aria-label="Tariffs">
-            {r.tariffs.map((t) => (
-              <li key={t.id}>
-                <Link className="name" href={`/pricing/${t.id}`}>
-                  {t.name}
+      <PageHeader
+        title="Pricing"
+        description={
+          <>
+            What drivers pay. A change makes a new price from now on; sessions
+            already running keep theirs. Each change saves a new version in
+            Ivora, and bills keep the price they were made with.
+            {hostView &&
+              ` ${me.host?.name}: choose from the operator's tariffs for the chargers at your sites.`}
+            {me.demo && " Sample data."}
+          </>
+        }
+        action={
+          hostView ? undefined : (
+            <Link className="button" href="/pricing/new">
+              New tariff
+            </Link>
+          )
+        }
+      />
+      {!hostView && (
+        <>
+          <h2 id="tariffs-heading" className="visually-hidden">
+            Tariffs
+          </h2>
+          <DataTable
+            caption="Tariffs"
+            emptyTitle="No prices yet"
+            empty={{
+              text: "Create one so drivers can pay. A free price needs no card.",
+              action: (
+                <Link className="button" href="/pricing/new">
+                  Create your first tariff
                 </Link>
-                <span className="muted">
-                  {[
-                    t.summary,
-                    t.current ? `version ${t.current.version}` : null,
-                    `${t.connectors} ${t.connectors === 1 ? "connector" : "connectors"}`,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </span>
-                {t.needsFinishing ? (
-                  <span className="pill off">Not confirmed by Ivora</span>
-                ) : t.definition?.kind === "free" ? (
-                  <span className="pill ok">Free</span>
-                ) : (
-                  <span className="pill ok">Live</span>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-        <p>
-          <Link className="button" href="/pricing/new">
-            New tariff
-          </Link>
-        </p>
-      </section>
+              ),
+            }}
+            columns={[
+              { key: "name", label: "Name" },
+              {
+                key: "type",
+                label: "Type",
+                filter: true,
+                allLabel: "All types",
+              },
+              { key: "energy", label: "Per kWh", numeric: true },
+              { key: "idle", label: "Idle fee", numeric: true },
+              { key: "connectors", label: "Connectors", numeric: true },
+              {
+                key: "state",
+                label: "State",
+                filter: true,
+                allLabel: "All states",
+              },
+            ]}
+            rows={r.tariffs.map((t): DataTableRow => {
+              const chip = tariffState(t);
+              return {
+                id: t.id,
+                values: {
+                  name: t.name,
+                  type: tariffType(t.definition),
+                  energy: tariffEnergy(t.definition),
+                  idle: tariffIdle(t.definition),
+                  connectors: t.connectors,
+                  state: chip.label,
+                },
+                cells: {
+                  name: (
+                    <span className="cell-stack">
+                      <Link className="name" href={`/pricing/${t.id}`}>
+                        {t.name}
+                      </Link>
+                      {t.current && (
+                        <span className="muted">
+                          version {t.current.version}
+                        </span>
+                      )}
+                    </span>
+                  ),
+                  state: <Chip spec={chip} />,
+                },
+              };
+            })}
+          />
+        </>
+      )}
 
       <section className="card" aria-labelledby="stations-heading">
         <h2 id="stations-heading">Which tariff each connector uses</h2>
@@ -71,7 +138,7 @@ async function Content() {
           kit&apos;s driver checkout (a later part) bills each connector with
           its tariff; a connector without one is not for sale. Private chargers
           have no public QR checkout: staff and RFID only.
-          {config.fleetModule && (
+          {fleetOn && (
             <>
               {" "}
               Your RFID cards are in <Link href="/cards">Cards</Link>.
@@ -79,13 +146,21 @@ async function Content() {
           )}
         </p>
         {r.stationsError ? (
-          <p className="error" role="alert">
-            {r.stationsError}
-          </p>
+          <EmptyState title="Chargers could not be loaded" tone="error">
+            {r.stationsError} Your prices are unchanged. Reload the page to try
+            again.
+          </EmptyState>
         ) : r.stations.length === 0 ? (
-          <p className="muted">
-            No chargers yet. <Link href="/chargers">Add one</Link>.
-          </p>
+          <EmptyState
+            title="No chargers yet"
+            action={
+              <Link className="button" href="/chargers">
+                Add a charger
+              </Link>
+            }
+          >
+            Add a charger, then give it a tariff here.
+          </EmptyState>
         ) : (
           <>
             {r.truncated && (
@@ -147,7 +222,7 @@ async function Content() {
           </>
         )}
       </section>
-      {me.demo && (
+      {me.demo && !hostView && (
         <form action={resetDemoPricingAction} className="demo-sim">
           <button type="submit" className="button secondary">
             Demo: reset prices to the samples
@@ -160,7 +235,7 @@ async function Content() {
 
 /** Checks the role first (a real redirect), then the page behind its loading skeleton. */
 export default async function Page() {
-  await requireRole("manager");
+  await pricingUser();
   return (
     <Loading shape="list">
       <Content />

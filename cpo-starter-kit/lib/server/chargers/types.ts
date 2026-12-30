@@ -111,6 +111,10 @@ export interface ResolvedCode {
   chargerName: string;
   /** False once the charger was removed from the kit. */
   inService: boolean;
+  /**
+   * Who drivers pay: in live mode the operator's usable saved name (see
+   * liveDriverName), null when there is none; null in demo mode (the brand name).
+   */
   operatorName: string | null;
 }
 

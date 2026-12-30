@@ -1,19 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-// Server actions read the request's cookies (the admin session); tests set them here.
-const requestCookies = new Map<string, string>();
-vi.mock("next/headers", () => ({
-  cookies: async () => ({
-    get: (name: string) =>
-      requestCookies.has(name)
-        ? { name, value: requestCookies.get(name) }
-        : undefined,
-  }),
-  headers: async () => new Headers(),
-}));
+// Server actions read the request's cookies (the admin sessions); tests set them here.
+vi.mock(
+  "next/headers",
+  async () => (await import("./support/request")).nextHeaders,
+);
 
-import { listPeersAction, syncPeerAction } from "@/app/admin/peers/actions";
-import { paymentAuditAction, refundAction } from "@/app/admin/payments/actions";
+import {
+  guestTokenAction,
+  hubPartyAction,
+  listPeersAction,
+  syncPeerAction,
+} from "@/app/admin/peers/actions";
+import {
+  leftBehindAction,
+  paymentAuditAction,
+  refundAction,
+} from "@/app/admin/payments/actions";
 import { requestIdSpent } from "@/app/admin/payments/request-id";
 import { reconcileAction } from "@/app/admin/reconciliation/actions";
 import { listSessionsAction } from "@/app/admin/sessions/actions";
@@ -51,8 +54,12 @@ import {
   OcpiTransportError,
   OcpiUnauthorizedError,
 } from "@/lib/ocpi/errors";
+import { setCommandStoreForTests } from "@/lib/commands/registry";
+import { MemoryCommandStore } from "@/lib/commands/store";
 import { setPeerStoreForTests } from "@/lib/ocpi/registry";
 import { MemoryPeerStore } from "@/lib/ocpi/store";
+import { DatabaseRequestError } from "@/lib/server/supabase-rest";
+import { setDatabaseCheckForTests } from "@/lib/setup/database";
 import {
   setPaymentStoreForTests,
   setStripeForTests,
@@ -61,12 +68,20 @@ import { PaymentError } from "@/lib/payments/settle";
 import { MemoryPaymentStore, type Payment } from "@/lib/payments/store";
 import { StripeUnknownError, type StripeApi } from "@/lib/payments/stripe";
 import { resetAdminLimitForTests } from "@/lib/server/admin";
+import { asAdmin, type AdminResult } from "@/lib/server/admin-action";
 import { DemoModeError } from "@/lib/server/demo";
 import { setSessionStoreForTests } from "@/lib/sessions/registry";
 import { MemorySessionStore } from "@/lib/sessions/store";
 import { driverStanding } from "@/lib/tokens/authorize";
-import { DEMO_DRIVER_REF } from "@/lib/tokens/registry";
+import { DEMO_DRIVER_REF, setTokenStoreForTests } from "@/lib/tokens/registry";
+import { MemoryTokenStore } from "@/lib/tokens/store";
 import { LIVE_ENV } from "./support/network";
+
+import {
+  requestCookies,
+  resetRequest,
+  signInWithSecret,
+} from "./support/request";
 
 const SECRET = "s".repeat(32);
 const PEER = "8b0f0b5e-3c47-4c1e-9d55-4f1f0f8d2b11";
@@ -77,8 +92,7 @@ let fetchSpy: ReturnType<typeof vi.fn>;
 
 const form = (fields: Record<string, string>) => {
   const f = new FormData();
-  for (const [k, v] of Object.entries({ adminSecret: SECRET, ...fields }))
-    f.set(k, v);
+  for (const [k, v] of Object.entries(fields)) f.set(k, v);
   return f;
 };
 
@@ -87,8 +101,12 @@ beforeEach(() => {
   for (const k of Object.keys(LIVE_ENV)) delete process.env[k];
   process.env.DEMO_MODE = "true";
   process.env.ADMIN_SECRET = SECRET;
+  // Signed in with the admin secret, as the sign-in page does it.
+  signInWithSecret();
   peers = new MemoryPeerStore();
   setPeerStoreForTests(peers);
+  // The payment page reads each charge's command; never from the network here.
+  setCommandStoreForTests(new MemoryCommandStore());
   fetchSpy = vi.fn(() => {
     throw new Error("no network in tests");
   });
@@ -97,13 +115,14 @@ beforeEach(() => {
 
 afterEach(() => {
   setPeerStoreForTests(undefined);
+  setCommandStoreForTests(undefined);
   setLocationStoreForTests(undefined);
   setSessionStoreForTests(undefined);
   setPaymentStoreForTests(undefined);
   setAccountStoreForTests(undefined);
   setAuthProviderForTests(undefined);
   setStripeForTests(undefined);
-  requestCookies.clear();
+  resetRequest();
   vi.unstubAllGlobals();
   process.env = { ...saved };
   expect(fetchSpy).not.toHaveBeenCalled();
@@ -149,6 +168,78 @@ describe("an OCPI error code and a next step on every error", () => {
     });
   });
 
+  it("tells a refused one-time token from a refused permanent token", () => {
+    const refused = new OcpiUnauthorizedError("refused our token (HTTP 401)", {
+      ...request,
+      httpStatus: 401,
+    });
+    const oneTime = explain(refused, "one-time");
+    const permanent = explain(refused, "permanent");
+    // Same code either way; the next step differs.
+    expect(oneTime.code).toBe("HTTP 401");
+    expect(permanent.code).toBe("HTTP 401");
+    expect(oneTime.nextStep).toMatch(/new one-time token/);
+    expect(oneTime.nextStep).not.toMatch(/Rotate/);
+    expect(permanent.nextStep).toMatch(/Rotate tokens.*register again/);
+    expect(permanent.nextStep).not.toMatch(
+      /new one-time token \(Token A\) from/,
+    );
+    // No context: the general next step is unchanged.
+    expect(explain(refused).nextStep).toMatch(
+      /Rotate tokens \(CPO peers\); if/,
+    );
+    // Through a message (handshake and stored pull errors) and a pull error too.
+    const msg =
+      "POST cpo.example.com/ocpi/2.2.1/credentials refused our token (HTTP 403)";
+    expect(explainMessage(msg, "one-time")).toEqual({
+      code: "HTTP 403",
+      nextStep: oneTime.nextStep,
+    });
+    expect(explainMessage(msg, "permanent").nextStep).toBe(permanent.nextStep);
+    expect(
+      explain(new SyncError("Pulling failed", undefined, 401), "permanent"),
+    ).toMatchObject({
+      nextStep: permanent.nextStep,
+    });
+    // Other errors do not change with the context.
+    expect(
+      explain(new OcpiTransportError("timed out", request), "one-time"),
+    ).toEqual(explain(new OcpiTransportError("timed out", request)));
+  });
+
+  it("keeps the token context on a refusal an action returns or throws", async () => {
+    const opts = (token?: "one-time" | "permanent") => ({
+      shown: () => true,
+      fallback: "x",
+      what: "test",
+      token,
+    });
+    const message =
+      "POST cpo.example.com/ocpi/2.2.1/credentials refused our token (HTTP 401)";
+    const returned = async (): Promise<AdminResult> => ({ ok: false, message });
+    const thrown = async (): Promise<AdminResult> => {
+      throw new OcpiUnauthorizedError(message, { ...request, httpStatus: 401 });
+    };
+    for (const fn of [returned, thrown]) {
+      const oneTime = await asAdmin(form({}), fn, opts("one-time"));
+      const permanent = await asAdmin(form({}), fn, opts("permanent"));
+      const none = await asAdmin(form({}), fn, opts());
+      expect(oneTime).toMatchObject({
+        ok: false,
+        code: "HTTP 401",
+        nextStep: explainMessage(message, "one-time").nextStep,
+      });
+      expect(oneTime.nextStep).toMatch(/new one-time token/);
+      expect(permanent.nextStep).toBe(
+        explainMessage(message, "permanent").nextStep,
+      );
+      expect(none.nextStep).toBe(explainMessage(message).nextStep);
+      expect(
+        new Set([oneTime, permanent, none].map((r) => r.nextStep)).size,
+      ).toBe(3);
+    }
+  });
+
   it("reads the code back from a message, for handshake errors and stored pulls", () => {
     expect(
       explainMessage(
@@ -176,8 +267,11 @@ describe("an OCPI error code and a next step on every error", () => {
   });
 
   it("puts one on every refusal of the admin gate and every failed action", async () => {
+    resetRequest();
+    const signedOut = await listSessionsAction({}, form({}));
+    signInWithSecret();
     for (const result of [
-      await listSessionsAction({}, form({ adminSecret: "wrong" })),
+      signedOut,
       await listSessionsAction({}, form({ peerId: "not-a-uuid" })),
       await syncPeerAction({}, form({ peerId: PEER })),
       await reconcileAction({}, form({ from: "2026-13-01", to: "2026-10-01" })),
@@ -186,6 +280,7 @@ describe("an OCPI error code and a next step on every error", () => {
       expect(result.code).toMatch(/\S/);
       expect(result.nextStep).toMatch(/\S/);
     }
+    // The session was made from the secret: without the secret it opens nothing.
     delete process.env.ADMIN_SECRET;
     expect(await listSessionsAction({}, form({}))).toMatchObject({
       ok: false,
@@ -282,6 +377,41 @@ describe("CPO peers: status, last pull and errors per module", () => {
       nextStep: OCPI_NEXT_STEP[2001],
     });
     expect(by.sessions).toMatchObject({ ok: false, code: "OCPI 3000" });
+    // A registered peer's refused token is the permanent one.
+    await locations.saveSyncState(
+      {
+        peerId: peer.id,
+        module: "tariffs",
+        lastFullSyncAt: null,
+        cursor: null,
+        run: null,
+        lastResult: {
+          ok: false,
+          mode: "full",
+          finishedAt: "2026-10-21T12:00:00.000Z",
+          items: 0,
+          invalid: 0,
+          removed: 0,
+          error:
+            "GET cpo.example.com/ocpi/2.2.1/tariffs refused our token (HTTP 401)",
+          httpStatus: 401,
+          failures: 4,
+          requestId: "5b2e0b3c-2d6e-4f65-a8ef-6a8f1c0f9d11",
+        },
+      },
+      null,
+    );
+    const again = (await listPeersAction({}, form({}))).peers!.find(
+      (p) => p.id === peer.id,
+    )!;
+    expect(again.sync!.find((m) => m.module === "tariffs")).toMatchObject({
+      failures: 4,
+      requestId: "5b2e0b3c-2d6e-4f65-a8ef-6a8f1c0f9d11",
+      nextStep: /Rotate tokens.*register again/,
+    });
+    // No count was kept for these older results: a failure is at least the first.
+    expect(by.cdrs).toMatchObject({ failures: 1 });
+    expect(by.cdrs.requestId).toBeUndefined();
     // Demo mode lists the built-in mock CPO first.
     expect(listed.peers![0]).toMatchObject({ id: DEMO_PEER_ID, demo: true });
   });
@@ -308,6 +438,109 @@ describe("sessions: live and recent, by peer, status and driver", () => {
     setSessionStoreForTests(s);
     return s;
   }
+
+  it("counts per status and in total, and says how many of the list are shown", async () => {
+    store();
+    const live = await listSessionsAction({}, form({}));
+    expect(live.counts).toEqual({
+      total: 3,
+      byStatus: {
+        ACTIVE: 1,
+        PENDING: 0,
+        RESERVATION: 0,
+        COMPLETED: 2,
+        INVALID: 0,
+      },
+      more: [],
+    });
+    expect(live.listTotal).toBe(1);
+    expect(live.listTotalMore).toBeUndefined();
+    expect(live.message).toBe("1 of 1 session(s).");
+    // The chips keep their numbers when one is chosen; the list's total follows it.
+    const done = await listSessionsAction({}, form({ status: "COMPLETED" }));
+    expect(done.counts).toEqual(live.counts);
+    expect(done.listTotal).toBe(2);
+    // The peer filter narrows the counts too.
+    const other = await listSessionsAction(
+      {},
+      form({ status: "all", peerId: OTHER }),
+    );
+    expect(other.counts!.total).toBe(1);
+    expect(other.listTotal).toBe(1);
+  });
+
+  it("counts a search up to 500 per status, then says 500+", async () => {
+    const s = store();
+    const [template] = [...s.sessions.values()];
+    for (let i = 0; i < 501; i++)
+      await s.insertSession(
+        PEER,
+        {
+          session: {
+            ...template.session,
+            id: `BULK-${i}`,
+            status: "COMPLETED",
+          },
+          fieldTimes: {},
+          driverRef: null,
+          commandId: null,
+          completedAt: null,
+        },
+        "2026-10-01T00:00:00.000Z",
+      );
+    const all = await listSessionsAction({}, form({ status: "all" }));
+    // No search: exact, uncapped counts.
+    expect(all.counts!.byStatus.COMPLETED).toBe(503);
+    expect(all.counts!.more).toEqual([]);
+    const hit = await listSessionsAction(
+      {},
+      form({ status: "COMPLETED", search: "bulk" }),
+    );
+    expect(hit.counts).toMatchObject({
+      total: 500,
+      byStatus: { COMPLETED: 500, ACTIVE: 0 },
+      more: ["COMPLETED"],
+    });
+    expect(hit).toMatchObject({ listTotal: 500, listTotalMore: true });
+    // The list keeps its limit of 100.
+    expect(hit.sessions).toHaveLength(100);
+    expect(hit.message).toMatch(/^100 of 500\+ session\(s\)/);
+    // A chip whose statuses were not capped says so exactly.
+    const live = await listSessionsAction({}, form({ search: "bulk" }));
+    expect(live).toMatchObject({ listTotal: 0 });
+    expect(live.listTotalMore).toBeUndefined();
+  });
+
+  it("searches by driver, charger or session reference on the server", async () => {
+    store();
+    const ids = async (search: string, extra = {}) =>
+      (
+        await listSessionsAction({}, form({ status: "all", search, ...extra }))
+      ).sessions?.map((r) => r.ref.split("/")[2]);
+    // Driver (part of it, any case), session ID, charger and location.
+    expect(await ids("DRIVER-1")).toEqual(["S2"]);
+    expect(await ids("s3")).toEqual(["S3"]);
+    expect(await ids("LOC1-1")).toEqual(["S1"]);
+    expect(await ids("loc2")).toEqual(["S2"]);
+    expect(await ids("nothing like it")).toEqual([]);
+    // It narrows the counts and the list's total, and combines with the other filters.
+    const hit = await listSessionsAction(
+      {},
+      form({ status: "all", search: "LOC" }),
+    );
+    expect(hit.counts!.total).toBe(3);
+    const narrowed = await listSessionsAction(
+      {},
+      form({ status: "all", search: "S2", peerId: OTHER }),
+    );
+    expect(narrowed.sessions).toEqual([]);
+    expect(narrowed.filters).toMatchObject({ search: "S2" });
+    // A term with pattern characters is refused, not passed to the database.
+    for (const bad of ["a%b", 'a"b', "a,b", "x".repeat(65), "a(b"])
+      expect(
+        await listSessionsAction({}, form({ status: "all", search: bad })),
+      ).toMatchObject({ ok: false, message: /Search takes up to 64/ });
+  });
 
   it("shows a session's cost in its own currency, CAD with CA$ and JPY without decimals", async () => {
     const s = new MemorySessionStore();
@@ -410,6 +643,7 @@ describe("sessions: live and recent, by peer, status and driver", () => {
       status: "all",
       peerId: "",
       driverRef: "",
+      search: "",
       before: "",
     });
     expect(first.nextBefore).toBe("2026-09-30T22:21:00.001Z");
@@ -715,6 +949,81 @@ describe("refunds: partial or full, with a reason and an audit log", () => {
     expect(audit.audit![1].details).toContain("amount: 500");
   });
 
+  it("lists the holds a start left behind, for a signed-in admin only, and changes nothing", async () => {
+    const payments = new MemoryPaymentStore();
+    const commands = new MemoryCommandStore();
+    setPaymentStoreForTests(payments);
+    setCommandStoreForTests(commands);
+    const { command } = await commands.claim({
+      type: "START_SESSION",
+      driverRef: "driver-1",
+      requestId: "req-left-behind-1",
+      peerId: "peer-1",
+      toCountryCode: "ZZ",
+      toPartyId: "MCK",
+      locationId: "LOC1",
+      evseUid: null,
+      connectorId: null,
+      sessionId: null,
+      authorizationReference: "ref-1",
+      deadlineAt: "2026-10-01T07:02:00.000Z",
+    });
+    await commands.transition(
+      command.id,
+      ["claimed"],
+      { status: "failed", finishedAt: "2026-10-01T07:02:00.000Z" },
+      "2026-10-01T07:02:00.000Z",
+    );
+    const p = (await payments.insert(
+      {
+        commandId: command.id,
+        driverRef: "driver-1",
+        currency: "EUR",
+        holdAmount: 2500,
+        paymentMethodId: null,
+      },
+      "2026-10-01T07:00:00.000Z",
+    ))!;
+    await payments.transition(
+      p.id,
+      ["pending"],
+      { status: "held", authorizedAmount: 2500, paymentIntentId: "pi_test_9" },
+      "2026-10-01T07:00:01.000Z",
+    );
+    const before = JSON.stringify([
+      [...payments.payments.values()],
+      [...commands.commands.values()],
+      peers.auditLog,
+    ]);
+    const r = await leftBehindAction({}, form({}));
+    expect(r).toMatchObject({
+      ok: true,
+      message: "1 payment(s) left behind by a start that ended.",
+    });
+    expect(r.leftBehind).toMatchObject([
+      {
+        paymentId: p.id,
+        commandId: command.id,
+        status: "held",
+        commandStatus: "failed",
+        paymentIntentId: "pi_test_9",
+        sweep: "due",
+      },
+    ]);
+    expect(
+      JSON.stringify([
+        [...payments.payments.values()],
+        [...commands.commands.values()],
+        peers.auditLog,
+      ]),
+    ).toBe(before);
+
+    resetRequest();
+    const signedOut = await leftBehindAction({}, form({}));
+    expect(signedOut.ok).toBe(false);
+    expect(signedOut.leftBehind).toBeUndefined();
+  });
+
   it("retries a full refund Stripe never answered with its own amount and key", async () => {
     Object.assign(process.env, LIVE_ENV);
     delete process.env.DEMO_MODE;
@@ -801,18 +1110,22 @@ describe("refunds: partial or full, with a reason and an audit log", () => {
       { ok: false, code: "unexpected" },
       { ok: false, code: "invalid_input" },
       { ok: false, code: "above_captured" },
-      { ok: false, code: "wrong_secret" },
+      { ok: false, code: "signed_out" },
+      { ok: false, code: "session_expired" },
+      { ok: false, code: "session_limited" },
     ])
       expect(requestIdSpent(r)).toBe(false);
   });
 });
 
-describe("the admin gate on reconciliation, audit, driver and refund actions", () => {
+describe("the admin gate on reconciliation, audit, driver, refund, holds-left-behind and guest token actions", () => {
   const actions = {
     reconcileAction,
     paymentAuditAction,
     driverAccountAction,
     refundAction,
+    leftBehindAction,
+    guestTokenAction,
   };
   const raw = (fields: Record<string, string>) => {
     const f = new FormData();
@@ -832,22 +1145,40 @@ describe("the admin gate on reconciliation, audit, driver and refund actions", (
     requestCookies.set(ADMIN_COOKIE, token);
     return { user, accounts };
   }
-  const GATE = ["wrong_secret", "read_only", "admin_disabled", "rate_limited"];
+  const GATE = [
+    "signed_out",
+    "session_expired",
+    "read_only",
+    "admin_disabled",
+    "rate_limited",
+  ];
 
   for (const [name, action] of Object.entries(actions)) {
-    it(`${name}: refuses a missing or wrong secret and a viewer, lets an admin in`, async () => {
+    it(`${name}: refuses no session, a session of another secret and a viewer, lets an admin in`, async () => {
       setPaymentStoreForTests(new MemoryPaymentStore());
+      resetRequest();
       expect(await action({}, raw({}))).toMatchObject({
         ok: false,
-        code: "wrong_secret",
+        code: "signed_out",
       });
-      expect(
-        await action({}, raw({ adminSecret: "x".repeat(32) })),
-      ).toMatchObject({ ok: false, code: "wrong_secret" });
+      // The secret in a form field opens nothing: no action reads it.
+      expect(await action({}, raw({ adminSecret: SECRET }))).toMatchObject({
+        ok: false,
+        code: "signed_out",
+      });
+      // A session signed with another secret.
+      process.env.ADMIN_SECRET = "x".repeat(32);
+      signInWithSecret();
+      process.env.ADMIN_SECRET = SECRET;
+      expect(await action({}, raw({}))).toMatchObject({
+        ok: false,
+        code: "signed_out",
+      });
 
       // Without ADMIN_SECRET, nobody gets in without signing in.
+      signInWithSecret();
       delete process.env.ADMIN_SECRET;
-      expect(await action({}, raw({ adminSecret: SECRET }))).toMatchObject({
+      expect(await action({}, raw({}))).toMatchObject({
         ok: false,
         code: "admin_disabled",
       });
@@ -863,6 +1194,147 @@ describe("the admin gate on reconciliation, audit, driver and refund actions", (
       expect(GATE).not.toContain(r.code);
     });
   }
+
+  it("hubPartyAction push_mode: refuses the secret in a form and a viewer, lets an admin in", async () => {
+    // A registered hub, kept on per-party pushes; demo mode is off for this one.
+    process.env.DEMO_MODE = "false";
+    Object.assign(process.env, LIVE_ENV);
+    const hub = await peers.createPeer({ label: "Hub", direction: "outbound" });
+    await peers.updatePeer(hub.id, {
+      status: "registered",
+      hubPushMode: "per_party",
+      roles: [
+        {
+          role: "HUB",
+          country_code: "ZZ",
+          party_id: "HUB",
+          business_details: { name: "Hub" },
+        },
+      ],
+    });
+    setTokenStoreForTests(new MemoryTokenStore());
+    try {
+      const pushMode = (fields: Record<string, string> = {}) =>
+        hubPartyAction(
+          {},
+          raw({ peerId: hub.id, intent: "push_mode", mode: "hub", ...fields }),
+        );
+      resetRequest();
+      expect(await pushMode({ adminSecret: SECRET })).toMatchObject({
+        ok: false,
+        code: "signed_out",
+      });
+      delete process.env.ADMIN_SECRET;
+      signIn("viewer");
+      expect(await pushMode()).toMatchObject({ ok: false, code: "read_only" });
+      expect((await peers.getPeer(hub.id))!.hubPushMode).toBe("per_party");
+
+      signIn("admin");
+      expect(await pushMode()).toMatchObject({
+        ok: true,
+        peer: { hub: { pushMode: "hub" } },
+      });
+      expect((await peers.getPeer(hub.id))!.hubPushMode).toBe("hub");
+    } finally {
+      setTokenStoreForTests(undefined);
+    }
+  });
+
+  it("hubPartyAction push_mode: a pending migration is named, with the code the selector links from", async () => {
+    process.env.DEMO_MODE = "false";
+    Object.assign(process.env, LIVE_ENV);
+    const hub = await peers.createPeer({ label: "Hub", direction: "outbound" });
+    await peers.updatePeer(hub.id, {
+      status: "registered",
+      hubPushMode: "per_party",
+      roles: [
+        {
+          role: "HUB",
+          country_code: "ZZ",
+          party_id: "HUB",
+          business_details: { name: "Hub" },
+        },
+      ],
+    });
+    // The switch function of the push-mode migration is missing: the save is refused as
+    // "no such function".
+    peers.setHubPushMode = async () => {
+      throw new DatabaseRequestError("no such function", 404, "PGRST202");
+    };
+    setDatabaseCheckForTests(async () => ({
+      state: "pending",
+      shipped: 2,
+      applied: 1,
+      pending: ["202611240001_hub_push_mode.sql"],
+      newest: "202611240001_hub_push_mode.sql",
+    }));
+    setTokenStoreForTests(new MemoryTokenStore());
+    try {
+      delete process.env.ADMIN_SECRET;
+      signIn("admin");
+      const r = await hubPartyAction(
+        {},
+        raw({ peerId: hub.id, intent: "push_mode", mode: "hub" }),
+      );
+      expect(r).toMatchObject({ ok: false, code: "migration_pending" });
+      expect(r.message).toContain("202611240001_hub_push_mode.sql");
+      expect(r.nextStep).toContain("Setup");
+      expect((await peers.getPeer(hub.id))!.hubPushMode).toBe("per_party");
+    } finally {
+      setDatabaseCheckForTests(undefined);
+      setTokenStoreForTests(undefined);
+    }
+  });
+
+  it("guestTokenAction: a viewer saves nothing, an admin saves, a pending migration is named", async () => {
+    process.env.DEMO_MODE = "false";
+    Object.assign(process.env, LIVE_ENV);
+    const peer = await peers.createPeer({
+      label: "Sample CPO",
+      direction: "outbound",
+    });
+    const save = () =>
+      guestTokenAction(
+        {},
+        raw({ peerId: peer.id, rev: "0", push: "push", type: "APP_USER" }),
+      );
+    resetRequest();
+    delete process.env.ADMIN_SECRET;
+    signIn("viewer");
+    expect(await save()).toMatchObject({ ok: false, code: "read_only" });
+    expect(
+      (await peers.getPeer(peer.id))!.guestTokenType ?? "AD_HOC_USER",
+    ).toBe("AD_HOC_USER");
+
+    // The save function of the guest foundations migration is missing.
+    const held = peers.setGuestTokenSettings.bind(peers);
+    peers.setGuestTokenSettings = async () => {
+      throw new DatabaseRequestError("no such function", 404, "PGRST202");
+    };
+    setDatabaseCheckForTests(async () => ({
+      state: "pending",
+      shipped: 2,
+      applied: 1,
+      pending: ["202612020001_guest_foundations.sql"],
+      newest: "202612020001_guest_foundations.sql",
+    }));
+    try {
+      signIn("admin");
+      const r = await save();
+      expect(r).toMatchObject({ ok: false, code: "migration_pending" });
+      expect(r.message).toContain("202612020001_guest_foundations.sql");
+      expect(r.nextStep).toContain("Setup");
+    } finally {
+      setDatabaseCheckForTests(undefined);
+      peers.setGuestTokenSettings = held;
+    }
+
+    expect(await save()).toMatchObject({ ok: true });
+    expect(await peers.getPeer(peer.id)).toMatchObject({
+      guestTokenPush: true,
+      guestTokenType: "APP_USER",
+    });
+  });
 
   it("records the signed-in admin, not the secret, on a refund", async () => {
     delete process.env.ADMIN_SECRET;

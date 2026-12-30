@@ -30,6 +30,13 @@ export function reportStatus(
 export function matchesFilter(c: ReportCheckout, f: ReportFilter): boolean {
   const made = Date.parse(c.createdAt);
   if (!(made >= f.fromMs && made < f.toMs)) return false;
+  if (f.stationIds && !f.stationIds.includes(c.stationId)) return false;
+  if (f.stationSince) {
+    const since = f.stationSince[c.stationId];
+    // By the session's start; until its details are read, by the tap.
+    const began = Date.parse(c.sessionStartedAt ?? c.createdAt);
+    if (since === undefined || !(began >= since)) return false;
+  }
   if (f.stationId !== null && c.stationId !== f.stationId) return false;
   if (f.status === "all") return true;
   if (f.status === "refunded") return (c.refundedMinor ?? 0) > 0;

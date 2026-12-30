@@ -2,7 +2,7 @@ import "server-only";
 import { randomUUID } from "node:crypto";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { z } from "zod";
-import { atLeast, type Role } from "@/lib/roles";
+import { may, type Member } from "@/lib/hosts";
 import {
   COMMAND_ACTIONS,
   commandBusy,
@@ -11,6 +11,8 @@ import {
   type LiveCommand,
   type LiveStore,
 } from "./types";
+import { demoSiteKey } from "../hosts/site-keys";
+import { afterSince } from "../scope";
 import { mergeSeed } from "./transactions";
 
 // Demo commands: each visitor's own, in their own cookie (see demo-cookie.ts), so
@@ -44,6 +46,7 @@ const commandSchema = z.object({
   requestedAt: text(40),
   updatedAt: text(40),
   finishedAt: text(40).nullable(),
+  siteId: text(64).nullable().optional(),
 });
 const stateSchema = z.object({
   v: z.literal(1),
@@ -69,6 +72,7 @@ const stateSchema = z.object({
         active: z.boolean(),
         checkedAt: text(40),
         changedAt: text(40),
+        siteKey: text(64).nullable().optional(),
       }),
     )
     .max(MAX_TRACKED)
@@ -167,14 +171,18 @@ export function createDemoLiveStore(cookie: DemoLiveCookie): LiveStore {
       const all = newestFirst((await cookie.load()).commands);
       return all
         .filter((c) => !o.stationId || c.stationId === o.stationId)
+        .filter((c) => !o.sites || o.sites.includes(c.siteId ?? ""))
+        .filter((c) => afterSince(o.since ?? null, c.stationId, c.requestedAt))
         .slice(0, o.limit ?? 15);
     },
     async getCommand(_operatorId, id) {
       return (await cookie.load()).commands.find((c) => c.id === id) ?? null;
     },
-    claim(actor: { role: Role; userId: string }, c) {
+    claim(actor: Member & { userId: string }, c, at) {
       return update((s) => {
-        if (!atLeast(actor.role, "technician")) throw notAllowed();
+        // Like the database: technicians and above, or a host user whose host's
+        // switch for the action is on, on one of the host's sites.
+        if (!may(actor, c.action, at?.siteId ?? null)) throw notAllowed();
         const same = s.commands.find((x) => x.requestId === c.requestId);
         if (same) {
           if (
@@ -219,6 +227,9 @@ export function createDemoLiveStore(cookie: DemoLiveCookie): LiveStore {
           requestedAt: now,
           updatedAt: now,
           finishedAt: null,
+          // Demo sites carry a fixed sample key each (hosts/site-keys.ts).
+          siteId:
+            typeof at?.siteId === "number" ? demoSiteKey(at.siteId) : null,
         };
         s.commands.push(command);
         // Make room: drop the oldest finished commands.
@@ -294,7 +305,9 @@ export function createDemoLiveStore(cookie: DemoLiveCookie): LiveStore {
           (t) =>
             !t.active &&
             t.stationId === stationId &&
-            (o.before === undefined || t.transactionId < o.before),
+            (o.before === undefined || t.transactionId < o.before) &&
+            (!o.sites || o.sites.includes(t.siteKey ?? "")) &&
+            (o.sinceMs == null || Date.parse(t.startedAt ?? "") >= o.sinceMs),
         )
         .sort((a, b) => b.transactionId - a.transactionId)
         .slice(0, o.limit ?? 20);
@@ -325,6 +338,7 @@ export function createDemoLiveStore(cookie: DemoLiveCookie): LiveStore {
             : Math.max(energy, old?.energyWh ?? 0);
         const row = {
           ...t,
+          siteKey: old?.siteKey ?? t.siteKey ?? null,
           connectorId:
             t.connectorId && t.connectorId > 0
               ? t.connectorId

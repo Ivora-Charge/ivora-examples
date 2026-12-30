@@ -5,6 +5,9 @@ import { loadOverview } from "@/lib/server/overview";
 import { getLive } from "@/lib/server/live";
 import { resetDemoLiveForTests } from "@/lib/server/live/demo-cookie";
 import { loadLive, loadStation } from "@/lib/server/live/service";
+import { notifyFault } from "@/lib/server/hosts/faults";
+import type { HostStore } from "@/lib/server/hosts/types";
+import type { Email } from "@/lib/server/mail";
 import {
   loadStats,
   parseReportQuery,
@@ -72,7 +75,7 @@ describe("station display name (charger_id ?? name)", () => {
   });
 
   it("Overview lists the plain charger ID", async () => {
-    const r = await loadOverview();
+    const r = await loadOverview(tech);
     if (!r.ok) throw new Error(r.error);
     const stations = (await getIvora().listAllStations()).data;
     expect(r.overview.stations.map((s) => s.name).sort()).toEqual(
@@ -97,6 +100,45 @@ describe("station display name (charger_id ?? name)", () => {
     const detail = await loadStation(d, tech, r.live.sessions[0].stationId);
     if (!detail.ok || !detail.detail) throw new Error("no station detail");
     expect(detail.detail.station.name).toBe("DEMO-HARBOUR-02");
+  });
+
+  it("the host fault e-mail names the charger by its charger ID", async () => {
+    const ivora = getIvora();
+    const station = (await ivora.listAllStations()).data[0];
+    expect(station.name).toMatch(API_PREFIX);
+    const sent: Email[] = [];
+    const n = await notifyFault(
+      {
+        ivora,
+        store: {
+          faultRecipients: async () => [
+            {
+              userId: "00000000-0000-4000-8000-0000000000e1",
+              email: "host@example.test",
+              hostName: "Sample Host",
+            },
+          ],
+        } as unknown as HostStore,
+        mailer: {
+          send: async (e) => {
+            sent.push(e);
+          },
+        },
+        appUrl: "https://cpo.example.test",
+      },
+      {
+        id: "evt_1",
+        type: "station.fault_opened",
+        tenant_id: 42,
+        station_id: station.id,
+        data: { fault: { error_code: "GroundFailure" } },
+      },
+    );
+    expect(n).toBe(1);
+    expect(sent[0].subject).toBe(`Fault on ${station.charger_id}`);
+    expect(sent[0].text).toContain(`${station.charger_id}, at a site of`);
+    expect(sent[0].text).not.toContain(station.name);
+    expect(sent[0].html).not.toContain(station.name);
   });
 
   it("Reports' top chargers show the charger ID, not Ivora's top-list name", async () => {

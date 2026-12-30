@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onCommandEvent } from "@/lib/commands/events";
 import {
   applyCommandResult,
   CLAIM_TTL_MS,
@@ -257,7 +258,8 @@ describe("START_SESSION", () => {
       result: "ACCEPTED",
       message: "The charger accepted the start.",
     });
-    expect(releases).toEqual([]);
+    // No session yet: the hold is queued, uncertain, in case none comes.
+    expect(releases).toEqual([{ id: command.id, uncertain: true }]);
     expect(peers.auditLog.map((a) => a.action)).toEqual(
       expect.arrayContaining([
         "command.claim",
@@ -321,11 +323,13 @@ describe("START_SESSION", () => {
       });
       expect(view.message).not.toBe("");
       // A TIMEOUT leaves it unknown whether the charger started: a session may appear.
-      expect(releases).toEqual(
-        result === "ACCEPTED"
-          ? []
-          : [{ id: command.id, uncertain: result === "TIMEOUT" }],
-      );
+      // An ACCEPTED start with no session yet queues its hold the same way.
+      expect(releases).toEqual([
+        {
+          id: command.id,
+          uncertain: result === "TIMEOUT" || result === "ACCEPTED",
+        },
+      ]);
       if (result === "NOT_SUPPORTED") {
         expect(view.message).toBe("This charger doesn't accept app starts.");
         expect(view.alternatives).toEqual(["RFID"]);
@@ -335,7 +339,7 @@ describe("START_SESSION", () => {
       // A second delivery of the same result changes nothing.
       await cpo.sendCommandResult("ACCEPTED");
       expect((await stored(command.id)).status).toBe(RESULT_STATUS[result]);
-      expect(releases.length).toBe(result === "ACCEPTED" ? 0 : 1);
+      expect(releases.length).toBe(1);
     },
   );
 
@@ -581,11 +585,22 @@ describe("one tap, one command", () => {
       authorizationReference: "ref-stale",
       deadlineAt: T0.toISOString(),
     });
+    const seen: string[] = [];
+    const off = onCommandEvent((e) => {
+      if (e.command.id === stale.command.id) seen.push(e.command.delivery);
+    });
     const { state } = await start();
+    off();
     expect(state).toBe("created");
     expect(await stored(stale.command.id)).toMatchObject({
       status: "failed",
       error: "Not sent: it stopped before the request went out",
+      sentAt: null,
+    });
+    expect(seen).toEqual(["not_sent"]);
+    expect(await getCommand(stale.command.id, DRIVER, deps())).toMatchObject({
+      status: "failed",
+      delivery: "not_sent",
     });
     expect(releases[0]).toEqual({ id: stale.command.id, uncertain: false });
     expect(cpo.state.commands).toHaveLength(1);
@@ -623,7 +638,8 @@ describe("an unknown outcome", () => {
     // The charger did start: the CPO's CommandResult settles it.
     await cpo.sendCommandResult("ACCEPTED");
     expect((await stored(command.id)).status).toBe("succeeded");
-    expect(releases).toEqual([]);
+    // Queued only, uncertain: lib/payments keeps it for the session's CDR.
+    expect(releases).toEqual([{ id: command.id, uncertain: true }]);
   });
 
   it.each([
@@ -720,17 +736,45 @@ describe("an unknown outcome", () => {
   });
 });
 
+describe("a refusal that names the driver's token", () => {
+  it("stores and logs the error without the token UID", async () => {
+    const [{ uid }] = await tokens.listByDriver(DRIVER);
+    vi.spyOn(cpo, "handle").mockImplementationOnce(async () =>
+      Response.json(
+        {
+          status_code: 2004,
+          status_message: `Unknown token ${uid}`,
+          timestamp: "2026-10-21T10:00:00Z",
+        },
+        { status: 404 },
+      ),
+    );
+    const { command } = await start();
+    const c = await stored(command.id);
+    expect(c.error).toMatch(
+      /^POST mock-cpo\.example\.test\/ocpi\/2\.2\.1\/commands\/START_SESSION failed with OCPI status 2004 \(HTTP 404\): Unknown token <uid>$/,
+    );
+    expect(String(vi.mocked(console.error).mock.calls)).not.toContain(uid);
+  });
+});
+
 describe("the pre-authorization hook", () => {
   it("sends nothing when the hold is refused", async () => {
     nextHold = {
       ok: false,
+      code: "card_declined",
       reason: "Your card was declined. Use another card.",
     };
     const { command } = await start();
     expect(command).toMatchObject({
       status: "hold_failed",
       message: "Your card was declined. Use another card.",
+      holdCode: "card_declined",
     });
+    // The stored text carries the code; the view's words do not.
+    expect((await commands.get(command.id))!.error).toBe(
+      "[card_declined] Your card was declined. Use another card.",
+    );
     expect(cpo.state.commands).toEqual([]);
   });
 
@@ -740,6 +784,7 @@ describe("the pre-authorization hook", () => {
     expect(command).toMatchObject({
       status: "hold_failed",
       message: "The payment check failed. Try again.",
+      holdCode: "error",
     });
     expect(cpo.state.commands).toEqual([]);
     expect(releases).toEqual([{ id: command.id, uncertain: false }]);
@@ -897,6 +942,9 @@ describe("STOP_SESSION", () => {
         deps(),
       ),
     ).toBe(true);
+    // The accepted start queued its hold (uncertain); the stops below release nothing.
+    expect(releases).toEqual([{ id: command.id, uncertain: true }]);
+    releases = [];
     return sessionId;
   }
 

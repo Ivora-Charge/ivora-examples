@@ -75,8 +75,13 @@ const charger: Charger = {
 };
 
 describe("PDFs", () => {
-  const text = async (c: Charger) => {
-    const bytes = await reportPdf({ charger: c, site, stickerBase: null });
+  const text = async (c: Charger, timeZone?: string) => {
+    const bytes = await reportPdf({
+      charger: c,
+      site,
+      stickerBase: null,
+      timeZone,
+    });
     const doc = await PDFDocument.load(bytes);
     const out: string[] = [];
     for (const ref of doc.context.enumerateIndirectObjects()) {
@@ -153,7 +158,18 @@ describe("PDFs", () => {
       ...charger,
       inServiceAt: "2026-10-19T13:00:00.000Z",
     });
-    shown(after, "2026-10-19T13:00:00.000Z");
+    shown(after, "Oct 19, 2026, 1:00 PM UTC");
+  });
+
+  it("prints every timestamp in the reader's time zone, not raw", async () => {
+    const t = await text(
+      { ...charger, inServiceAt: "2026-10-19T13:00:00.000Z" },
+      "America/Toronto",
+    );
+    shown(t, "Oct 19, 2026, 9:00 AM EDT"); // in service
+    shown(t, "Oct 19, 2026, 8:01 AM EDT"); // test started and finished
+    shown(t, "Oct 19, 2026, 8:02 AM EDT"); // configuration read
+    expect(t).not.toContain(hex("2026-10-19T"));
   });
 
   it("prints the tariff in its own currency", async () => {

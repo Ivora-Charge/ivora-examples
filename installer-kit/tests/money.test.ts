@@ -5,7 +5,9 @@ import {
   DEFAULT_CURRENCY,
   formatMinor,
   isCurrencyCode,
+  majorToMinor,
   minorToMajorString,
+  startingPrice,
 } from "@/lib/money";
 import { quoteMinor } from "@/lib/tariff";
 
@@ -44,6 +46,59 @@ describe("minor units follow the currency's exponent", () => {
   });
 });
 
+describe("typed prices become minor units without floats", () => {
+  it.each([
+    ["0.35", 35],
+    ["0.3", 30],
+    [".35", 35],
+    ["1", 100],
+    ["1.", 100],
+    [" 0.40 ", 40],
+    ["0", 0],
+    // Each of these times 100 is not a whole number in floating point.
+    ["0.29", 29],
+    ["0.57", 57],
+    ["1.15", 115],
+    ["4.35", 435],
+  ])("%j is %i cents", (text, minor) => {
+    expect(majorToMinor(text, "USD")).toBe(minor);
+  });
+
+  it.each([
+    "",
+    " ",
+    ".",
+    "abc",
+    "-1",
+    "+1",
+    "1e3",
+    "0x10",
+    "Infinity",
+    "$1",
+    "0,35",
+    "1,000",
+    "0.355",
+    String(0.1 + 0.2), // "0.30000000000000004"
+    "9".repeat(20),
+  ])("refuses %j", (text) => {
+    expect(majorToMinor(text, "USD")).toBeNull();
+  });
+
+  it("takes the decimals from the currency", () => {
+    expect(majorToMinor("35", "JPY")).toBe(35);
+    expect(majorToMinor("0.35", "JPY")).toBeNull();
+    expect(majorToMinor("0.355", "KWD")).toBe(355);
+  });
+
+  it("reads every stored price back unchanged", () => {
+    for (const currency of ["USD", "JPY", "KWD"])
+      for (let minor = 0; minor <= 10_000; minor++)
+        expect(
+          majorToMinor(minorToMajorString(minor, currency), currency),
+        ).toBe(minor);
+  });
+});
+
 describe("the default currency", () => {
   afterEach(() => vi.restoreAllMocks());
   it("keeps a given currency without logging", () => {
@@ -56,5 +111,37 @@ describe("the default currency", () => {
     expect(currencyOr(undefined)).toBe(DEFAULT_CURRENCY);
     expect(currencyOr(null)).toBe("USD");
     expect(warn.mock.calls.length).toBeLessThanOrEqual(1);
+  });
+});
+
+describe("typed prices with trailing zeros", () => {
+  it.each([
+    ["0.350", "USD", 35],
+    ["0.3500", "CAD", 35],
+    ["1.500", "USD", 150],
+    ["2.000", "EUR", 200],
+    ["0.350", "KWD", 350],
+    ["12.0", "JPY", 12],
+    ["12.00", "JPY", 12],
+  ])("%s in %s is %i minor units", (text, currency, minor) => {
+    expect(majorToMinor(text, currency)).toBe(minor);
+  });
+
+  it("still refuses a non-zero digit past the currency's decimals", () => {
+    expect(majorToMinor("0.351", "USD")).toBeNull();
+    expect(majorToMinor("0.3501", "USD")).toBeNull();
+    expect(majorToMinor("12.5", "JPY")).toBeNull();
+    expect(majorToMinor("0.3505", "KWD")).toBeNull();
+    expect(majorToMinor(".", "USD")).toBeNull();
+  });
+});
+
+describe("the price field's starting text", () => {
+  it("is the stored tariff in its own currency, else 35 minor units", () => {
+    expect(startingPrice(40, "CAD")).toBe("0.40");
+    expect(startingPrice(0, "USD")).toBe("0.00");
+    expect(startingPrice(350, "KWD")).toBe("0.350");
+    expect(startingPrice(undefined, "USD")).toBe("0.35");
+    expect(majorToMinor(startingPrice(40, "CAD"), "CAD")).toBe(40);
   });
 });

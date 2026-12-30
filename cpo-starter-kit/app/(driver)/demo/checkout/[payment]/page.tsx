@@ -1,5 +1,6 @@
 import { notFound } from "next/navigation";
 import { formatMinor } from "@/lib/money";
+import { payHeading } from "@/lib/pay-heading";
 import { getCheckout } from "@/lib/server/checkout";
 import { config, isDemo } from "@/lib/server/env";
 import { demoPayment } from "@/lib/server/ivora/demo";
@@ -29,7 +30,7 @@ export default async function Page({
         Demo checkout: this page stands in for Stripe Checkout. No card is
         needed and nothing is charged.
       </p>
-      <h1 id="pay-heading">Pay {config.operatorName}</h1>
+      <h1 id="pay-heading">{payHeading(config.driverName)}</h1>
       <p>
         Card hold: <strong>{hold}</strong>. You pay for your session; the rest
         is released.

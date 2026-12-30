@@ -11,6 +11,7 @@ import { minorDigits } from "@/lib/payments/money";
 export type PushKind =
   | "charging_done"
   | "start_failed"
+  | "start_not_sent"
   | "start_not_supported"
   | "start_no_answer"
   | "stop_failed"
@@ -27,6 +28,10 @@ const EN: Texts = {
   start_failed: {
     title: "Charging didn't start",
     body: "The charger couldn't start. Nothing was charged.",
+  },
+  start_not_sent: {
+    title: "Charging didn't start",
+    body: "The start was not sent to the charger. Nothing was charged; try again.",
   },
   start_not_supported: {
     title: "Charging didn't start",

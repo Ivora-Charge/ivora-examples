@@ -20,6 +20,8 @@ import {
   isStaffSession,
   type LiveDeps,
 } from "../live/service";
+import type { StationSiteStore } from "../hosts/station-sites";
+import { narrow, observeStationSince, type SiteScope } from "../scope";
 import type { Staff } from "../team/types";
 import { addChargerInput, connectorNumber, editChargerInput } from "./input";
 import { generatePassword } from "./password";
@@ -47,6 +49,8 @@ export interface ChargerDeps {
   ivora: IvoraClient;
   /** The Live view's store and client: the operator's staff token lives there. */
   live: LiveDeps;
+  /** Where each charger's site is recorded, for host users' history (optional). */
+  stationSites?: StationSiteStore;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -154,11 +158,53 @@ export const PROJECT_URLS_DISABLED = "project_urls_disabled";
 
 /** Shown when the kit had to register a new charger by name. */
 export const LEGACY_ADDRESS_NOTICE =
-  "Project addresses are turned off for this Ivora project, so Ivora registered the charger on the legacy address under its name. On that address the charger must send the username as well as the password. Once project addresses are on, a charger that has never connected can move to the project address (see the README).";
+  "Project addresses are turned off for this Ivora project, so Ivora registered the charger on the legacy address under its name. On that address the charger must send the username as well as the password. Once project addresses are on, use “Move to the project address” on the charger page before the charger first connects.";
 
-/** Shown when the kit adopted a station an earlier version registered by name. */
+/**
+ * Shown when the kit adopted a station an earlier version registered by name that
+ * has never connected: the charger page offers the move.
+ */
 export const ADOPTED_LEGACY_NOTICE =
-  "An earlier version of the kit had already registered this charger by name, so it is on the legacy address. On that address the charger must send the username as well as the password. A charger that has never connected can move to the project address (see the README).";
+  "An earlier version of the kit had already registered this charger by name, so it is on the legacy address. On that address the charger must send the username as well as the password. Before the charger first connects, use “Move to the project address” on the charger page.";
+
+/** Shown when the adopted by-name station has already connected: no move. */
+export const ADOPTED_LEGACY_CONNECTED_NOTICE =
+  "An earlier version of the kit had already registered this charger by name, so it is on the legacy address, where the charger must send the username as well as the password. It has already connected, so it stays on that address. To use the project address, remove it and add it again.";
+
+/** Shown when a move to the project address is refused because they are off. */
+const PROJECT_ADDRESSES_OFF =
+  "Project addresses are turned off for this Ivora project, so the charger stays on the legacy address. Ask Ivora to turn them on, then try again.";
+
+/** Shown when a move is asked for after the charger's first connection. */
+const MOVE_AFTER_CONNECT =
+  "This charger has already connected, so it stays on its current address. To use the project address, remove it and add it again.";
+
+/**
+ * The charger has never sent Ivora an OCPP message: no connection now, no protocol,
+ * no last message and no boot values. Only then can its identity still change.
+ */
+export function neverConnected(s: Station): boolean {
+  return !s.online && !s.protocol && !s.last_seen && !s.vendor && !s.model;
+}
+
+/**
+ * Offered for a station registered by name (the legacy address, which needs the
+ * username) that has never connected. After the first connection Ivora refuses it.
+ */
+export function canMoveToProjectAddress(s: Station | null): boolean {
+  return Boolean(s && !s.charger_id && neverConnected(s));
+}
+
+/**
+ * The notice for a station the kit adopted instead of creating: none on the project
+ * address; on the legacy address, the move while it has never connected.
+ */
+function adoptedNotice(s: Station): string | null {
+  if (s.charger_id) return null;
+  return canMoveToProjectAddress(s)
+    ? ADOPTED_LEGACY_NOTICE
+    : ADOPTED_LEGACY_CONNECTED_NOTICE;
+}
 
 /** The charger's identity as the kit's record keeps it (3 to 36 characters). */
 const RECORD_NAME = /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,35}$/;
@@ -201,6 +247,10 @@ export interface ChargerView {
    */
   connectionBaseUrl: string | null;
   username: string | null;
+  /** Its station exists and was registered by name, so it must send the username. */
+  registeredByName: boolean;
+  /** Registered by name and never connected: it can move to the project address. */
+  canMoveToProjectAddress: boolean;
   passwordSet: boolean;
   connectors: ConnectorView[];
   connectionTest: ConnectionTest | null;
@@ -259,6 +309,8 @@ function view(
     connectionUrl: s?.connection_url ?? r?.connectionUrl ?? null,
     connectionBaseUrl: s?.connection_base_url ?? null,
     username: s?.username ?? (s ? stationName(s) : (r?.name ?? null)),
+    registeredByName: Boolean(s && !s.charger_id),
+    canMoveToProjectAddress: !missing && canMoveToProjectAddress(s),
     passwordSet: Boolean(r?.passwordSetAt),
     connectors,
     connectionTest: r?.connectionTest ?? null,
@@ -272,9 +324,12 @@ function view(
  * hidden (Ivora keeps a station with charging history).
  */
 export async function loadChargers(
-  d: ChargerDeps,
+  deps: ChargerDeps,
   staff: Staff,
+  o: { filter?: SiteScope | null } = {},
 ): Promise<ChargersResult> {
+  // A host user sees only their host's sites (strictly); operator staff may filter.
+  const { d, scope } = narrow(deps, staff, o.filter ?? null);
   let stations, locations, records;
   try {
     [stations, locations, records] = await Promise.all([
@@ -287,8 +342,18 @@ export async function loadChargers(
     logIvora("chargers list", e);
     return { ok: false, error: describeError(e) };
   }
+  // Records where the chargers are now, so a move between sites is known soon after it
+  // happens (a host user's history starts there). Changes nothing this page shows.
+  await observeStationSince(d, staff, stations.data);
   const sites = new Map(locations.data.map((l) => [l.id, l.name]));
-  const active = records.filter((r) => !r.removedAt);
+  const listed = new Set(stations.data.map((s) => s.id));
+  // In a scope, only the records of its chargers (and of chargers still being added
+  // at its sites): a record whose station is outside it is not "missing", just not
+  // this view's.
+  const inView = (r: ChargerRecord) =>
+    !scope ||
+    (r.stationId ? listed.has(r.stationId) : scope.allows(r.locationId));
+  const active = records.filter((r) => !r.removedAt && inView(r));
   const byStation = new Map(
     active.filter((r) => r.stationId).map((r) => [r.stationId!, r]),
   );
@@ -419,9 +484,10 @@ export interface AddResult {
  *
  * The charger_id create has its own key suffix ("create-cid"): a record left pending
  * by an earlier version of the kit used "create" with a name body, and Ivora refuses a
- * key reused with another body. If that earlier create did go through, Ivora answers
- * external_reference_taken and the kit adopts that station instead of making another.
- * Whether the station is on the legacy address is read from the station itself.
+ * key reused with another body. On a retry the kit first looks for a station an
+ * earlier attempt made; if a create still answers external_reference_taken, it adopts
+ * that station instead of making another. Whether the station is on the legacy
+ * address is read from the station itself.
  */
 async function registerStation(
   d: ChargerDeps,
@@ -431,54 +497,58 @@ async function registerStation(
   if (retry) {
     // An earlier attempt (perhaps by an earlier version of the kit, by name under
     // another key) may have made the station: look before using the new key.
-    const earlier = await findEarlierStation(d, r);
-    if (earlier)
-      return {
-        station: earlier,
-        notice: earlier.charger_id ? null : ADOPTED_LEGACY_NOTICE,
-      };
+    let earlier: Station | null;
+    try {
+      earlier = await findEarlierStation(d, r);
+    } catch (e) {
+      if (!(e instanceof IvoraError)) throw e;
+      // A failed lookup says nothing about the station: never drop the record.
+      logIvora("charger lookup before create", e);
+      throw new ChargerError(
+        "unconfirmed",
+        `${describeError(e)} The kit could not check whether an earlier attempt already registered this charger, so it stays unfinished. Try “Finish adding” again in a minute.`,
+      );
+    }
+    if (earlier) return { station: earlier, notice: adoptedNotice(earlier) };
   }
   const base = {
     location_id: r.locationId,
     connectors: r.connectors,
     external_reference: chargerReference(r.id),
   };
-  // Whether it is on the legacy address is read from the station Ivora returns.
-  const done = (station: Station, legacyNotice: string) => ({
-    station,
-    notice: station.charger_id ? null : legacyNotice,
-  });
   try {
-    return done(
-      await createOrAdopt(
-        d,
-        { ...base, charger_id: r.name },
-        idempotencyKey("charger", r.id, "create-cid"),
-      ),
-      ADOPTED_LEGACY_NOTICE,
+    const station = await createOrAdopt(
+      d,
+      { ...base, charger_id: r.name },
+      idempotencyKey("charger", r.id, "create-cid"),
     );
+    // A station adopted here may be an earlier by-name one.
+    return { station, notice: adoptedNotice(station) };
   } catch (e) {
     if (!(e instanceof IvoraError && e.code === PROJECT_URLS_DISABLED)) throw e;
     logIvora("charger create with charger_id", e);
   }
-  return done(
-    await createOrAdopt(
-      d,
-      { ...base, name: r.name },
-      idempotencyKey("charger", r.id, "create-by-name"),
-    ),
-    LEGACY_ADDRESS_NOTICE,
+  const station = await createOrAdopt(
+    d,
+    { ...base, name: r.name },
+    idempotencyKey("charger", r.id, "create-by-name"),
   );
+  return {
+    station,
+    notice: station.charger_id ? null : LEGACY_ADDRESS_NOTICE,
+  };
 }
 
 /**
  * The station an earlier create for this record made, if Ivora has one: first by our
- * external_reference, then by the record's name (an earlier by-name create), then by
- * its charger_id (an earlier charger_id create, named p<project id>-<charger_id>).
- * Ivora can commit a create whose reference it never recorded (503 outcome_unknown),
- * so the last two find what the first cannot. A station found by name or charger_id
- * is adopted only if it is this record's: our external_reference, or no reference at
- * all and at this record's location.
+ * external_reference, then by the record's name as a charger_id (an earlier
+ * charger_id create, named p<project id>-<charger_id>), then by the record's name as
+ * Ivora's name (an earlier by-name create). Ivora can commit a create whose reference
+ * it never recorded (503 outcome_unknown), so the last two find what the first
+ * cannot; charger_id comes before name so a committed project-address station wins
+ * over an old unreferenced legacy one at the same site. A station found by charger_id
+ * or name is adopted only if it is this record's: our external_reference, or no
+ * reference at all and at this record's location.
  */
 export async function findEarlierStation(
   d: ChargerDeps,
@@ -496,20 +566,22 @@ export async function findEarlierStation(
       (s.external_reference === ref ||
         (!s.external_reference && s.location_id === r.locationId)),
     );
-  const [byName] = await d.ivora.listStations({ name: r.name, limit: 1 });
-  if (byName?.name === r.name && ours(byName)) return byName;
   const [byChargerId] = await d.ivora.listStations({
     charger_id: r.name,
     limit: 1,
   });
   if (byChargerId?.charger_id === r.name && ours(byChargerId))
     return byChargerId;
+  const [byName] = await d.ivora.listStations({ name: r.name, limit: 1 });
+  if (byName?.name === r.name && !byName.charger_id && ours(byName))
+    return byName;
   return null;
 }
 
 /**
  * Creates the station, or adopts the one Ivora already has under our
- * external_reference (409 external_reference_taken with details.resource_id).
+ * external_reference (409 external_reference_taken with details.resource_id), after
+ * reading it back and checking its reference. Never a second station.
  */
 async function createOrAdopt(
   d: ChargerDeps,
@@ -519,14 +591,17 @@ async function createOrAdopt(
   try {
     return await d.ivora.createStation(input, key);
   } catch (e) {
-    const id = e instanceof IvoraError ? e.details?.resource_id : undefined;
     if (!(e instanceof IvoraError && e.code === "external_reference_taken"))
       throw e;
-    const stationId = typeof id === "string" ? Number(id) : id;
-    if (typeof stationId !== "number" || !Number.isInteger(stationId)) throw e;
+    const id = e.details?.resource_id;
+    const stationId =
+      typeof id === "string" && /^\d{1,15}$/.test(id) ? Number(id) : id;
+    if (typeof stationId !== "number" || !Number.isSafeInteger(stationId))
+      throw e;
     logIvora("charger create (adopting the existing station)", e);
-    const station = await d.ivora.getStation(stationId);
-    if (station.external_reference !== input.external_reference) throw e;
+    // If the read fails, the original answer stands: it never drops the record.
+    const station = await d.ivora.getStation(stationId).catch(() => null);
+    if (station?.external_reference !== input.external_reference) throw e;
     return station;
   }
 }
@@ -719,6 +794,69 @@ export async function resetPassword(
   const password = await setPassword(d, actor, r);
   const s = await d.ivora.getStation(r.stationId).catch(() => null);
   return { charger: r, password, ...connectionOf(s, r), notice: null };
+}
+
+/**
+ * Moves a charger registered by name to the project address: `PATCH` with charger_id
+ * (its current name), which only works while the charger has never connected. The
+ * password set earlier moves with it. Refused here, before any call, once the charger
+ * has connected; Ivora checks the same rule again (409 station_connected).
+ */
+export async function moveToProjectAddress(
+  d: ChargerDeps,
+  actor: Staff,
+  key: string,
+): Promise<AddResult> {
+  const r = await ensureRecord(d, actor, key);
+  if (!r.stationId)
+    throw new ChargerError("not_ready", "Finish adding the charger first.");
+  const s = await d.ivora.getStation(r.stationId);
+  if (s.charger_id)
+    throw new ChargerError(
+      "invalid",
+      "This charger is already on the project address.",
+    );
+  if (!neverConnected(s))
+    throw new ChargerError("not_ready", MOVE_AFTER_CONNECT);
+  const moveError = (code: string, e: unknown) =>
+    code === PROJECT_URLS_DISABLED
+      ? new ChargerError("not_ready", PROJECT_ADDRESSES_OFF)
+      : code === "station_connected"
+        ? new ChargerError("not_ready", MOVE_AFTER_CONNECT)
+        : e;
+  const n = await d.store.nextSeq(actor, r.id, "edit");
+  let op: Operation;
+  try {
+    op = await settle(
+      d,
+      await d.ivora.updateStation(
+        r.stationId,
+        { charger_id: s.name },
+        idempotencyKey("charger", r.id, `address-${n}`),
+      ),
+    );
+  } catch (e) {
+    logIvora("charger move to project address", e);
+    throw e instanceof IvoraError ? moveError(e.code, e) : e;
+  }
+  if (op.status === "rejected") {
+    const { code, message } = rejection(op);
+    throw moveError(code, new IvoraError(409, code, message));
+  }
+  if (op.status !== "succeeded")
+    throw new ChargerError(
+      "unconfirmed",
+      "Ivora has not confirmed the move yet. Open the charger again in a minute to see its address.",
+    );
+  const after = await d.ivora.getStation(r.stationId).catch(() => null);
+  if (after?.connection_url)
+    await d.store.update(actor, r.id, { connectionUrl: after.connection_url });
+  return {
+    charger: await record(d, actor, r.id),
+    password: null,
+    ...connectionOf(after, r),
+    notice: null,
+  };
 }
 
 // ---- Tests ----
@@ -1017,6 +1155,12 @@ export async function editCharger(
       const { code, message } = rejection(op);
       throw new IvoraError(409, code, message);
     }
+    // Once Ivora confirms the move, the charger is at its new site: a host user there
+    // starts here. Unconfirmed, the next read of the station list records it.
+    if (op.status === "succeeded")
+      await observeStationSince(d, actor, [
+        { id: r.stationId, location_id: input.locationId },
+      ]);
   }
   await d.store.update(actor, r.id, {
     label: input.label,

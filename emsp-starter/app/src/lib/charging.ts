@@ -16,6 +16,18 @@ export type CommandStatus =
   | "timed_out"
   | "hold_failed";
 
+/** The server's codes for a refused hold; an unknown (newer) code reads as the card's. */
+export type HoldCode =
+  | "paused"
+  | "not_set_up"
+  | "no_card"
+  | "account_blocked"
+  | "currency"
+  | "error"
+  | "authentication_required"
+  | "expired_card"
+  | "card_declined";
+
 export type CommandView = {
   id: string;
   type: "START_SESSION" | "STOP_SESSION";
@@ -27,6 +39,17 @@ export type CommandView = {
   result: string | null;
   /** The server's words, in English; the app shows its own (startProblem). */
   message: string;
+  /**
+   * Why a start's payment hold was refused (status hold_failed), as the server's stable
+   * code. Absent from an older server and null when there is none: the app then says
+   * the card was not approved.
+   */
+  holdCode?: HoldCode | null;
+  /**
+   * Whether the request left the server. `not_sent`: nothing went out, so the charger
+   * never heard of it. Absent from an older server: the app then keeps its usual words.
+   */
+  delivery?: "not_sent" | "waiting" | "answered" | "uncertain";
   peerMessage: string | null;
   /** Other ways to start at a charger that refuses app starts. */
   alternatives: "RFID"[];
@@ -37,9 +60,16 @@ export type CommandView = {
 
 /**
  * Why we stopped a session: `hold_increment_declined` when the card did not approve a
- * higher hold (never a charger fault), `other`, or null when we did not stop it.
+ * higher hold (never a charger fault); for a guest, `hold_limit_reached` (the cost came
+ * near the hold) or `session_limit_reached` (the session limit); `other`; or null when
+ * we did not stop it.
  */
-export type StopCode = "hold_increment_declined" | "other" | null;
+export type StopCode =
+  | "hold_increment_declined"
+  | "hold_limit_reached"
+  | "session_limit_reached"
+  | "other"
+  | null;
 
 export type PaymentStatus =
   "pending" | "held" | "failed" | "captured" | "released" | "expired";
@@ -106,6 +136,16 @@ export type CardSetup = {
   setupIntentClientSecret: string | null;
   ephemeralKeySecret: string | null;
   publishableKey: string | null;
+};
+
+/** Stripe's hosted page that adds a card on the web (`url`); none in demo mode. */
+export type CardCheckout = { mode: "demo" | "live"; url: string | null };
+
+/** Back from Stripe's page: whether the card is saved, and which card pays. */
+export type CardCheckoutResult = {
+  state: "saved" | "open" | "expired";
+  card: Card | null;
+  defaultPaymentMethodId: string | null;
 };
 
 export type Quote = {
@@ -214,15 +254,48 @@ export function phaseOf(
  * English only. A refused card is never told as a charger fault, nor the other way.
  */
 export type StartProblem =
-  "card" | "notSupported" | "occupied" | "inoperative" | "timedOut" | "failed";
+  | "card"
+  | "cardAuth"
+  | "cardExpired"
+  | "paused"
+  | "notSetUp"
+  | "noCard"
+  | "blocked"
+  | "currency"
+  | "payError"
+  | "notSupported"
+  | "occupied"
+  | "inoperative"
+  | "timedOut"
+  | "notSent"
+  | "failed";
+
+/**
+ * Only a real refusal by the card network says the card was not approved; every other
+ * hold code was refused before the card was tried. No code, or one this app does not
+ * know, keeps the card wording.
+ */
+const HOLD_PROBLEM: Record<HoldCode, StartProblem> = {
+  paused: "paused",
+  not_set_up: "notSetUp",
+  no_card: "noCard",
+  account_blocked: "blocked",
+  currency: "currency",
+  error: "payError",
+  authentication_required: "cardAuth",
+  expired_card: "cardExpired",
+  card_declined: "card",
+};
 
 export function startProblem(c: CommandView): StartProblem | null {
   if (c.pending || c.status === "succeeded") return null;
-  if (c.status === "hold_failed") return "card";
+  if (c.status === "hold_failed")
+    return (c.holdCode && HOLD_PROBLEM[c.holdCode]) || "card";
   if (c.status === "not_supported") return "notSupported";
   if (c.status === "timed_out" || c.result === "TIMEOUT") return "timedOut";
   if (c.result === "EVSE_OCCUPIED") return "occupied";
   if (c.result === "EVSE_INOPERATIVE") return "inoperative";
+  if (c.status === "failed" && c.delivery === "not_sent") return "notSent";
   return "failed";
 }
 

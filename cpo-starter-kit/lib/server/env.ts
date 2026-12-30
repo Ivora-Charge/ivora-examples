@@ -1,5 +1,8 @@
 import "server-only";
 
+import { brand } from "@/brand/brand";
+import { MODULE_DEFS, parseModuleFlag, type EnvDefaults } from "../modules";
+
 export const DEFAULT_API_BASE_URL = "https://api.ivoracharge.com";
 export const DEFAULT_DASHBOARD_URL = "https://platform.ivoracharge.com";
 
@@ -19,13 +22,96 @@ function credential(name: string): string {
   return v && v.toLowerCase() !== "demo" ? v : "";
 }
 
+/**
+ * The one rule for an on/off variable: true, 1, yes or on (any case, trimmed) is on;
+ * anything else, including empty, is off. Every template parses DEMO_MODE this way.
+ */
+export function isFlagOn(raw: string | undefined): boolean {
+  const v = raw?.trim().toLowerCase();
+  return v === "true" || v === "1" || v === "yes" || v === "on";
+}
+
+let warnedLegacyApiUrl = false;
+
+/**
+ * The Ivora API origin: IVORA_API_URL. The old name IVORA_API_BASE_URL still works
+ * for one release and logs a warning once.
+ */
+function apiUrl(): string | undefined {
+  const current = env("IVORA_API_URL");
+  if (current) return current;
+  const old = env("IVORA_API_BASE_URL");
+  if (old && !warnedLegacyApiUrl) {
+    warnedLegacyApiUrl = true;
+    console.warn(
+      "IVORA_API_BASE_URL is deprecated and will be removed in the next release: rename it to IVORA_API_URL.",
+    );
+  }
+  return old;
+}
+
+/**
+ * What drivers read when there is no usable business name: fits both "Please contact
+ * the site operator." and "You pay the site operator by card". Capitalise it at the
+ * start of a sentence or on its own (see `sentenceName`).
+ */
+export const DRIVER_FALLBACK_NAME = "the site operator";
+
+/** The staff header's stand-in when OPERATOR_NAME is unset. Never a business name. */
+export const OPERATOR_PLACEHOLDER = "Your charging network";
+
+/**
+ * The brand name the kit ships with (brand/brand.ts before an operator renames it).
+ * A literal on purpose: an operator who renames the brand to their own business
+ * ("Harbour Charging") may use that same name as who drivers pay.
+ */
+export const SHIPPED_BRAND_NAME = "Ampleaf";
+
+/** The names the kit ships with, which never count as a business name. */
+const SHIPPED_NAMES = [SHIPPED_BRAND_NAME, OPERATOR_PLACEHOLDER].map((n) =>
+  n.toLowerCase(),
+);
+
+/**
+ * Whether a name can be shown to drivers as who they pay: not blank, and not one of
+ * the names the kit ships with (the template brand "Ampleaf" or the staff placeholder),
+ * trimmed and compared case-insensitively. Never compared with the current brand.name:
+ * a rebranded kit's own name is a real business name.
+ */
+export function isUsableDriverName(
+  name: string | null | undefined,
+): name is string {
+  const n = name?.trim().toLowerCase();
+  return Boolean(n) && !SHIPPED_NAMES.includes(n!);
+}
+
+/**
+ * The live driver-facing name: the operator's saved company name (profile name, then
+ * the operator's own name), then OPERATOR_NAME; the first usable one, trimmed. Null
+ * when none is: live card payments are then refused and the setup checklist says so.
+ */
+export function liveDriverName(
+  ...saved: (string | null | undefined)[]
+): string | null {
+  for (const n of [...saved, env("OPERATOR_NAME")])
+    if (isUsableDriverName(n)) return n.trim();
+  return null;
+}
+
+/**
+ * A driver-facing name at the start of a sentence, on a header or on a sticker: only
+ * the neutral fallback is capitalised. A real name stays as typed ("bp pulse").
+ */
+export function sentenceName(name: string): string {
+  return name === DRIVER_FALLBACK_NAME
+    ? name.charAt(0).toUpperCase() + name.slice(1)
+    : name;
+}
+
 /** Server-side settings. Read on every call so tests and restarts see the current env. */
 export const config = {
   get apiBaseUrl() {
-    return (env("IVORA_API_BASE_URL") ?? DEFAULT_API_BASE_URL).replace(
-      /\/+$/,
-      "",
-    );
+    return (apiUrl() ?? DEFAULT_API_BASE_URL).replace(/\/+$/, "");
   },
   get apiKey() {
     return credential("IVORA_API_KEY");
@@ -35,7 +121,18 @@ export const config = {
   },
   /** Shown in the header and page titles. */
   get operatorName() {
-    return env("OPERATOR_NAME") ?? "Your charging network";
+    return env("OPERATOR_NAME") ?? OPERATOR_PLACEHOLDER;
+  },
+  /**
+   * The name drivers see when no charger is known (a sticker code that isn't found, a
+   * session page): in demo mode OPERATOR_NAME, else the kit's brand name; in live mode
+   * a usable OPERATOR_NAME only (never the template brand or the placeholder). Else
+   * the neutral DRIVER_FALLBACK_NAME. A known charger uses its operator's saved name
+   * (`liveDriverName`).
+   */
+  get driverName() {
+    if (!isDemo()) return liveDriverName() ?? DRIVER_FALLBACK_NAME;
+    return env("OPERATOR_NAME") ?? (brand.name.trim() || DRIVER_FALLBACK_NAME);
   },
   /**
    * Your Ivora dashboard, where Stripe is connected (API keys can't create Stripe
@@ -116,12 +213,28 @@ export const config = {
     return env("CRON_SECRET") ?? "";
   },
   /**
-   * The optional fleet and RFID cards module (Cards), off by default: on with
-   * FLEET_MODULE=1 (or true). Demo mode honours it too.
+   * The module switches' starting state from MODULE_* (see docs/modules.md): `on`,
+   * `off` or null (no default, so the built-in default, off, applies). A stored switch
+   * on the Modules page overrides it. FLEET_MODULE stays an alias of MODULE_FLEET;
+   * MODULE_FLEET wins when it holds a value. `warnings` names each variable with a
+   * value that is neither on nor off (never the value itself).
    */
-  get fleetModule() {
-    const v = env("FLEET_MODULE")?.toLowerCase();
-    return v === "1" || v === "true";
+  get moduleDefaults(): { defaults: EnvDefaults; warnings: string[] } {
+    const defaults: EnvDefaults = {};
+    const warnings: string[] = [];
+    for (const def of MODULE_DEFS) {
+      const names =
+        def.key === "fleet" ? [def.envVar, "FLEET_MODULE"] : [def.envVar];
+      for (const name of names) {
+        const { value, invalid } = parseModuleFlag(env(name));
+        if (invalid)
+          warnings.push(
+            `${name} is not on or off, so it is ignored (the built-in default, off, applies).`,
+          );
+        if (value && !defaults[def.key]) defaults[def.key] = value;
+      }
+    }
+    return { defaults, warnings };
   },
   /** One-time secret that unlocks the setup screen for the first owner. */
   get setupSecret() {
@@ -161,12 +274,11 @@ export function supabaseConfigured(): boolean {
 }
 
 /**
- * Demo mode: forced with DEMO_MODE=true (or 1), and on whenever live credentials are
- * missing. Live mode needs both Ivora and Supabase, so live charger data is never
- * served without staff sign-in.
+ * Demo mode: forced with DEMO_MODE set to true, 1, yes or on (any case; see
+ * isFlagOn), and on whenever live credentials are missing. Live mode needs both
+ * Ivora and Supabase, so live charger data is never served without staff sign-in.
  */
 export function isDemo(): boolean {
-  const forced = env("DEMO_MODE")?.toLowerCase();
-  if (forced === "true" || forced === "1") return true;
+  if (isFlagOn(env("DEMO_MODE"))) return true;
   return !(config.apiKey && config.tenantId && supabaseConfigured());
 }

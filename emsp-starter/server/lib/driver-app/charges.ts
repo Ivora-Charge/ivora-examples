@@ -1,12 +1,14 @@
 import "server-only";
 import type { Command } from "@/lib/commands/store";
+import { HOLD_LIMIT_REASON, SESSION_LIMIT_REASON } from "@/lib/guests/reasons";
 import { locationAppId } from "@/lib/locations/search";
 import type { LocationStore } from "@/lib/locations/store";
 import type { Cdr } from "@/lib/ocpi/session-objects";
 import { cdrAmount } from "@/lib/payments/money";
 import type { PaymentDeps } from "@/lib/payments/registry";
 import { INCREMENT_DECLINED_REASON } from "@/lib/payments/settle";
-import type { Payment } from "@/lib/payments/store";
+import { underReviewForDriver, type Payment } from "@/lib/payments/store";
+import { OPEN_SESSION_STATUSES } from "@/lib/sessions/statuses";
 import { isDemo } from "@/lib/server/demo";
 import type {
   SessionStore,
@@ -26,14 +28,22 @@ import type {
  * `hold_increment_declined` (the card did not allow a higher hold; never a charger
  * fault), `other`, or null when we did not stop it.
  */
-export type StopCode = "hold_increment_declined" | "other" | null;
+export type StopCode =
+  | "hold_increment_declined"
+  /** A guest's charge: stopped near its hold, or at its session limit. */
+  | "hold_limit_reached"
+  | "session_limit_reached"
+  | "other"
+  | null;
 
 export const stopCodeOf = (reason: string | null | undefined): StopCode =>
   !reason
     ? null
     : reason === INCREMENT_DECLINED_REASON
       ? "hold_increment_declined"
-      : "other";
+      : reason === HOLD_LIMIT_REASON || reason === SESSION_LIMIT_REASON
+        ? reason
+        : "other";
 
 /** The CPO session a start is linked to: the one the Sessions module linked to it. */
 export async function sessionOfStart(
@@ -62,8 +72,7 @@ export type SessionView = {
 
 export function sessionView(s: StoredSession): SessionView {
   const open =
-    ["ACTIVE", "PENDING", "RESERVATION"].includes(s.session.status) &&
-    !s.completedAt;
+    OPEN_SESSION_STATUSES.includes(s.session.status) && !s.completedAt;
   const total = s.session.total_cost;
   const cost = total ? cdrAmount(total, s.session.currency) : null;
   return {
@@ -194,7 +203,7 @@ export function receiptView(
     refunded: p.refundedAmount,
     paymentStatus: p.status,
     shortfall: p.shortfallAmount,
-    underReview: p.review !== null && !p.reviewedAt,
+    underReview: underReviewForDriver(p),
     stopReason: p.stopReason,
     stopCode: stopCodeOf(p.stopReason),
     demo: isDemo(),

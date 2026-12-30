@@ -116,9 +116,13 @@ function line(
       r.cdrCostInclVatE4 === null ? null : e4ToDecimal(r.cdrCostInclVatE4),
     cdrCostExclVat: e4ToDecimal(r.cdrCostExclVatE4),
     cdrsPaid: r.cdrsPaid,
-    captured: money(r.capturedAmount),
-    refunded: money(r.refundedAmount),
-    net: money(r.capturedAmount - r.refundedAmount),
+    // What was taken from cards: the captures and the second charges of Charge the
+    // rest (the CSV has the second charges in columns of their own).
+    captured: money(r.capturedAmount + r.restAmount),
+    refunded: money(r.refundedAmount + r.restRefundedAmount),
+    net: money(
+      r.capturedAmount + r.restAmount - r.refundedAmount - r.restRefundedAmount,
+    ),
     mismatches: mismatchesOf(r),
     problems: problems
       .filter(([, count]) => count > 0)

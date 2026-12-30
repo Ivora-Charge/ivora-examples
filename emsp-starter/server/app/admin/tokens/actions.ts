@@ -2,6 +2,9 @@
 
 import { accountStore } from "@/lib/accounts/registry";
 import type { Driver } from "@/lib/accounts/store";
+import { commandStore } from "@/lib/commands/registry";
+import { guestStore } from "@/lib/guests/registry";
+import { guestPushTargets } from "@/lib/guests/token";
 import { peerStore } from "@/lib/ocpi/registry";
 import { asAdmin as gate, field } from "@/lib/server/admin-action";
 import { isDemo } from "@/lib/server/demo";
@@ -41,7 +44,8 @@ export type TokenSummary = {
 /** A driver's account as the admin web shows it: no card details, no Stripe IDs. */
 export type DriverSummary = {
   id: string;
-  email: string;
+  /** Null for an admin-secret session: emails go to an admin signed in by email. */
+  email: string | null;
   status: Driver["status"];
   hasCard: boolean;
   createdAt: string;
@@ -57,9 +61,9 @@ export type TokenActionState = {
   driver?: DriverSummary;
 };
 
-const driverSummary = (d: Driver): DriverSummary => ({
+const driverSummary = (d: Driver, actor: string): DriverSummary => ({
   id: d.id,
-  email: d.email,
+  email: actor === "admin:secret" ? null : d.email,
   status: d.status,
   hasCard: d.defaultPaymentMethodId !== null,
   createdAt: d.createdAt,
@@ -208,7 +212,13 @@ export async function retryPushesAction(
     if (isDemo())
       return { ok: true, message: "Demo mode: nothing is pushed to a CPO." };
     const d = deps();
-    const r = await retryPendingPushes(d);
+    const r = await retryPendingPushes({
+      ...d,
+      guestTargets: guestPushTargets({
+        guests: guestStore(),
+        commands: commandStore(),
+      }),
+    });
     const left = await d.tokens.countPendingPushes(1000);
     return {
       ok: true,
@@ -232,7 +242,9 @@ export async function driverAccountAction(
     if (!ref || ref.length > 64)
       return { ok: false, message: "Enter a driver reference." };
     const accounts = accountStore();
-    const held = await accounts.getDriver(ref);
+    // The exact reference: one that cannot be an account ID is "no account" too.
+    const [held] = (await accounts.listDrivers({ reference: ref, limit: 1 }))
+      .drivers;
     if (!held)
       return {
         ok: false,
@@ -257,7 +269,7 @@ export async function driverAccountAction(
           to === null
             ? "Driver found."
             : `The driver is already ${to === "active" ? "unblocked" : "blocked"}.`,
-        driver: driverSummary(held),
+        driver: driverSummary(held, actor),
       };
     const driver = await accounts.updateDriver(
       ref,
@@ -277,7 +289,7 @@ export async function driverAccountAction(
         to === "restricted"
           ? "Driver blocked: they may not charge until unblocked."
           : "Driver unblocked. Tokens blocked one by one stay blocked.",
-      driver: driverSummary(driver),
+      driver: driverSummary(driver, actor),
     };
   });
 }

@@ -68,6 +68,16 @@ export interface Backend {
       { chargerId: string; name?: never } | { name: string; chargerId?: never }
     ),
   ): Promise<StationAddress & { stationId: string }>;
+  /**
+   * Moves a station registered by name to the project address under chargerId, only
+   * before its first connection (409 station_connected afterwards). The password
+   * set earlier moves with it.
+   */
+  moveToProjectAddress(
+    stationId: string,
+    chargerId: string,
+    key: string,
+  ): Promise<StationAddress>;
   setPassword(stationId: string, password: string, key: string): Promise<void>;
   getStation(stationId: string): Promise<StationSnapshot>;
   startCharging(

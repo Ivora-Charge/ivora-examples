@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { config, isDemo } from "@/lib/server/env";
+import { isDemo, liveDriverName } from "@/lib/server/env";
 import { getTeam } from "@/lib/server/team";
 import { SetupForm } from "./form";
 
@@ -15,6 +15,16 @@ export default async function Page() {
             Demo mode: there is nothing to set up. In live mode this screen
             creates the first owner, once, with the setup secret from the
             deployment&apos;s environment variables.
+          </p>
+          <h2>Make it yours</h2>
+          <p>
+            Everything here is sample data: nothing is sent to Ivora, chargers,
+            payment providers or email. To go live, add your Ivora API key in
+            your deployment&apos;s environment variables (for example Vercel
+            Project Settings → Environment Variables, or <code>.env.local</code>{" "}
+            locally); the kit has no in-app key entry. Live mode also needs
+            Supabase. The README lists every variable. The placeholder brand
+            (name, logo, colours) is replaced in <code>brand/</code>.
           </p>
           <Link className="button" href="/team">
             See the demo team
@@ -48,7 +58,8 @@ export default async function Page() {
           deployment&apos;s environment variables. After this, everyone joins by
           invite.
         </p>
-        <SetupForm operatorName={config.operatorName} />
+        {/* A usable OPERATOR_NAME only: never the placeholder or the template brand. */}
+        <SetupForm operatorName={liveDriverName() ?? ""} />
       </section>
     </>
   );

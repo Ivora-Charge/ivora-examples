@@ -223,6 +223,10 @@ export function createDemoCheckoutStore(
       );
       return r ? view(r) : null;
     },
+    async getById(id) {
+      const r = (await cookie.load()).records.find((x) => x.id === id);
+      return r ? view(r) : null;
+    },
     async getByRequest(operatorId, requestId) {
       const r = (await cookie.load()).records.find(
         (x) => mine(x, operatorId) && x.requestId === requestId.toLowerCase(),
@@ -311,6 +315,11 @@ export function createDemoCheckoutStore(
         if (TERMINAL.has(r.phase)) r.settledAt ??= iso();
         return true;
       });
+    },
+    // Demo mode has no sweep and takes no payment: nothing to record.
+    async markSwept() {},
+    async lastSweptAt() {
+      return null;
     },
   };
 }

@@ -1,14 +1,18 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { brand as copy } from "../../brand/brand";
 import { describe } from "@/lib/status";
 import {
   currencyExponent,
   currencyOr,
   formatMinor,
+  majorToMinor,
+  minorToMajorString,
+  startingPrice,
   PRICE_CURRENCIES,
 } from "@/lib/money";
-import { quoteMinor } from "@/lib/tariff";
+import { MAX_MINOR_PER_KWH, quoteMinor } from "@/lib/tariff";
+import { formatDateTime } from "@/lib/dates";
 import {
   TEST_SESSION_LABEL,
   type Charger,
@@ -17,7 +21,13 @@ import {
   type Site,
 } from "@/lib/types";
 import { formatKwh } from "@/lib/units";
-import { PASSWORD_ONLY_LINE } from "@/lib/address";
+import { nextStep, type ErrorPath } from "@/lib/next-step";
+import { passwordGroups } from "@/lib/password-groups";
+import {
+  canMoveToProjectAddress,
+  MOVE_REASON,
+  PASSWORD_ONLY_LINE,
+} from "@/lib/address";
 
 const GENERIC_NOTES = `- Open the charger's installer app or web UI and find the OCPP / backend settings.
 - Set the protocol to OCPP 1.6J (JSON over WebSocket).
@@ -38,6 +48,10 @@ type Created = {
   passwordError?: ApiError;
   /** Set when Ivora registered the charger by name (project addresses off). */
   notice?: string;
+  /** An error from "Move to the project address". */
+  moveError?: ApiError;
+  /** Set by the wizard when the error came from "Set a new password". */
+  passwordErrorOnRotate?: boolean;
   qr: { url: string; password: string | null };
 };
 
@@ -69,22 +83,11 @@ async function api<T>(url: string, body?: unknown): Promise<T> {
   return json as T;
 }
 
-/** What the operator can do about an error, by kind (see docs/conventions.md). */
-function nextStep(e: ApiError): string {
-  if (e.error === "network_error")
-    return "Check your connection, then try again.";
-  if (/^(unauthorized|http_401|http_403)/.test(e.error))
-    return "Sign in again, then retry.";
-  if (/^(http_5|operator_password_missing|configuration)/.test(e.error))
-    return "This is not something you can fix on site. Tell the site operator and try again later.";
-  return "Check the value you entered, then try again.";
-}
-
-function ErrorNote({ e }: { e: ApiError }) {
+function ErrorNote({ e, path }: { e: ApiError; path?: ErrorPath }) {
   return (
     <p role="alert" className="error">
       <strong>{e.error}</strong>: {e.message}
-      {e.request_id && <> (request {e.request_id})</>} {nextStep(e)}{" "}
+      {e.request_id && <> (request {e.request_id})</>} {nextStep(e, path)}{" "}
       {e.docs && (
         <a href={e.docs} target="_blank" rel="noreferrer">
           Errors and statuses
@@ -193,15 +196,38 @@ export default function Wizard({
   const [configKey, setConfigKey] = useState<ConfigKey>("HeartbeatInterval");
   const [configValue, setConfigValue] = useState("300");
   const [configAnswer, setConfigAnswer] = useState<string>();
-  const [tariff, setTariff] = useState(35);
+  // The price as typed, in major units; unset until the installer edits it.
+  const [typedPrice, setTypedPrice] = useState<string>();
   // Chosen by the installer; until then the site's currency, else the default.
   const [pickedCurrency, setPickedCurrency] = useState<string>();
-  const currency = pickedCurrency ?? currencyOr(site?.currency);
+  // The price starts from the stored tariff, in the currency it was stored in.
+  const currency =
+    pickedCurrency ??
+    currencyOr(
+      charger?.tariffMinorPerKwh === undefined
+        ? site?.currency
+        : charger.tariffCurrency,
+    );
+  const decimals = currencyExponent(currency);
+  const price =
+    typedPrice ?? startingPrice(charger?.tariffMinorPerKwh, currency);
+  const parsed = majorToMinor(price, currency);
+  // Integer minor units, or null while the text is not a usable price.
+  const tariff = parsed !== null && parsed <= MAX_MINOR_PER_KWH ? parsed : null;
   const [, setTick] = useState(0);
+
+  // Bumped when an action starts and again when it ends, so a status poll that
+  // overlapped one is dropped: its answer predates the action's response and
+  // would put the old charger (price, test, config) back. A poll is also
+  // dropped when a newer poll has already been applied.
+  const actions = useRef(0);
+  const pollsSent = useRef(0);
+  const pollsApplied = useRef(0);
 
   const run = async (f: () => Promise<void>) => {
     setBusy(true);
     setError(undefined);
+    actions.current++;
     try {
       await f();
     } catch (e) {
@@ -211,6 +237,7 @@ export default function Wizard({
           : { error: "network_error", message: String(e) },
       );
     } finally {
+      actions.current++;
       setBusy(false);
     }
   };
@@ -251,9 +278,22 @@ export default function Wizard({
     if (!charger || (charger.state === "booted" && !testRunning)) return;
     const t = setInterval(() => {
       setTick((n) => n + 1);
+      const actionsAtStart = actions.current;
+      const mine = ++pollsSent.current;
+      const stale = () =>
+        actions.current !== actionsAtStart || mine < pollsApplied.current;
       api<Charger>(`/api/chargers/${charger.id}`)
-        .then(setCharger)
-        .catch((e) => e instanceof RequestError && setError(e.detail));
+        .then((c) => {
+          if (stale()) return;
+          pollsApplied.current = mine;
+          setCharger(c);
+        })
+        .catch((e) => {
+          if (!(e instanceof RequestError) || stale()) return;
+          // A failed answer is also the newest: an older ok poll must not land after it.
+          pollsApplied.current = mine;
+          setError(e.detail);
+        });
     }, 2000);
     return () => clearInterval(t);
   }, [charger?.id, charger?.state, testRunning]);
@@ -413,6 +453,7 @@ export default function Wizard({
           ) : (
             <Credentials
               created={created}
+              charger={charger}
               busy={busy}
               onHide={() =>
                 setCreated({
@@ -421,14 +462,47 @@ export default function Wizard({
                   qr: { ...created.qr, password: null },
                 })
               }
+              onMove={() =>
+                run(async () => {
+                  try {
+                    const c = await api<Created>(
+                      `/api/chargers/${created.charger.id}/address`,
+                      {},
+                    );
+                    // The password moved with it: keep showing it if still shown.
+                    setCreated({
+                      ...created,
+                      charger: c.charger,
+                      qr: { ...created.qr, url: c.qr.url },
+                      notice: undefined,
+                      moveError: undefined,
+                    });
+                    setCharger(c.charger);
+                  } catch (e) {
+                    if (!(e instanceof RequestError)) throw e;
+                    setCreated({ ...created, moveError: e.detail });
+                  }
+                })
+              }
               onRotate={() =>
                 run(async () => {
-                  const c = await api<Created>(
-                    `/api/chargers/${created.charger.id}/credentials`,
-                    {},
-                  );
-                  setCreated(c);
-                  setCharger(c.charger);
+                  try {
+                    const c = await api<Created>(
+                      `/api/chargers/${created.charger.id}/credentials`,
+                      {},
+                    );
+                    setCreated(c);
+                    setCharger(c.charger);
+                  } catch (e) {
+                    // Show a refused or unconfirmed change next to the password,
+                    // with the password path's next step.
+                    if (!(e instanceof RequestError)) throw e;
+                    setCreated({
+                      ...created,
+                      passwordError: e.detail,
+                      passwordErrorOnRotate: true,
+                    });
+                  }
                 })
               }
             />
@@ -690,6 +764,7 @@ export default function Wizard({
               className="row"
               onSubmit={(e) => {
                 e.preventDefault();
+                if (tariff === null) return;
                 run(async () =>
                   setCharger(
                     await api<Charger>(`/api/chargers/${charger.id}/tariff`, {
@@ -712,44 +787,54 @@ export default function Wizard({
                 </select>
               </label>
               <label>
-                Price per kWh ({currency} minor units)
+                Price per kWh ({currency})
                 <input
-                  type="number"
-                  min={0}
-                  max={10000}
-                  step={1}
-                  value={tariff}
-                  onChange={(e) =>
-                    setTariff(
-                      Math.max(0, Math.round(Number(e.target.value) || 0)),
-                    )
-                  }
+                  type="text"
+                  inputMode={decimals ? "decimal" : "numeric"}
+                  autoComplete="off"
+                  value={price}
+                  aria-invalid={tariff === null}
+                  aria-describedby="price-note"
+                  onChange={(e) => setTypedPrice(e.target.value)}
                 />
               </label>
-              <p className="muted">
-                {tariff} = {formatMinor(tariff, currency)} per kWh (1 {currency}{" "}
-                = {10 ** currencyExponent(currency)} minor units).
+              <p
+                id="price-note"
+                className={tariff === null ? "error" : "muted"}
+              >
+                {tariff === null
+                  ? `Enter a price from 0 to ${minorToMajorString(MAX_MINOR_PER_KWH, currency)} ${currency}, ${decimals ? `with up to ${decimals} decimals after a point` : "in whole units"}.`
+                  : `${formatMinor(tariff, currency)} per kWh`}
               </p>
-              <button type="submit" className="secondary" disabled={busy}>
+              <button
+                type="submit"
+                className="secondary"
+                disabled={busy || tariff === null}
+              >
                 Add to report
               </button>
             </form>
             <p>
-              Quote preview: 20 kWh costs{" "}
-              <strong>
-                {formatMinor(quoteMinor(20_000, tariff), currency)}
-              </strong>
-              {charger.test && (
+              {tariff !== null && (
                 <>
-                  ; the {TEST_SESSION_LABEL.toLowerCase()} (
-                  {formatKwh(charger.test.energyWh)}) would cost{" "}
-                  {formatMinor(
-                    quoteMinor(charger.test.energyWh, tariff),
-                    currency,
+                  Quote preview: 20 kWh costs{" "}
+                  <strong>
+                    {formatMinor(quoteMinor(20_000, tariff), currency)}
+                  </strong>
+                  {charger.test && (
+                    <>
+                      ; the {TEST_SESSION_LABEL.toLowerCase()} (
+                      {formatKwh(charger.test.energyWh)}) would cost{" "}
+                      {formatMinor(
+                        quoteMinor(charger.test.energyWh, tariff),
+                        currency,
+                      )}
+                    </>
                   )}
+                  .{" "}
                 </>
               )}
-              . This template does not collect payments; see forecourt-checkout.
+              This template does not collect payments; see forecourt-checkout.
             </p>
           </section>
 
@@ -789,7 +874,11 @@ export default function Wizard({
                   <dt>{TEST_SESSION_LABEL}</dt>
                   <dd>{charger.test?.passed ? "Pass" : "-"}</dd>
                   <dt>In service</dt>
-                  <dd>{charger.inServiceAt ?? "Not yet"}</dd>
+                  <dd>
+                    {charger.inServiceAt
+                      ? formatDateTime(charger.inServiceAt)
+                      : "Not yet"}
+                  </dd>
                   <dt>Price</dt>
                   <dd>
                     {charger.tariffMinorPerKwh === undefined
@@ -818,8 +907,8 @@ export default function Wizard({
               </button>
               {charger.inServiceAt && (
                 <span role="status">
-                  In service since {charger.inServiceAt}. Test sessions are
-                  refused.
+                  In service since {formatDateTime(charger.inServiceAt)}. Test
+                  sessions are refused.
                 </span>
               )}
             </div>
@@ -838,7 +927,7 @@ export default function Wizard({
                 ))}
               <a
                 className="button"
-                href={`/api/chargers/${charger.id}/report`}
+                href={`/api/chargers/${charger.id}/report?tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`}
                 target="_blank"
                 rel="noreferrer"
               >
@@ -854,16 +943,22 @@ export default function Wizard({
 
 function Credentials({
   created,
+  charger,
   busy,
   onHide,
   onRotate,
+  onMove,
 }: {
   created: Created;
+  /** The latest refresh of the charger, for whether it has connected. */
+  charger?: Charger;
   busy: boolean;
   onHide: () => void;
   onRotate: () => void;
+  onMove: () => void;
 }) {
   const c = created.charger;
+  const latest = charger?.id === c.id ? charger : c;
   const [shown, setShown] = useState(false);
   return (
     <>
@@ -877,7 +972,7 @@ function Credentials({
           <>
             <dt>Address to enter (the charger adds its own ID)</dt>
             <dd className="value">
-              <code title={c.connectionBaseUrl}>{c.connectionBaseUrl}</code>
+              <code className="url">{c.connectionBaseUrl}</code>
               <Copy value={c.connectionBaseUrl} label="project address" />
             </dd>
           </>
@@ -888,7 +983,7 @@ function Credentials({
             : "Connection URL (legacy address)"}
         </dt>
         <dd className="value">
-          <code title={c.connectionUrl} data-testid="connection-url">
+          <code className="url" data-testid="connection-url">
             {c.connectionUrl}
           </code>
           <Copy value={c.connectionUrl} label="connection URL" />
@@ -904,9 +999,11 @@ function Credentials({
             <>
               <code
                 data-testid="password"
-                className={shown ? undefined : "masked"}
+                className={shown ? "password" : "password masked"}
               >
-                {created.password}
+                {passwordGroups(created.password).map((g, i) => (
+                  <span key={i}>{g}</span>
+                ))}
               </code>
               <button
                 type="button"
@@ -941,7 +1038,30 @@ function Credentials({
           ? PASSWORD_ONLY_LINE
           : "Legacy address: the charger must send the user as well as the password."}
       </p>
-      {created.passwordError && <ErrorNote e={created.passwordError} />}
+      {canMoveToProjectAddress({
+        ...c,
+        state: latest.state,
+        boot: latest.boot,
+      }) && (
+        <div className="hint">
+          <p>{MOVE_REASON}</p>
+          <button
+            type="button"
+            className="secondary"
+            disabled={busy}
+            onClick={onMove}
+          >
+            Move to the project address
+          </button>
+        </div>
+      )}
+      {created.moveError && <ErrorNote e={created.moveError} />}
+      {created.passwordError && (
+        <ErrorNote
+          e={created.passwordError}
+          path={created.passwordErrorOnRotate ? "password" : "new-charger"}
+        />
+      )}
       {created.password && (
         <p className="muted">
           Shown once: copy it into the charger now. It cannot be displayed

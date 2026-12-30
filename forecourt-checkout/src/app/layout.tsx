@@ -3,7 +3,9 @@ import Link from "next/link";
 import { brand } from "../../brand/brand";
 import { fontVariables } from "../../brand/fonts";
 import { Logo } from "../../brand/Logo";
+import { SampleStrip } from "@/components/sample-strip";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { sampleStripUrl } from "@/lib/sample-strip";
 import { settings } from "@/lib/server/services";
 import { THEME_KEY } from "@/lib/theme";
 import "../../brand/tokens.css";
@@ -52,6 +54,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <footer className="foot no-print">
           {brand.tagline}. {brand.support}
         </footer>
+        <SampleStrip url={sampleStripUrl()} />
       </body>
     </html>
   );

@@ -220,9 +220,9 @@ describe("Supabase token store on PGlite", () => {
       ).toISOString(),
     });
     expect(await store.countPendingPushes(10)).toBe(1);
-    await store.pushSucceeded(PEER, t.id, "2026-10-21T10:00:04.000Z");
+    await store.pushSucceeded(PEER, t.id, "2026-10-21T10:00:04.000Z", null);
     expect(await store.countPendingPushes(10)).toBe(1);
-    await store.pushSucceeded(PEER, t.id, "2026-10-21T10:00:05.000Z");
+    await store.pushSucceeded(PEER, t.id, "2026-10-21T10:00:05.000Z", null);
     expect(await store.countPendingPushes(10)).toBe(0);
   });
 
@@ -239,7 +239,7 @@ describe("Supabase token store on PGlite", () => {
       attempts: 0,
       lastError: "",
     });
-    await store.pushSucceeded(RECEIVER, t.id, t.lastUpdated);
+    await store.pushSucceeded(RECEIVER, t.id, t.lastUpdated, null);
     expect(await store.countPendingPushes(10)).toBe(0);
 
     // A change is owed again; a lost compare-and-swap writes nothing and owes nothing.
@@ -265,7 +265,7 @@ describe("Supabase token store on PGlite", () => {
       error: "HTTP 503",
       now: "2026-10-21T10:00:02.000Z",
     });
-    await store.pushSucceeded(RECEIVER, t.id, t.lastUpdated);
+    await store.pushSucceeded(RECEIVER, t.id, t.lastUpdated, null);
     const [failed] = await store.duePushes("9999-01-01T00:00:00.000Z", 10);
     expect(failed).toMatchObject({
       attempts: 1,
@@ -273,7 +273,7 @@ describe("Supabase token store on PGlite", () => {
         Date.parse("2026-10-21T10:00:02.000Z") + pushBackoffMs(1),
       ).toISOString(),
     });
-    await store.pushSucceeded(RECEIVER, t.id, blocked.lastUpdated);
+    await store.pushSucceeded(RECEIVER, t.id, blocked.lastUpdated, null);
     expect(await store.countPendingPushes(10)).toBe(0);
   });
 

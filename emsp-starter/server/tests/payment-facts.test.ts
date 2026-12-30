@@ -21,6 +21,7 @@ const payment = (currency: string): PaymentSummary => ({
   reviewedAt: null,
   stopReason: null,
   error: "",
+  releaseReason: null,
   createdAt: "2026-10-27T12:00:00Z",
   refunds: [
     {

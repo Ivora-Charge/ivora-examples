@@ -88,6 +88,11 @@ export type Charger = {
    * connection_base_url); null on the legacy address.
    */
   connectionBaseUrl?: string | null;
+  /**
+   * Registered by name because Ivora answered project_urls_disabled: the legacy
+   * address, which needs the username as well as the password.
+   */
+  registeredByName?: boolean;
   /** Basic auth username the charger sends: its charger ID, else its name. */
   username: string;
   createdAt: string;
@@ -110,5 +115,5 @@ export type Charger = {
   /** Set by "Mark in service"; no test session can start after it. */
   inServiceAt?: string;
   /** Counters that make idempotency keys unique per record and action. */
-  seq: { credentials: number; test: number; config: number };
+  seq: { credentials: number; test: number; config: number; address?: number };
 };

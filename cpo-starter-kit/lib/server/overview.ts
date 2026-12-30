@@ -1,8 +1,11 @@
 import "server-only";
 import { stationName } from "./ivora/station-name";
 import { describeError, getIvora, IvoraError } from "./ivora";
+import { narrow } from "./scope";
+import type { Staff } from "./team/types";
 import { getLive, isFreeSession, isStaffSession, running } from "./live";
-import { asTransaction, syncActiveSessions } from "./live/active";
+import { asTransaction } from "./live/active";
+import { liveView } from "./live/view";
 import { whToKwh } from "../units";
 
 export interface Overview {
@@ -29,32 +32,34 @@ export type OverviewResult =
   | { ok: true; overview: Overview }
   | { ok: false; mode: "live" | "demo"; error: string };
 
-/** What the Overview page shows. Reads only; works the same in demo and live mode. */
-export async function loadOverview(
-  operatorId?: string,
-): Promise<OverviewResult> {
-  const ivora = getIvora();
+/**
+ * What the Overview page shows. Reads only; works the same in demo and live mode. A
+ * host user's overview counts only their host's sites (see lib/server/scope.ts).
+ */
+export async function loadOverview(viewer: Staff): Promise<OverviewResult> {
+  const operatorId = viewer.operatorId;
+  const ivora = narrow({ ivora: getIvora() }, viewer).d.ivora;
   try {
     const [sites, chargers] = await Promise.all([
       ivora.listAllLocations(),
       ivora.listAllStations(),
     ]);
-    const live = getLive();
+    const live = { ...getLive(), ivora };
     const store = live.store;
+    // The viewer's view of these chargers. Making it also records where the chargers
+    // are now, so a move between sites is known soon after it happens.
+    const view = await liveView(live, viewer, chargers.data);
     // Ivora lists transactions oldest first, so the newest page is not "now": the
     // running sessions come from Live's tracker (see lib/server/live/active.ts), which
     // shares its throttle and budget with the Live page.
-    const sync = await syncActiveSessions(
-      live,
-      chargers.data.map((s) => s.id),
-    );
+    // A host user counts only the sessions attributed to their sites that started
+    // since each charger was theirs.
+    const sync = await view.sessions(chargers.data.map((s) => s.id));
     const transactions = sync.sessions.map(asTransaction).filter(running);
-    const [staff, free] = operatorId
-      ? await Promise.all([
-          store.getStaffToken(operatorId),
-          store.getFreeToken(operatorId),
-        ])
-      : [null, null];
+    const [staff, free] = await Promise.all([
+      store.getStaffToken(operatorId),
+      store.getFreeToken(operatorId),
+    ]);
     const staffToken = staff?.idToken ?? null;
     const freeToken = free?.idToken ?? null;
     const locations = sites.data;

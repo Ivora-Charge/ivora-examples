@@ -9,7 +9,7 @@ import { expect, test, type Page } from "@playwright/test";
 
 /** The sticker page of DEMO-HARBOUR-01's connector 1 (paid, "Sample: Standard"). */
 async function openSticker(page: Page) {
-  await page.goto("/chargers/station-9101");
+  await page.goto("/chargers/station-9101?tab=stickers");
   await page.getByRole("button", { name: "Create sticker codes" }).click();
   const url = (await page
     .getByRole("article")
@@ -33,6 +33,12 @@ test("demo: pay and charge from a sticker, follow and stop the session, get a re
   const sticker = await openSticker(page);
   await expect(page.getByText("Demo sticker: simulated charger")).toBeVisible();
   await expect(page.getByText(/\$0\.35 per kWh/)).toBeVisible();
+  // The driver header uses the brand name, not the staff placeholder; the price text
+  // says plainly which time zone its times are in.
+  await expect(page.locator(".driver-operator")).toHaveText("Ampleaf");
+  await expect(page.getByText("Your charging network")).toHaveCount(0);
+  await expect(page.getByText(/Times are in [^.]+\./)).toBeVisible();
+  await expect(page.getByText("local time.")).toHaveCount(0);
   await expect(page.getByTestId("example-total")).toHaveText(/^\$\d+\.\d\d$/);
   await expect(page.locator(".charge-board .pill")).toHaveText("Available");
 
@@ -44,6 +50,9 @@ test("demo: pay and charge from a sticker, follow and stop the session, get a re
   await expect(page).toHaveURL(/\/demo\/checkout\/pay_demo_/);
   await expect(
     page.getByText("this page stands in for Stripe Checkout"),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { level: 1, name: "Pay Ampleaf" }),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "Pay with demo card ($25.00 hold)" })
@@ -112,7 +121,7 @@ test("demo: clear errors for an offline charger, a connector in use and Stripe n
 test("demo: a private charger and a free connector have no card checkout", async ({
   page,
 }) => {
-  await page.goto("/chargers/station-9103");
+  await page.goto("/chargers/station-9103?tab=stickers");
   await page.getByRole("button", { name: "Create sticker codes" }).click();
   const priv = (await page
     .getByRole("article")
@@ -126,7 +135,7 @@ test("demo: a private charger and a free connector have no card checkout", async
   ).toHaveCount(0);
 
   // DEMO-HARBOUR-02's connector 2 uses "Sample: Free staff charging".
-  await page.goto("/chargers/station-9102");
+  await page.goto("/chargers/station-9102?tab=stickers");
   await page.getByRole("button", { name: "Create sticker codes" }).click();
   const free = (await page
     .getByRole("article")
@@ -161,7 +170,7 @@ test("demo: start and stop a free session, with no payment", async ({
     harbour1.getByText("Prices saved for DEMO-HARBOUR-01."),
   ).toBeVisible();
 
-  await page.goto("/chargers/station-9101");
+  await page.goto("/chargers/station-9101?tab=stickers");
   await page.getByRole("button", { name: "Create sticker codes" }).click();
   const url = (await page
     .getByRole("article")

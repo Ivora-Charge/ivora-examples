@@ -10,8 +10,11 @@ test("demo: the CAD tariff shows CA$ and its editor says CAD", async ({
   await page.goto("/pricing");
   const cad = page.getByRole("link", { name: "Sample: Standard (CAD)" });
   await expect(cad).toBeVisible();
-  await expect(page.getByText(/CA\$0\.40 per kWh/).first()).toBeVisible();
-  await expect(page.getByText(/(^|[^A])\$0\.35 per kWh/).first()).toBeVisible();
+  const table = page.getByRole("table", { name: "Tariffs" });
+  await expect(table.getByText("CA$0.40").first()).toBeVisible();
+  await expect(
+    table.getByText("$0.35–0.45", { exact: true }).first(),
+  ).toBeVisible();
   await cad.click();
   await expect(page.getByText(/CA\$25\.00/).first()).toBeVisible();
   await expect(
@@ -48,7 +51,7 @@ test("demo: the CAD editor previews in CA$, and Save shows the USD-only note", a
 test("demo: a driver pays in CAD from the Waterfront sticker and gets a CA$ receipt", async ({
   page,
 }) => {
-  await page.goto("/chargers/station-9104");
+  await page.goto("/chargers/station-9104?tab=stickers");
   await page.getByRole("button", { name: "Create sticker codes" }).click();
   const url = (await page
     .getByRole("article")
@@ -81,8 +84,30 @@ test("demo: reports show USD and CAD side by side, never added together", async 
   page,
 }) => {
   await page.goto("/reports");
-  const figures = page.getByRole("region", { name: "Figures for the period" });
-  await expect(figures).toContainText(/CA\$\d/);
-  await expect(figures).toContainText(/(^|[^A])\$\d/);
-  await expect(figures).toContainText("Mixed currencies (CAD, USD)");
+  // The summary strip of Ivora's figures: Billed shows one amount per currency.
+  const figures = page.getByLabel("Figures for the period", { exact: true });
+  const billed = figures
+    .locator(".strip-cell")
+    .filter({ has: page.locator("dt", { hasText: /^Billed$/ }) })
+    .locator("dd");
+  await expect(billed).toHaveText(
+    /^(CA\$\d[\d,.]* · \$\d[\d,.]*|\$\d[\d,.]* · CA\$\d[\d,.]*)$/,
+  );
+  // A visible marker next to the totals, without opening anything.
+  const head = page
+    .locator(".section-head")
+    .filter({ has: page.locator("#figures-heading") });
+  await expect(head.getByTestId("mixed-currencies")).toHaveText(
+    "Mixed currencies",
+  );
+  await expect(head.getByTestId("mixed-currencies")).toBeVisible();
+  // The full note is behind the info control.
+  const info = head.locator("details.info");
+  await expect(info.getByText(/Mixed currencies \(CAD, USD\)/)).toBeHidden();
+  await head.getByLabel("About these figures").click();
+  await expect(
+    info.getByText(
+      /Mixed currencies \(CAD, USD\): one amount per currency, never added together/,
+    ),
+  ).toBeVisible();
 });

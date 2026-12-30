@@ -46,12 +46,20 @@ test("demo journey: onboarding to a first charger and price, a paid session, Liv
     await page.getByLabel("Time zone").selectOption("America/New_York");
     await page.getByLabel("Currency").selectOption("USD");
     await page.getByRole("button", { name: "Save company details" }).click();
-    await expect(page.getByText(/Company details saved/)).toBeVisible();
+    await expect(
+      page.getByRole("status").filter({ hasText: /Saved \d/ }),
+    ).toBeVisible();
 
     await page.getByRole("link", { name: "Next: Brand" }).click();
     await page.getByLabel("Brand colour").fill("#1d3fa8");
     await page.getByRole("button", { name: "Save brand" }).click();
-    await expect(page.getByText(/Brand saved/)).toBeVisible();
+    await expect(
+      page
+        .locator("form")
+        .filter({ has: page.getByRole("button", { name: "Save brand" }) })
+        .getByRole("status")
+        .filter({ hasText: /Saved \d/ }),
+    ).toBeVisible();
 
     await page.getByRole("link", { name: "Next: Payments" }).click();
     const payments = page.getByRole("region", { name: /Card payments/ });
@@ -66,7 +74,7 @@ test("demo journey: onboarding to a first charger and price, a paid session, Liv
     await open(page, isMobile, "Chargers");
     await page.getByLabel("Connection name (charge point ID)").fill(CHARGER);
     await page.getByLabel("Connectors").selectOption("2");
-    await page.getByLabel("Site").selectOption("new");
+    await page.getByLabel("Site", { exact: true }).selectOption("new");
     await page.getByLabel("Site name").fill("Sample Site: Journey Lot");
     await page.getByRole("button", { name: "Add charger" }).click();
     await expect(page.getByText(/is registered/)).toBeVisible();
@@ -76,6 +84,7 @@ test("demo journey: onboarding to a first charger and price, a paid session, Liv
     await page
       .getByRole("link", { name: "Open the charger to test it" })
       .click();
+    await page.getByRole("tab", { name: "Test" }).click();
     const conn = page.getByRole("region", { name: /Connection test/ });
     await expect(async () => {
       await conn
@@ -114,16 +123,17 @@ test("demo journey: onboarding to a first charger and price, a paid session, Liv
 
     // Every step of the setup checklist is done.
     await page.goto("/");
-    await expect(page.getByText("5 of 5 done")).toBeVisible();
+    await expect(page.getByText("6 of 6 done")).toBeVisible();
   });
 
   let sticker = "";
   await test.step("driver checkout: scan, pay with the demo card, charge", async () => {
     await open(page, isMobile, "Chargers");
     await page
-      .getByRole("list", { name: "Chargers" })
+      .getByRole("table", { name: "Chargers" })
       .getByRole("link", { name: CHARGER })
       .click();
+    await page.getByRole("tab", { name: "QR stickers" }).click();
     await page.getByRole("button", { name: "Create sticker codes" }).click();
     const url = (await page
       .getByRole("article")
@@ -194,16 +204,14 @@ test("demo journey: onboarding to a first charger and price, a paid session, Liv
     await open(page, isMobile, "Reports");
     await page.getByLabel("Period", { exact: true }).selectOption("24h");
     await page
-      .getByLabel("Charger (your sessions)")
+      .getByLabel("Charger", { exact: true })
       .selectOption({ label: CHARGER });
     await page.getByRole("button", { name: "Show report" }).click();
-    const yours = page.getByRole("region", {
-      name: /^Your sessions \(this kit\)/,
-    });
+    const yours = page.getByRole("tabpanel", { name: "Your sessions" });
     await expect(yours.getByRole("table")).toContainText(CHARGER);
     const [download] = await Promise.all([
       page.waitForEvent("download"),
-      page.getByRole("link", { name: "Download CSV" }).click(),
+      page.getByRole("link", { name: "Export CSV" }).click(),
     ]);
     const lines = (await readFile((await download.path())!, "utf8"))
       .trimEnd()

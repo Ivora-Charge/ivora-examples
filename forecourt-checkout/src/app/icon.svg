@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Fillbay mark from brand/logo.svg with its colours fixed, since a tab icon gets no CSS tokens. -->
+  <rect width="64" height="64" rx="14" fill="#FFC700"/>
+  <path d="M15 12h29v10H26v6h13v9H26v15H15z" fill="#101828"/>
+  <rect x="44" y="12.5" width="10" height="4" rx="2" fill="#101828"/>
+  <rect x="44" y="18.5" width="10" height="4" rx="2" fill="#101828"/>
+</svg>

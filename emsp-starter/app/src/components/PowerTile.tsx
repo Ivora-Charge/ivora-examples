@@ -30,7 +30,9 @@ export function tileColors(kind: StatusKind, c: Palette) {
  * A charger as a rounded-square power tile showing its maximum kW. Its shape carries
  * the status as well as its colour: filled (free), outlined (in use), hatched (out of
  * order) or dashed (unknown). It grows with the driver's text size. The row or marker
- * that holds it says the status in words.
+ * that holds it says the status in words. A place that is closed now gets a plain grey
+ * outline, so a free charger there does not look ready to start. The phone's list
+ * card has a `compact` one: smaller type and no room for the map's selection ring.
  */
 export function PowerTile({
   kw,
@@ -39,6 +41,8 @@ export function PowerTile({
   selected = false,
   pin = false,
   announce = false,
+  closed = false,
+  compact = false,
 }: {
   kw: number;
   kind: StatusKind;
@@ -48,26 +52,37 @@ export function PowerTile({
   pin?: boolean;
   /** Read the kW out (in a list row named by its text); else the holder says it. */
   announce?: boolean;
+  /** The place is closed now: grey outline whatever the status. */
+  closed?: boolean;
+  /** Smaller type and no selection ring (the row shows its own selection). */
+  compact?: boolean;
 }) {
   const { c } = useTheme();
   const { fs, dim } = useScale();
-  const col = tileColors(kind, c);
+  const col = closed
+    ? { fill: c.surface, line: c.muted, text: c.muted }
+    : tileColors(kind, c);
   const big = size >= 52;
   const value = kw >= 100 ? Math.round(kw) : Math.round(kw * 10) / 10;
   return (
     <View style={styles.wrap} aria-hidden={!announce}>
       <View
-        style={[
-          styles.ring,
-          {
-            borderColor: selected ? c.selected : "transparent",
-            borderRadius: radius.md + 4,
-          },
-        ]}
+        style={
+          compact
+            ? undefined
+            : [
+                styles.ring,
+                {
+                  borderColor: selected ? c.selected : "transparent",
+                  borderRadius: radius.md + 4,
+                },
+              ]
+        }
       >
         <View
           style={[
             styles.tile,
+            compact && styles.tileCompact,
             {
               minWidth: dim(size),
               minHeight: dim(size),
@@ -108,7 +123,9 @@ export function PowerTile({
               styles.kw,
               {
                 color: col.text,
-                fontSize: fs(big ? fontSize.lg : fontSize.md),
+                fontSize: fs(
+                  compact ? fontSize.smd : big ? fontSize.lg : fontSize.md,
+                ),
               },
             ]}
           >
@@ -130,7 +147,9 @@ export function PowerTile({
         <View
           style={[
             styles.pointer,
-            { backgroundColor: kind === "free" ? col.fill : col.line },
+            {
+              backgroundColor: kind === "free" && !closed ? col.fill : col.line,
+            },
           ]}
         />
       )}
@@ -150,6 +169,7 @@ const styles = StyleSheet.create({
     paddingVertical: space.xs,
     overflow: "hidden",
   },
+  tileCompact: { borderWidth: 2, paddingVertical: 2 },
   kw: { letterSpacing: -0.5, textAlign: "center" },
   unit: { letterSpacing: 0.6 },
   pointer: {

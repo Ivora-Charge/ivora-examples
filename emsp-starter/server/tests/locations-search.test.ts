@@ -7,6 +7,7 @@ import {
   boundingBox,
   distanceM,
   locationAppId,
+  locationDetail,
   parseLocationAppId,
   parseSearchQuery,
   searchLocations,
@@ -16,6 +17,7 @@ import {
   type SearchQuery,
 } from "@/lib/locations/search";
 import { API_LIMITS } from "@/lib/locations/api";
+import type { Tariff } from "@/lib/ocpi/tariffs";
 import { rateLimit } from "@/lib/server/rate-limit";
 import { MemoryLocationStore } from "@/lib/locations/store";
 
@@ -144,6 +146,49 @@ describe("location search", () => {
     expect(await names(q({ q: "market garden" }), [ONE])).toEqual([]);
   });
 
+  it("matches a text search against the operator's name", async () => {
+    const [stationSquare, marketHall] = sampleLocations({
+      countryCode: "ZZ",
+      partyId: "MCK",
+    });
+    await store.saveLocations(
+      ONE,
+      [
+        { ...stationSquare, operator: { name: "Example Volt Network" } },
+        // No operator: still found by name, never by an operator word.
+        { ...marketHall, operator: undefined },
+      ],
+      "2026-10-21T11:00:00Z",
+    );
+    // The memory store narrows its candidates by the operator's name too.
+    const candidates = await store.findLocations({
+      peerIds: [ONE, TWO],
+      words: ["volt"],
+      limit: 10,
+    });
+    expect(candidates.map((c) => c.location.name)).toEqual(["Station Square"]);
+    expect(await names(q({ q: "VOLT network" }))).toEqual(["Station Square"]);
+    // Words may come from the operator's name and the location's own fields.
+    expect(await names(q({ q: "volt station" }))).toEqual(["Station Square"]);
+    expect(await names(q({ q: "volt market" }))).toEqual([]);
+    expect(await names(q({ q: "market hall" }), [ONE])).toEqual([
+      "Market Hall",
+    ]);
+    expect(await names(q({ q: "operator market" }), [ONE])).toEqual([]);
+    // The order stays: by name without a point, nearest first with one.
+    const byName = await names(q({ q: "sample charging operator" }), [ONE]);
+    expect(byName.length).toBeGreaterThan(1);
+    expect(byName).toEqual([...byName].sort((a, b) => a.localeCompare(b)));
+    const nearest = await searchLocations(
+      store,
+      [ONE],
+      near({ q: "sample charging operator", radius_m: "50000" }),
+    );
+    const d = nearest.items.map((i) => i.distance_m!);
+    expect(d.length).toBeGreaterThan(1);
+    expect(d).toEqual([...d].sort((a, b) => a - b));
+  });
+
   it("finds a charger by EVSE ID or by the reference printed on it", async () => {
     expect(await names(q({ evse_id: "zz*mck*e21" }))).toEqual(["Market Hall"]);
     expect(await names(q({ evse_id: "ZZMCKE21" }))).toEqual(["Market Hall"]);
@@ -203,6 +248,70 @@ describe("location search", () => {
     expect(fast.items[0].matching_evse_count).toBe(2);
   });
 
+  it("lists the other paid dimensions beside the lead price", async () => {
+    const all = await searchLocations(store, [ONE], q({}));
+    const others = (name: string) =>
+      all.items.find((i) => i.name === name)?.price?.others;
+    // A fee per hour parked, with no condition on it.
+    expect(others("Town Hall Garage")).toEqual([
+      {
+        type: "PARKING_TIME",
+        unit: "hour",
+        priceE4: 24200,
+        vatIncluded: true,
+        conditional: false,
+      },
+    ]);
+    // A time fee that starts after 45 minutes is conditional.
+    expect(
+      others("Station Square")?.map((o) => [o.type, o.conditional]),
+    ).toEqual([["TIME", true]]);
+    expect(others("Market Hall")?.map((o) => o.type)).toEqual(["FLAT"]);
+    // Energy only, and free: nothing besides the lead.
+    expect(others("Motorway Services North")).toBeUndefined();
+    expect(others("Riverside Park")).toBeUndefined();
+  });
+
+  it("counts a minimum charge as an extra, and a maximum as none", async () => {
+    const priced = async (extra: Partial<Tariff>) => {
+      const party = { countryCode: "ZZ", partyId: "MCK" };
+      const s = new MemoryLocationStore();
+      const at = "2026-10-21T10:00:00Z";
+      await s.saveLocations(ONE, sampleLocations(party), at);
+      await s.saveTariffs(
+        ONE,
+        sampleTariffs(party).map((t) =>
+          t.id === "HPC" ? { ...t, min_price: undefined, ...extra } : t,
+        ),
+        at,
+      );
+      const all = await searchLocations(s, [ONE], q({ q: "motorway" }));
+      return all.items[0].price;
+    };
+    // Energy only: no other rate, but a minimum can raise the total.
+    const withMin = await priced({ min_price: { excl_vat: 1 } });
+    expect(withMin?.minimum).toBe(true);
+    expect(withMin?.others).toBeUndefined();
+    // A zero minimum adds nothing.
+    expect(
+      (await priced({ min_price: { excl_vat: 0 } }))?.minimum,
+    ).toBeUndefined();
+    // A maximum only caps the total: never an extra charge.
+    const withMax = await priced({ max_price: { excl_vat: 20 } });
+    expect(withMax?.minimum).toBeUndefined();
+    expect(withMax?.others).toBeUndefined();
+    expect(await priced({})).not.toHaveProperty("minimum");
+  });
+
+  it("gives a location without a tariff no price", async () => {
+    const party = { countryCode: "ZZ", partyId: "MCK" };
+    const s = new MemoryLocationStore();
+    await s.saveLocations(ONE, sampleLocations(party), "2026-10-21T10:00:00Z");
+    const { items } = await searchLocations(s, [ONE], q({}));
+    expect(items.length).toBeGreaterThan(0);
+    for (const i of items) expect(i.price).toBeNull();
+  });
+
   it("summarises a location for the app", async () => {
     const [motorway] = (
       await searchLocations(store, [ONE], q({ q: "motorway" }))
@@ -233,6 +342,34 @@ describe("location search", () => {
       partyId: "MCK",
       id: "LOC5",
     });
+  });
+
+  it("says in the summary and the detail whether charging goes on when closed", async () => {
+    const [base] = sampleLocations({ countryCode: "ZZ", partyId: "MCK" }, 1);
+    const sites = new MemoryLocationStore();
+    await sites.saveLocations(
+      ONE,
+      [
+        { ...base, id: "T", name: "A", charging_when_closed: true },
+        { ...base, id: "F", name: "B", charging_when_closed: false },
+        // Unsent by the CPO: unsent by us, not a value of our own.
+        { ...base, id: "U", name: "C" },
+      ],
+      "2026-10-21T10:00:00Z",
+    );
+    const { items } = await searchLocations(sites, [ONE], q({}));
+    expect(items.map((i) => [i.name, i.charging_when_closed])).toEqual([
+      ["A", true],
+      ["B", false],
+      ["C", undefined],
+    ]);
+    expect(items[2]).not.toHaveProperty("charging_when_closed");
+    for (const item of items) {
+      const held = await sites.getLocation(parseLocationAppId(item.id)!);
+      expect(locationDetail(held!, []).charging_when_closed).toBe(
+        item.charging_when_closed,
+      );
+    }
   });
 
   it("pages results", async () => {
@@ -336,6 +473,8 @@ describe("location API in demo mode", () => {
       "PUBLIC_BASE_URL",
       "SUPABASE_URL",
       "SUPABASE_SERVICE_ROLE_KEY",
+      "SUPABASE_SECRET_KEY",
+      "VERCEL",
       "OCPI_TOKEN_ENCRYPTION_KEY",
     ])
       delete process.env[k];
@@ -377,6 +516,22 @@ describe("location API in demo mode", () => {
     const bad = await searchRoute.GET(get("/api/v1/locations?price=cheap"));
     expect(bad.status).toBe(400);
     expect(await bad.json()).toEqual({ error: "price must be free or paid" });
+  });
+
+  it("groups places only when asked with group=place; older apps get the same answer", async () => {
+    const path = `/api/v1/locations?lat=${CENTER.lat}&lng=${CENTER.lng}&radius_m=3000`;
+    const old = await (await searchRoute.GET(get(path))).json();
+    expect(old).not.toHaveProperty("grouped");
+    expect(old.items[0]).not.toHaveProperty("members");
+    const res = await searchRoute.GET(get(`${path}&group=place`));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ mode: "demo", grouped: "place" });
+    expect(body.total).toBeLessThanOrEqual(old.total);
+    expect(body.items[0]).toMatchObject({ place: true });
+    expect(body.items[0].members[0].locationId).toEqual(expect.any(String));
+    const bad = await searchRoute.GET(get(`${path}&group=city`));
+    expect(bad.status).toBe(400);
   });
 
   it("returns a location's EVSEs, connectors and prices, and previews a session", async () => {

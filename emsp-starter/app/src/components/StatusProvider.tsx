@@ -52,3 +52,14 @@ export function useDemo(): { demo: boolean; offline: boolean } {
     demo: offline || (s.state === "ready" && s.status.mode === "demo"),
   };
 }
+
+/**
+ * Whether this network lets a driver charge without an account: the offline demo always
+ * does; a server says so in its status (`guest_charging`). False while the status loads
+ * or when the server does not answer, so no guest option shows that may not work.
+ */
+export function useGuestCharging(): boolean {
+  const s = useStatus();
+  if (isOfflineDemo()) return true;
+  return s.state === "ready" && s.status.guest_charging === true;
+}

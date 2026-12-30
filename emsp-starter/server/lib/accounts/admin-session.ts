@@ -1,5 +1,7 @@
 import "server-only";
 import { cookies } from "next/headers";
+import { ADMIN_COOKIE_PATH, adminCookieFlags } from "@/lib/server/admin";
+import { logText } from "@/lib/server/log-error";
 import { userOf } from "./api";
 import type { AuthProvider } from "./auth";
 import { accountStore, authProvider } from "./registry";
@@ -8,11 +10,11 @@ import type { AccountStore, AdminRole } from "./store";
 /**
  * Admin sign-in for the admin web: the same passwordless Supabase Auth sign-in as
  * drivers, for users listed in the admin role table (`emsp_admins`). The access token
- * is kept in an httpOnly, SameSite=Strict cookie, so page scripts never see it and
- * other sites cannot send it. It lasts as long as the Supabase access token (an hour
- * by default); then the admin signs in again.
+ * is kept in an httpOnly, SameSite=Strict cookie for /admin only, so page scripts never
+ * see it and other sites cannot send it. It lasts as long as the Supabase access token
+ * (an hour by default); then the admin signs in again.
  */
-export const ADMIN_COOKIE = "emsp_admin";
+export const ADMIN_COOKIE = "emsp_admin_session";
 
 export type AdminIdentity = { userId: string; email: string; role: AdminRole };
 
@@ -39,26 +41,23 @@ export async function currentAdmin(): Promise<AdminIdentity | null> {
   try {
     return await adminFromToken(token);
   } catch (e) {
-    console.error(
-      `Admin session check failed: ${e instanceof Error ? e.name : "unknown error"}`,
-    );
+    console.error(`Admin session check failed: ${logText(e)}`);
     return null;
   }
 }
 
 export async function setAdminCookie(token: string, expiresAt: string) {
-  (await cookies()).set(ADMIN_COOKIE, token, {
-    httpOnly: true,
-    sameSite: "strict",
-    secure: process.env.NODE_ENV === "production",
-    path: "/",
-    expires: new Date(expiresAt),
-  });
+  (await cookies()).set(
+    ADMIN_COOKIE,
+    token,
+    adminCookieFlags(new Date(expiresAt)),
+  );
 }
 
 export async function clearAdminCookie(): Promise<string | undefined> {
   const store = await cookies();
   const token = store.get(ADMIN_COOKIE)?.value;
-  store.delete(ADMIN_COOKIE);
+  // A cookie is deleted only by naming the path it was set for.
+  store.delete({ name: ADMIN_COOKIE, path: ADMIN_COOKIE_PATH });
   return token;
 }

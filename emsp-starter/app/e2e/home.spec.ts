@@ -40,7 +40,33 @@ test("offline demo: the map screen is labelled demo, lists the sample chargers a
   ).toBeVisible();
   await expect(page.getByTestId("result-count")).toContainText("places");
   await expect(page.getByTestId("place-Station Square")).toBeVisible();
-  await expect(page.getByTestId("place-Station Square")).toContainText("€0.71");
+  await expect(page.getByTestId("place-Station Square")).toContainText(
+    "€0.7139",
+  );
+  // Address (postal code in the country's order), operator and a marker for other fees.
+  const card = page.getByTestId("place-Station Square");
+  await expect(card.getByTestId("place-address")).toHaveText(
+    "1 Station Square, 1000 AA Sample City",
+  );
+  await expect(card.getByTestId("place-operator")).toHaveText(
+    "Sample Charging Operator",
+  );
+  // Address and operator share one line, cut short on a narrow card; the card's name
+  // keeps the whole of both.
+  await expect(card.getByTestId("place-where")).toHaveCSS(
+    "text-overflow",
+    "ellipsis",
+  );
+  await expect(card).toHaveAccessibleName(
+    /1 Station Square, .*Sample City · Sample Charging Operator/,
+  );
+  await expect(card.getByTestId("place-extras")).toHaveText("+ fees");
+  await expect(
+    page.getByTestId("place-Riverside Park").getByTestId("place-extras"),
+  ).toHaveCount(0);
+  await expect(
+    page.getByTestId("place-Hospital Car Park").getByTestId("place-extras"),
+  ).toHaveText("+ €2.42 per hour of parking");
   await expect(page.getByTestId("map-attribution")).toContainText(
     "OpenStreetMap contributors",
   );
@@ -84,24 +110,51 @@ test("a charger's page: price from the tariff, connectors, hours and directions"
   await open(page);
   await page.getByTestId("place-Town Hall Garage").click();
   await expect(page.getByTestId("detail-name")).toHaveText("Town Hall Garage");
-  await expect(page.getByTestId("detail-price")).toContainText("€0.42");
+  await expect(
+    page.getByText("3 Garden Lane, 1000 AC Sample City, Netherlands"),
+  ).toBeVisible();
+  await expect(page.getByTestId("detail-price")).toContainText("€0.4235");
   await expect(page.getByTestId("detail-price")).toContainText("per kWh");
-  await expect(page.getByTestId("connector")).toHaveCount(2);
-  await expect(page.getByTestId("connector").first()).toContainText(
+  // One row per charger: its own reference, EVSE ID, plug, status and price.
+  await expect(page.getByTestId("charger")).toHaveCount(2);
+  await expect(page.getByTestId("charger").first()).toContainText(
     "Type 2 · 11 kW",
   );
-  await expect(page.getByTestId("connector").first()).toContainText(
-    "ZZ*MCK*E31",
+  await expect(page.getByTestId("charger").first()).toContainText(
+    "Reference C1",
+  );
+  await expect(page.getByTestId("charger").first()).toContainText("ZZ*MCK*E31");
+  await expect(page.getByTestId("charger-price").first()).toContainText(
+    "€0.4235",
   );
   await expect(page.getByText("Mon–Sat")).toBeVisible();
   await expect(page.getByTestId("directions")).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Sign in to charge" }),
-  ).toBeVisible();
+  await expect(page.getByTestId("charge")).toHaveText("Charge here");
   await page.getByTestId("detail-close").click();
   if (isPhone(page))
     await expect(page.getByTestId("search-input")).toBeVisible();
   else await expect(page.getByTestId("detail-card")).toHaveCount(0);
+});
+
+test.describe("a device in another time zone", () => {
+  test.use({ locale: "en-GB", timezoneId: "America/New_York" });
+  test("names the site's zone under the opening hours", async ({ page }) => {
+    await open(page);
+    await page.getByTestId("place-Town Hall Garage").click();
+    await expect(page.getByTestId("detail-zone")).toHaveText(
+      /^Times are local to the site \(CES?T\)\.$/,
+    );
+  });
+});
+
+test.describe("a device in the site's time zone", () => {
+  test.use({ locale: "en-GB", timezoneId: "Europe/Amsterdam" });
+  test("adds no note to the opening hours", async ({ page }) => {
+    await open(page);
+    await page.getByTestId("place-Town Hall Garage").click();
+    await expect(page.getByText("Mon–Sat")).toBeVisible();
+    await expect(page.getByTestId("detail-zone")).toHaveCount(0);
+  });
 });
 
 test("passwordless sign-in: email, then the code (000000 in demo)", async ({
@@ -169,16 +222,45 @@ test("the charger header's close or back button has a ring that shows on violet"
     .toBe("rgb(255, 255, 255)");
 });
 
-test("the charger's price is ours, rounded to cents; the CPO's free text is not shown over it", async ({
+test("the charger's price is ours, with the tariff's decimals; the CPO's free text is not shown over it", async ({
   page,
 }) => {
   await open(page);
   await page.getByTestId("place-Station Square").click();
   const price = page.getByTestId("detail-price");
-  await expect(price).toContainText("€0.71");
+  await expect(price).toContainText("€0.7139 per kWh");
   await expect(price).toContainText("VAT included");
-  await expect(price).not.toContainText("€0.7139");
   await expect(price).not.toContainText("0.59 per kWh");
+});
+
+test("the price that applies now stands apart from the rates for other times", async ({
+  page,
+}) => {
+  await open(page);
+  await page.getByTestId("place-Market Hall").click();
+  const price = page.getByTestId("detail-price");
+  // The sample data is of a weekday noon: the day rate and the session fee.
+  await expect(page.getByTestId("detail-price-now")).toHaveText(
+    "€0.4719 per kWh, Mon–Fri 07:00–21:00",
+  );
+  await expect(price).toContainText("plus €0.61 per session");
+  await expect(page.getByTestId("detail-price-others")).toContainText(
+    "€0.3509 per kWh (otherwise)",
+  );
+});
+
+test("a fee that starts later has its own line, added to the price", async ({
+  page,
+}) => {
+  await open(page);
+  await page.getByTestId("place-Harbour Front").click();
+  await expect(page.getByTestId("detail-price-now")).toHaveText(
+    "€0.7139 per kWh",
+  );
+  await expect(page.getByTestId("detail-price-later")).toHaveText(
+    "After 45 min: plus €7.26 per hour of charging time",
+  );
+  await expect(page.getByTestId("detail-price-others")).toHaveCount(0);
 });
 
 test("the web build carries a strict Content-Security-Policy, and the app runs under it", async ({

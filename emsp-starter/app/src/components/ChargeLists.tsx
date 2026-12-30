@@ -134,6 +134,42 @@ export function HistoryList({
   );
 }
 
+/** A charge made without an account, as the Charging tab lists it. */
+export type GuestListItem = {
+  id: string;
+  place: string;
+  detail: string;
+  amount?: string;
+  open: boolean;
+};
+
+/** This device's guest charges, newest first. Each one opens its charge page. */
+export function GuestChargeList({
+  items,
+  label,
+}: {
+  items: GuestListItem[];
+  label: string;
+}) {
+  return (
+    <View role="list" aria-label={label}>
+      {items.map((item) => (
+        <Row
+          key={item.id}
+          icon={item.open ? "bolt" : "receipt"}
+          title={item.place}
+          detail={item.detail}
+          amount={item.amount}
+          onPress={() =>
+            router.push({ pathname: "/c/[id]", params: { id: item.id } })
+          }
+          testID={item.open ? "guest-open-row" : "guest-row"}
+        />
+      ))}
+    </View>
+  );
+}
+
 /** The driver's favourite places: each opens the charger's page. */
 export function FavouriteList({ items }: { items: Favourite[] }) {
   return (

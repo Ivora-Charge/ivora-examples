@@ -87,6 +87,14 @@ type EvseSpec = {
   floor?: string;
 };
 
+/**
+ * Postcodes in the sites' own country's format, in SITES order, for the countries the
+ * demo places sites in. Any other country gets each site's `postal` (Dutch format).
+ */
+const POSTAL_BY_COUNTRY: Record<string, string[]> = {
+  CAN: ["M5V 2T6", "M5V 3L9", "M5H 2N2", "M4W 1A8", "M5J 2R8", "M5A 1J7"],
+};
+
 type Site = {
   name: string;
   address: string;
@@ -273,7 +281,8 @@ export function sampleLocations(
       name: second?.name ?? (round ? `${site.name} ${round + 1}` : site.name),
       address: second?.address ?? site.address,
       city: o.city,
-      postal_code: site.postal,
+      postal_code:
+        POSTAL_BY_COUNTRY[o.country]?.[i % SITES.length] ?? site.postal,
       country: o.country,
       coordinates: {
         latitude: coord(o.center.lat + site.offset[0] + round * 0.003),

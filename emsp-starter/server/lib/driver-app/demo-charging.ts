@@ -1,6 +1,7 @@
 import "server-only";
 import { DEMO_DECLINE_CARD_ID } from "@/lib/accounts/registry";
 import { onCommandEvent, type CommandEvent } from "@/lib/commands/events";
+import { isGuestRef } from "@/lib/guests/ref";
 import type { Command } from "@/lib/commands/store";
 import { DEMO_PEER_ID } from "@/lib/locations/registry";
 import { primaryTariff } from "@/lib/locations/pricing";
@@ -107,6 +108,11 @@ function progress(
 
 const nowOf = (deps: PaymentDeps) => deps.now?.() ?? new Date();
 
+async function guestTokenOf(c: Command, deps: PaymentDeps) {
+  const charge = await deps.guests?.getChargeById(c.id);
+  return charge ? deps.tokens.getTokenById(charge.tokenId) : null;
+}
+
 /** Gives a demo start that succeeded its session, as the mock CPO would push it. */
 export async function startDemoSession(
   c: Command,
@@ -121,9 +127,12 @@ export async function startDemoSession(
   const evse =
     location?.evses?.find((e) => !c.evseUid || sameId(e.uid, c.evseUid)) ??
     undefined;
-  const token = (await deps.tokens.listByDriver(c.driverRef)).find(
-    (t) => t.type === "APP_USER",
-  );
+  // A guest's start has the token of its own charge, of whichever type.
+  const token = isGuestRef(c.driverRef)
+    ? await guestTokenOf(c, deps)
+    : (await deps.tokens.listByDriver(c.driverRef)).find(
+        (t) => t.type === "APP_USER",
+      );
   if (!location || !evse || !token || !c.authorizationReference) return null;
   const at = ocpiTimestamp(nowOf(deps));
   const session: Session = {

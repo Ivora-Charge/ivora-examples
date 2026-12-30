@@ -375,6 +375,44 @@ export async function largeBody(
   }
 }
 
+export type ProblemContent = {
+  category: ProblemCategory;
+  message: string;
+  photo: { type: PhotoType; base64: string } | null;
+};
+
+/** What a report says, checked: for an account's report and a guest's alike. */
+export function problemContent(
+  input: Record<string, unknown>,
+): ProblemContent | { error: string; status: number } {
+  const category = input.category;
+  if (!(PROBLEM_CATEGORIES as readonly unknown[]).includes(category))
+    return { error: "Choose what went wrong.", status: 400 };
+  const message =
+    typeof input.message === "string"
+      ? input.message.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").trim()
+      : "";
+  if (message.length < 1 || message.length > 2000)
+    return {
+      error: "Describe the problem in 1 to 2,000 characters.",
+      status: 400,
+    };
+  let photo: ProblemContent["photo"] = null;
+  if (input.photo !== undefined && input.photo !== null) {
+    const data = typeof input.photo === "string" ? input.photo : "";
+    const bytes = /^[A-Za-z0-9+/]+={0,2}$/.test(data)
+      ? Buffer.from(data, "base64")
+      : Buffer.alloc(0);
+    const type = photoType(bytes);
+    if (!type)
+      return { error: "The photo must be a JPEG or PNG.", status: 400 };
+    if (bytes.length > PHOTO_MAX_BYTES)
+      return { error: "The photo is too large (1 MB at most).", status: 413 };
+    photo = { type, base64: bytes.toString("base64") };
+  }
+  return { category: category as ProblemCategory, message, photo };
+}
+
 export const problemRoute = (request: Request) =>
   driverRoute(request, "problem report", async (driver, deps) => {
     const input = await largeBody(request, PROBLEM_BODY_MAX);
@@ -394,40 +432,9 @@ export const problemRoute = (request: Request) =>
       typeof input.evseUid === "string" && input.evseUid ? input.evseUid : null;
     if (evseUid && !ID.test(evseUid))
       return json(request, { error: "Unknown charger." }, 400);
-    const category = input.category;
-    if (!(PROBLEM_CATEGORIES as readonly unknown[]).includes(category))
-      return json(request, { error: "Choose what went wrong." }, 400);
-    const message =
-      typeof input.message === "string"
-        ? input.message.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").trim()
-        : "";
-    if (message.length < 1 || message.length > 2000)
-      return json(
-        request,
-        { error: "Describe the problem in 1 to 2,000 characters." },
-        400,
-      );
-    let photo: { type: PhotoType; base64: string } | null = null;
-    if (input.photo !== undefined && input.photo !== null) {
-      const data = typeof input.photo === "string" ? input.photo : "";
-      const bytes = /^[A-Za-z0-9+/]+={0,2}$/.test(data)
-        ? Buffer.from(data, "base64")
-        : Buffer.alloc(0);
-      const type = photoType(bytes);
-      if (!type)
-        return json(
-          request,
-          { error: "The photo must be a JPEG or PNG." },
-          400,
-        );
-      if (bytes.length > PHOTO_MAX_BYTES)
-        return json(
-          request,
-          { error: "The photo is too large (1 MB at most)." },
-          413,
-        );
-      photo = { type, base64: bytes.toString("base64") };
-    }
+    const content = problemContent(input);
+    if ("error" in content)
+      return json(request, { error: content.error }, content.status);
     const now = new Date();
     const since = new Date(now.getTime() - 86_400_000).toISOString();
     if ((await deps.app.countReportsSince(driver.id, since)) >= REPORTS_PER_DAY)
@@ -442,10 +449,10 @@ export const problemRoute = (request: Request) =>
         driverRef: driver.id,
         locationId,
         evseUid,
-        category: category as ProblemCategory,
-        message,
-        photoType: photo?.type ?? null,
-        photoBase64: photo?.base64 ?? null,
+        category: content.category,
+        message: content.message,
+        photoType: content.photo?.type ?? null,
+        photoBase64: content.photo?.base64 ?? null,
       },
       now.toISOString(),
     );

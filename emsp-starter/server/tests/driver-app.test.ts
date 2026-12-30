@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Admin actions read the request's cookies and headers; tests set none.
-vi.mock("next/headers", () => ({
-  cookies: async () => ({ get: () => undefined }),
-  headers: async () => new Headers(),
-}));
+vi.mock(
+  "next/headers",
+  async () => (await import("./support/request")).nextHeaders,
+);
 
 import { clearUserCacheForTests } from "@/lib/accounts/api";
 import { DEMO_CODE, DemoAuth } from "@/lib/accounts/auth";
@@ -73,6 +73,7 @@ import {
   LIVE_ENV,
   uninstallNetwork,
 } from "./support/network";
+import { resetRequest, signInWithSecret } from "./support/request";
 
 const saved = { ...process.env };
 let accounts: MemoryAccountStore;
@@ -185,6 +186,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetRequest();
   setAccountStoreForTests(undefined);
   setTokenStoreForTests(undefined);
   setPeerStoreForTests(undefined);
@@ -586,6 +588,7 @@ describe("push notifications", () => {
       requestId: "app-req-000001",
       createdAt: new Date().toISOString(),
       finishedAt: new Date().toISOString(),
+      delivery: "answered",
       ...over,
     },
   });
@@ -604,6 +607,7 @@ describe("push notifications", () => {
     );
     const deps = { store, sender };
     await onCommand(event({}), deps);
+    await onCommand(event({ delivery: "not_sent" }), deps);
     await onCommand(event({ status: "not_supported" }), deps);
     await onCommand(event({ status: "timed_out" }), deps);
     await onCommand(event({ status: "hold_failed" }), deps);
@@ -620,14 +624,18 @@ describe("push notifications", () => {
     await onCommand(event({ driverRef: "driver-2" }), deps);
     expect(sender.sent.map((m) => m.data.kind)).toEqual([
       "start_failed",
+      "start_not_sent",
       "start_not_supported",
       "start_no_answer",
       "stop_failed",
     ]);
     expect(sender.sent[0].data.chargeId).toBe(event({}).command.id);
-    expect(sender.sent[3].data.chargeId).toBeUndefined();
-    // Words for the driver; a refused start is never put on their card.
+    expect(sender.sent[4].data.chargeId).toBeUndefined();
     expect(sender.sent[1].body).toBe(
+      "The start was not sent to the charger. Nothing was charged; try again.",
+    );
+    // Words for the driver; a refused start is never put on their card.
+    expect(sender.sent[2].body).toBe(
       "This charger doesn't accept app starts. Nothing was charged.",
     );
   });
@@ -902,11 +910,8 @@ describe("report a problem", () => {
     });
 
     process.env.ADMIN_SECRET = "a".repeat(40);
-    const secret = { adminSecret: "a".repeat(40) };
-    const list = await listProblemsAction(
-      {},
-      form({ ...secret, status: "open" }),
-    );
+    signInWithSecret();
+    const list = await listProblemsAction({}, form({ status: "open" }));
     expect(list).toMatchObject({
       ok: true,
       reports: [
@@ -917,19 +922,16 @@ describe("report a problem", () => {
         }),
       ],
     });
-    const shown = await showProblemAction({}, form({ ...secret, reportId }));
+    const shown = await showProblemAction({}, form({ reportId }));
     expect(shown.report!.photo).toBe(`data:image/jpeg;base64,${JPEG}`);
-    expect(
-      (await resolveProblemAction({}, form({ ...secret, reportId }))).ok,
-    ).toBe(true);
-    expect(
-      (await resolveProblemAction({}, form({ ...secret, reportId }))).ok,
-    ).toBe(false);
+    expect((await resolveProblemAction({}, form({ reportId }))).ok).toBe(true);
+    expect((await resolveProblemAction({}, form({ reportId }))).ok).toBe(false);
     expect(await app.getReport(reportId)).toMatchObject({
       status: "resolved",
       resolvedBy: "admin:secret",
     });
-    // Without the secret or an admin session, nothing.
+    // Without an admin session, nothing.
+    resetRequest();
     expect((await listProblemsAction({}, form({ status: "open" }))).ok).toBe(
       false,
     );

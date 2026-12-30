@@ -40,10 +40,9 @@ Everything brand-specific lives in [`brand/`](brand). Components use only its to
 1. **Name and copy:** `brand/brand.ts` (`name`, `tagline`, `support`). Renaming is one line.
 2. **Colours, type scale, radius and spacing:** `brand/tokens.css`. Each colour is `light-dark(<light>, <dark>)`; `npm test` checks every text pair against WCAG AA in both modes (`tests/contrast.test.ts`).
 3. **Logo:** `brand/logo.svg`, and the same mark inline in `brand/Logo.tsx` so it follows the theme.
+   The browser tab icon is `src/app/icon.svg` (the mark with its colours written out) and `src/app/favicon.ico` (16, 32 and 48 px renders of it); replace both with your mark.
 4. **Fonts:** put `.woff2` files in `brand/fonts/` and point `brand/fonts.ts` at them (self-hosted through `next/font`, nothing loads from a font CDN).
 5. **Theme:** the page follows the system light/dark setting until the header toggle is used; the choice is kept in `localStorage` (key in `src/lib/theme.ts`).
-
-The design brief and mocks are in `brand/BRIEF.md` and `docs/brief/`.
 
 ### Fonts and icons
 
@@ -65,7 +64,7 @@ Open http://localhost:3000 and pick a demo charger, as if you had scanned its QR
 
 The cashier console is at `/cashier` (demo password `demo`). It opens with sample chargers in every state: available, plugged in, charging on a prepayment, done unpaid, a prepayment that ran over, paid, paying by card, offline, faulted, and one charging without a console sale (flagged). Try pay-after on Charger 3 (authorise, stop, mark paid, print) and a $20 prepay on Charger 4, which stops itself before the money runs out and shows the change. Open `/c/DEMO-4/1` in another tab and choose "Pay at the counter" to see the driver's side. Below the chargers, a **simulated POS** shows the signed `session_due` webhooks a store POS would receive (Charger 6 and 7 are due), and its buttons pay through `POST /api/pos/mark-paid` with the demo token `demo-pos-secret`, exactly as a POS would. On a receipt, "Email receipt" shows the email instead of sending it. Demo in-store sales live in a cookie in your own browser (`src/lib/demo-store.ts`), so every visitor gets their own forecourt and nothing is stored on the server.
 
-Demo mode is on whenever a required live variable is missing, or when `DEMO_MODE=1`. It never sends payment requests, charger commands, POS webhooks or emails: demo sessions are answered by `src/lib/demo.ts`, which has no network code, and a unit test fails if demo mode calls `fetch`.
+Demo mode is on whenever a required live variable is missing, or when `DEMO_MODE` is `true`, `1`, `yes` or `on`, whatever keys are set. It never sends payment requests, charger commands, POS webhooks or emails: demo sessions are answered by `src/lib/demo.ts`, which has no network code, and a unit test fails if demo mode calls `fetch`.
 
 Checks, as CI runs them:
 
@@ -74,7 +73,7 @@ npm run format:check
 npm run typecheck
 npm test            # unit tests, no network or credentials
 npm run build
-npm run test:e2e    # Playwright, demo end to end: card flow on a phone; in-store flows and the simulated POS on desktop and tablet
+npm run test:e2e    # Playwright, demo end to end: card flow and the cashier console on a phone; in-store flows and the simulated POS on desktop and tablet
 ```
 
 ## Connect real services
@@ -84,7 +83,9 @@ npm run test:e2e    # Playwright, demo end to end: card flow on a phone; in-stor
 3. Give every connector a tariff in Ivora. The tariff's `authorization_minor` is the card hold for that charger. Prices can then be changed on the operator Prices page.
 4. In Stripe, enable Apple Pay and Google Pay under payment methods. Stripe-hosted Checkout shows them to drivers whose phone supports them; no domain verification is needed for hosted Checkout.
 5. To take payment in the store, set `CASHIER_PASSWORD` and read [Pay in store](#pay-in-store) first: **every charger must require authorisation** (no free vend, no auto-start on plug-in).
-6. Set the environment variables below. Add webhooks: an Ivora webhook to `https://<your domain>/api/webhooks/ivora` for `charging_session.status_changed` and `bill.finalized` (with pay in store, also `meter.sampled` with `"meter": {"sample_interval_seconds": 30}`; see [Stopping at the prepaid limit](#stopping-at-the-prepaid-limit)), and a Stripe webhook to `https://<your domain>/api/webhooks/stripe` for `checkout.session.completed` and `checkout.session.expired` (a Connect webhook if you use a connected account).
+6. Set the environment variables below. Add webhooks: an Ivora webhook to `https://<your domain>/api/webhooks/ivora` for `charging_session.status_changed`, `bill.finalized` and `meter.sampled` with `"meter": {"sample_interval_seconds": 30}` (the meter samples stop a card session near its hold, and a prepaid sale at its limit, with no screen open; see [Stopping at the prepaid limit](#stopping-at-the-prepaid-limit)), and a Stripe webhook to `https://<your domain>/api/webhooks/stripe` for `checkout.session.completed` and `checkout.session.expired` (a Connect webhook if you use a connected account).
+
+**Stripe version.** No run of this template in real Stripe test mode is recorded, so there is no SDK or API version it was last exercised on there. The current stripe 23.4.0, with its default API version `2026-12-16.endive` (the app sets no `apiVersion`), has had offline checks only (the SDK's requests at wire level, and a comparison of webhook payloads) and no real test-mode run yet; try the whole flow in test mode before you go live.
 
 | Variable                      | Required | What it is                                                                                                                           |
 | ----------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------ |
@@ -112,22 +113,25 @@ npm run test:e2e    # Playwright, demo end to end: card flow on a phone; in-stor
 | `TYPICAL_SESSION_KWH`         | No       | The typical session quoted on the charger page. Default `30`.                                                                        |
 | `TYPICAL_SESSION_MINUTES`     | No       | Default `25`.                                                                                                                        |
 | `IVORA_API_URL`               | No       | Default `https://api.ivoracharge.com`.                                                                                               |
-| `DEMO_MODE`                   | No       | `1` forces demo mode.                                                                                                                |
+| `DEMO_MODE`                   | No       | `true`, `1`, `yes` or `on` forces demo mode.                                                                                         |
 | `TRUSTED_PROXY_HEADER`        | No       | Off Vercel: the header your proxy sets to the client address, for every rate limit. See [Security](#security).                       |
+| `DEMO_STRIP_URL`              | No       | Leave unset. Hosted demo only: an `https:` or `mailto:` link that shows a sample-app strip on every page.                            |
 
 `.env.example` lists them all. Never commit a real `.env` file.
 
 ## Deploy
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FIvora-Charge%2Fivora-examples&root-directory=forecourt-checkout&project-name=forecourt-checkout&env=IVORA_API_KEY,IVORA_TENANT_ID,STRIPE_SECRET_KEY,SESSION_SECRET,OPERATOR_PASSWORD,PUBLIC_BASE_URL)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FIvora-Charge%2Fivora-examples&root-directory=forecourt-checkout&project-name=forecourt-checkout&repository-name=forecourt-checkout&env=IVORA_API_KEY,IVORA_TENANT_ID,STRIPE_SECRET_KEY,SESSION_SECRET,OPERATOR_PASSWORD,PUBLIC_BASE_URL&envDescription=Live%20credentials%20and%20settings.%20Ivora%20API%20key%20and%20tenant%20ID%2C%20Stripe%20secret%20key%2C%20a%20long%20random%20session%20secret%2C%20the%20operator%20password%20and%20your%20public%20https%20address.&envLink=https%3A%2F%2Fgithub.com%2FIvora-Charge%2Fivora-examples%2Ftree%2Fmain%2Fforecourt-checkout%23deploy)
 
-The deploy runs in demo mode until every live variable is set. Point your own domain at it before printing QR codes; the Prices page refuses to show QR codes for a non-HTTPS or `*.vercel.app` URL. `vercel.json` runs the safety sweep once a day, which works on every Vercel plan; on a paid plan, run it every few minutes.
+The button asks for `IVORA_API_KEY` and `IVORA_TENANT_ID` (from your Ivora project), `STRIPE_SECRET_KEY`, `SESSION_SECRET` (a long random string), `OPERATOR_PASSWORD` (the console password) and `PUBLIC_BASE_URL` (your deployment's `https://` address). Never paste a real key into the button's URL; Vercel asks for the values on its own page. The deploy runs in demo mode until every live variable is set. Point your own domain at it before printing QR codes; the Prices page refuses to show QR codes for a non-HTTPS or `*.vercel.app` URL. `vercel.json` runs the safety sweep once a day, which works on every Vercel plan; on a paid plan, run it every few minutes.
+
+**Runs serverless.** Ivora holds the charger connections; this template only calls the Ivora API and receives webhooks. It has no database of its own: session state lives in Stripe and Ivora (see [What is stored](#what-is-stored)). Webhooks are deduplicated by event ID on each server instance, and reconciling is idempotent, so a duplicate on another instance is harmless. Every write to Ivora and Stripe sends an `Idempotency-Key`. The scheduled sweep (`/api/cron/reconcile`, declared in `vercel.json`) catches missed events and is protected by `CRON_SECRET`: Vercel Cron sends it as `Authorization: Bearer <CRON_SECRET>` when the variable is set. Ivora's developer docs page on building serverless apps will be linked here once it is published.
 
 ## How a payment works
 
 This template uses Ivora's **externally funded charging sessions** (application-managed payments), the same path as Squid.
 
-The settlement guides on the developer portal describe two ways to take a driver's money. The ticket asked to prefer **Ivora bills with a payment service** (Ivora-managed payments, `/payment/{service}/...`), so this template would show the path Squid does not use, unless that path cannot carry the site operator's own fee. It cannot today:
+The settlement guides on the developer portal describe two ways to take a driver's money. The preferred one was **Ivora bills with a payment service** (Ivora-managed payments, `/payment/{service}/...`), so this template would show the path Squid does not use, unless that path cannot carry the site operator's own fee. It cannot today:
 
 - The managed path's documented limits list application fees and marketplace payouts as unsupported, and Ivora takes no application fee on those direct charges.
 - The payment request takes only a bill ID and return options, and capture "captures exactly the immutable bill amount" with no amount or fee field. There is nowhere to put the deployer's basis-point fee.
@@ -137,13 +141,13 @@ With externally funded sessions the app owns the processor integration, so it ca
 
 The flow, in `src/lib/server/sessions.ts`:
 
-1. **Pay.** The app reads the station and tariff, then creates a Stripe Checkout Session with manual capture for the hold. Nothing is sent to the charger yet. The Checkout Session ID becomes the app's session ID.
+1. **Pay.** The app reads the station and tariff, then creates a Stripe Checkout Session with manual capture for the hold. A tariff in another currency than USD is refused here, before any hold is placed (see [Limits](#limits-and-next-steps)). Nothing is sent to the charger yet. The Checkout Session ID becomes the app's session ID.
 2. **Start.** Once the hold is authorized, the app creates an Ivora externally funded session (`application_reference` = `forecourt:<session id>`, `payment_reference` = the PaymentIntent), starts it with `funding_confirmed: true`, and records an optional `authorization` settlement report.
-3. **Charge.** The driver's page polls; each poll reconciles. The app shows Ivora's live `energy_wh`, `power_w` and `estimated_minor`, and stops the session when the running cost reaches 85% of the hold.
+3. **Charge.** The driver's page polls; each poll reconciles. The app shows Ivora's live `energy_wh`, `power_w` and `estimated_minor`, and stops the session when the running cost reaches 85% of the hold. Every `meter.sampled` webhook runs the same check, so the stop also happens after the driver closed the page; subscribe to it (see step 6 of the setup) or energy above the hold can go uncollected until the next sweep.
 4. **Finished.** When the connector reports `SuspendedEV`, `SuspendedEVSE` or `Finishing`, or power falls below 100 W, the page shows "Please move your car" with the idle-fee countdown.
 5. **Receipt.** When the transaction ends, the app finalizes the bill, applies the idle grace credit, and captures the amount with the application fee, or releases the hold. It records a `capture` or `release` settlement report.
 
-Every write uses an idempotency key derived from the session ID and the action (`forecourt:<id>:start`, `:capture` and so on), for both Ivora and Stripe. Reconciling is therefore safe to repeat from a poll, a webhook or the cron sweep, on any server instance. No database is needed: the state lives in Stripe (the Checkout Session and PaymentIntent metadata) and in Ivora (the session and its bill).
+Every write uses an idempotency key derived from the session ID and the action (`forecourt:<id>:start`, `:capture` and so on), for both Ivora and Stripe. Reconciling is therefore safe to repeat from a poll, a webhook or the cron sweep, on any server instance. The sweep also lists the last 8 days' completed Stripe Checkout Sessions and releases an authorized hold that has no Ivora session 30 minutes after it was placed (the driver paid, then neither the success page nor the Stripe webhook reached the app). So that charging never starts on a hold the sweep is releasing, the app creates no Ivora session for a hold placed more than 10 minutes earlier (the sweep's 30 minutes less a 20-minute margin): a late Stripe webhook or a driver returning to the page after that gets the hold released and is asked to pay again. Each Checkout Session carries the deployment's `IVORA_TENANT_ID` as `fc_tenant` metadata, and the sweep only releases holds tagged with its own tenant, so deployments sharing one Stripe account never release each other's holds. Checkouts created before this tag existed are not swept; their holds expire with the card issuer. No database is needed: the state lives in Stripe (the Checkout Session and PaymentIntent metadata) and in Ivora (the session and its bill).
 
 ### Money rules
 
@@ -320,7 +324,7 @@ The in-process seam is still there for integrations inside the app: `saleEvents`
 | `GET /v1/tenants/{tenant_id}/stats`                                                  | Today's sessions, energy and billed revenue     |
 | `GET /v1/tenants/{tenant_id}/stations/{station_id}/faults`                           | Recent faults                                   |
 | Webhooks: `charging_session.status_changed`, `bill.finalized`                        | Settle a session as soon as it changes          |
-| Webhook: `meter.sampled` (pay in store)                                              | Stop a prepaid sale at its limit                |
+| Webhook: `meter.sampled`                                                             | Stop at the hold or the prepaid limit           |
 
 API key permissions documented on the portal: `stations:read`, `stations:control` (start and stop), `billing:read` (sessions, quotes, revenue), `billing:write` (create, finalize and cancel sessions) and `settlement:write` (create sessions and reports). Pay in store needs no extra permission: it uses the same session, command and settlement report endpoints, and reads reports back; check the portal for the scope that reads settlement reports. Editing prices also writes tariffs; check the portal for the permission your key needs. The app sends `Ivora-Version: 2026-10-15` so tariff elements and bill breakdowns are present.
 
@@ -332,13 +336,13 @@ Payment terminals are out of scope for now. `src/lib/terminal.ts` defines the `C
 
 ## Limits and next steps
 
-- **Live checkout is USD-tested.** Amounts are read and shown in the tariff's currency, but the card-hold checks (`holdMatches` in `src/lib/server/sessions.ts`), the 50-cent minimum and the hold limits are still USD rules until the money path is reviewed for other currencies. The cashier console and the demo store stay on the USD sample.
+- **Live card checkout is USD only.** Amounts are read and shown in the tariff's currency, but the card-hold checks (`holdMatches` in `src/lib/server/sessions.ts`), the 50-cent minimum and the hold limits are still USD rules until the money path is reviewed for other currencies, so a tariff in another currency is refused before any hold is placed (`currency_not_supported`). The cashier console and the demo store stay on the USD sample.
 - **No database.** Session state lives in Stripe and Ivora; in-store sales live in Ivora only (see [What is stored](#what-is-stored)). The webhook de-duplicates per server instance (reconciling is idempotent, so a duplicate on another instance is harmless).
 - **10,000-session ceiling.** A full read of the session list stops at 100 pages of 100 sessions. The session index, the operator "today" view and the daily sweep use full reads, so in a project with more sessions an open sale can be missed by them: the console shows a red banner when that happens, and the cron response says `"truncated": true`. Sales the app looks up by reference (console sales it has shown, cashier and POS actions, receipts) are unaffected. Use one Ivora project per deployment as the conventions ask, and start a new project before you reach the ceiling.
 - **Webhooks to the POS are per instance.** Each server instance remembers which `session_due` events it delivered, in memory, so a cold start or another instance may send one again, and a restart can drop a pending retry. POS systems must de-duplicate by event ID and poll `GET /api/pos/sessions?status=due` as a backstop.
 - **Idle after the transaction ends is not billed.** Ivora prices idle time inside the charging transaction. If the driver presses "End session" while still parked, the idle fee stops too.
 - **Idle detection while charging is approximate.** The countdown starts when the app first sees the connector idle; the final idle fee comes from Ivora's bill, which uses the charger's own reports.
-- **Holds expire.** Card authorizations last about 7 days with most issuers. The daily sweep settles abandoned sessions well before that; run it more often on a paid plan.
+- **Holds expire.** Card authorizations last about 7 days with most issuers. The daily sweep settles abandoned sessions and releases holds that never started charging well before that; run it more often on a paid plan so drivers get unused holds back sooner.
 - **Conditional prices** (time of day, power or energy bands) are priced correctly by Ivora but can't be edited on the Prices page; edit them through the API.
 - **Refunds** are not in the UI; issue them in the Stripe Dashboard.
 - **Prepaid overrun.** The headroom stop makes it rare, but a charger that is slow to stop, a missed meter sample, a rejected stop, or idle time after a stop can cost more than was prepaid. The console shows it and the cashier decides; it is never collected automatically.

@@ -1,39 +1,46 @@
 import type { Metadata } from "next";
-import { currentAdmin } from "@/lib/accounts/admin-session";
+import {
+  isTokenHash,
+  RESEND_COOLDOWN_MS,
+  SIGN_IN_LIMITS,
+} from "@/lib/accounts/sign-in";
 import { adminEnabled } from "@/lib/server/admin";
-import { isDemo } from "@/lib/server/demo";
-import { SignInForm } from "./sign-in-form";
+import { hasDeadSecretSession } from "@/lib/server/admin-secret-session";
+import { requestSecretState } from "../ui/current-admin";
+import { SignIn } from "./sign-in-form";
 
-export const metadata: Metadata = { title: "Admin sign-in" };
+export const metadata: Metadata = { title: "Sign in" };
 
-export default async function SignInPage() {
-  const admin = await currentAdmin();
+// Whether ADMIN_SECRET is set is read at request time, not when the app is built.
+export const dynamic = "force-dynamic";
+
+/**
+ * Only this page is told whether ADMIN_SECRET is set on the deployment, because only
+ * this page offers it. No other page's data carries that.
+ *
+ * The sign-in email's link may lead here with `?token_hash=...` (see the README). The
+ * page does nothing with it by itself: it shows a button, and the button sends it.
+ *
+ * An admin-secret session cookie that does not work (expired, from before
+ * ADMIN_SECRET was changed, or not checked because too many failed) cannot be deleted
+ * while the page renders, so the page is told to ask for that (`staleSession`); it is a
+ * yes or no about the visitor's own cookie.
+ */
+export default async function SignInPage({
+  searchParams,
+}: {
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const hash = (await searchParams)?.token_hash;
   return (
-    <>
-      <h1>Admin sign-in</h1>
-      <section className="card" aria-labelledby="about">
-        <h2 id="about">Who can sign in</h2>
-        {admin ? (
-          <p role="status">
-            Signed in as {admin.email} (
-            {admin.role === "admin" ? "admin" : "read only"}).
-          </p>
-        ) : (
-          <p>
-            No password: we email you a one-time code. Only accounts listed in
-            the admin role table (<code>emsp_admins</code>) can use the admin
-            web; see the server README for adding the first admin.
-          </p>
-        )}
-        {isDemo() && (
-          <p className="note">
-            Demo mode: no email is sent and there are no admin accounts. Admin
-            actions take <code>ADMIN_SECRET</code> instead
-            {adminEnabled() ? "" : ", which is not set on this server"}.
-          </p>
-        )}
-      </section>
-      <SignInForm signedIn={admin !== null} />
-    </>
+    <SignIn
+      limits={{
+        counts: SIGN_IN_LIMITS,
+        cooldown: RESEND_COOLDOWN_MS / 1000,
+      }}
+      secretEnabled={adminEnabled()}
+      link={isTokenHash(hash) ? hash : null}
+      staleSession={await hasDeadSecretSession(await requestSecretState())}
+    />
   );
 }

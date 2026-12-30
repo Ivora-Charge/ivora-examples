@@ -18,6 +18,7 @@ import type {
   PaymentAccount,
   Quote,
   ReadLimits,
+  ReturnDomain,
   Station,
   StationInput,
   Stats,
@@ -27,6 +28,7 @@ import type {
   TokenRecord,
   Transaction,
   TransactionDetail,
+  SessionListItem,
   TransactionListItem,
 } from "./types";
 
@@ -137,7 +139,7 @@ export function createLiveClient(o: LiveOptions): IvoraClient {
     throw new Error("IVORA_TENANT_ID must be the numeric tenant ID");
   const base = new URL(o.baseUrl);
   if (base.protocol !== "https:" && base.hostname !== "localhost")
-    throw new Error("IVORA_API_BASE_URL must use https://");
+    throw new Error("IVORA_API_URL must use https://");
   const origin = base.origin;
   const doFetch: typeof fetch = (...a) => (o.fetch ?? globalThis.fetch)(...a);
   const sleep =
@@ -344,6 +346,16 @@ export function createLiveClient(o: LiveOptions): IvoraClient {
     listAllLocations() {
       return listAll<Location>("locations");
     },
+    getLocation(locationId) {
+      return request<Location>("GET", `locations/${locationId}`);
+    },
+    // Only `metadata` is sent: Ivora merges it key by key and changes nothing else.
+    mergeLocationMetadata(locationId, metadata, key) {
+      return request<Location>("PATCH", `locations/${locationId}`, {
+        body: { metadata },
+        key,
+      });
+    },
     listAllStations(limits) {
       return listAll<Station>("stations", limits);
     },
@@ -456,6 +468,50 @@ export function createLiveClient(o: LiveOptions): IvoraClient {
         { deadline: limits.deadline, failOn429: limits.failOn429 },
       );
     },
+    async listSessions(q, limits = {}) {
+      const res = await request<{
+        data: SessionListItem[];
+        next_page_cursor?: string | null;
+      }>(
+        "GET",
+        `transactions${query({
+          order: "desc",
+          started_from: q.started_from,
+          started_to: q.started_to,
+          active: q.active === undefined ? undefined : q.active,
+          station_id: q.station_id,
+          cursor: q.cursor || undefined,
+          limit: q.limit ?? 100,
+        })}`,
+        { deadline: limits.deadline, failOn429: limits.failOn429 },
+      );
+      // Ivora returns a cursor even on the last page (so a client can poll): a short
+      // page is the last.
+      const more = res.data.length >= (q.limit ?? 100);
+      return {
+        data: res.data,
+        next_cursor: more ? (res.next_page_cursor ?? null) : null,
+      };
+    },
+    async listBills(q, limits = {}) {
+      const res = await request<{ data: Bill[]; next_cursor?: string | null }>(
+        "GET",
+        `bills${query({
+          order: "desc",
+          created_from: q.created_from,
+          created_to: q.created_to,
+          station_id: q.station_id,
+          after: q.cursor || undefined,
+          limit: q.limit ?? 100,
+        })}`,
+        { deadline: limits.deadline, failOn429: limits.failOn429 },
+      );
+      const more = res.data.length >= (q.limit ?? 100);
+      return {
+        data: res.data,
+        next_cursor: more ? res.next_cursor || null : null,
+      };
+    },
     // A PUT replaces the whole record, so repeating it is harmless; the key still
     // makes a retried request count once.
     putBranding(input, key) {
@@ -536,6 +592,22 @@ export function createLiveClient(o: LiveOptions): IvoraClient {
         key,
         root: "stripe",
       });
+    },
+    async listReturnDomains() {
+      return (await request<Page<ReturnDomain>>("GET", "return-domains")).data;
+    },
+    createReturnDomain(hostname, key) {
+      return request<ReturnDomain>("POST", "return-domains", {
+        body: { hostname },
+        key,
+      });
+    },
+    verifyReturnDomain(id, key) {
+      return request<ReturnDomain>(
+        "POST",
+        `return-domains/${encodeURIComponent(id)}/verify`,
+        { key },
+      );
     },
     getTariff(tariffId) {
       return request<Tariff>("GET", `tariffs/${tariffId}`);
